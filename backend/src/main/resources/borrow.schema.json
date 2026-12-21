@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "pattern", "name", "item", "borrower", "partialReturn", "returnTo", "purchase",
+    "freeDays", "dayUnit", "includeStart", "repeatRoute", "approver"
+  ],
+  "properties": {
+    "pattern": { "const": "borrow-return@1" },
+    "name": { "$ref": "#/$defs/label", "description": "应用名称是什么？" },
+    "item": { "$ref": "#/$defs/label", "description": "借出的物品是什么？" },
+    "borrower": { "$ref": "#/$defs/label", "description": "谁可以借用？" },
+    "partialReturn": { "type": ["boolean", "null"], "description": "允许分批归还吗？" },
+    "returnTo": { "enum": ["INSPECTION", "AVAILABLE", null], "description": "归还后进入待检还是直接可用？" },
+    "purchase": { "type": ["boolean", "null"], "description": "允许将借用的物品转购吗？" },
+    "freeDays": { "type": ["integer", "null"], "minimum": 0, "maximum": 365, "description": "首次延期最多几天免批？" },
+    "dayUnit": { "enum": ["NATURAL", "WORKING", null], "description": "按自然日还是工作日计算？" },
+    "includeStart": { "type": ["boolean", "null"], "description": "是否包含申请当天？" },
+    "repeatRoute": { "enum": ["REVIEW", "SAME_LIMIT", null], "description": "再次延期必须审批还是沿用首次额度？" },
+    "approver": { "$ref": "#/$defs/label", "description": "需要审批时由哪个岗位负责？" }
+  },
+  "$defs": {
+    "label": { "type": ["string", "null"], "pattern": "\\S", "maxLength": 40 }
+  }
+}
