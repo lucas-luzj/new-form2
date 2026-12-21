@@ -141,6 +141,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     public record Ledger(String resource, String opening, String quantity, String unit, List<String> accounts) {}
+    public record Side(String reference, String total, String match) {}
+    public record Allocation(Side demand, Side supply, String quantity, String unit) {}
     public record Move(String from, String to, boolean partial) {}
     public record Step(String role, boolean all, Rule when) {}
     public record Approval(String approved, List<Step> steps) {}
@@ -160,7 +162,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     public record Module(String id, String name, List<Field> fields, List<String> states,
                          List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
-                         Reminder reminder, Claim claim) {
+                         Reminder reminder, Claim claim, Allocation allocation) {
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
+                      Reminder reminder, Claim claim) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, ledger, reminder, claim, null);
+        }
         public Module(String id, String name, List<Field> fields, List<String> states,
                       List<Action> actions, String readRole, String writeRole, Scope scope) {
             this(id, name, fields, states, actions, readRole, writeRole, scope, null);
@@ -187,7 +194,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                             && (a.approval == null || a.approval.steps.stream()
                             .allMatch(s -> s.when == null || field(s.when.field).visible(user)))).toList(),
                     readRole, writeRole, scope, ledger,
-                    reminder != null && field(reminder.date).visible(user) ? reminder : null, claim);
+                    reminder != null && field(reminder.date).visible(user) ? reminder : null, claim, allocation);
         }
 
         List<Action> available(String state, Map<String, String> values) {
@@ -218,6 +225,47 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     && readRole.equals(target.readRole) && opening.type == Kind.NUMBER && opening.required
                     && opening.visibleRole.isEmpty(), "资源台账须有公开的必填数字期初量，两个模块须同查看岗位且可见全部记录");
             require(actions.stream().anyMatch(a -> states.getFirst().equals(a.from)), "分账单据需要首次转出动作");
+        }
+
+        private Field binding(String key) {
+            var f = field(key);
+            require(f.required && f.visibleRole.isEmpty(), name + "：分配绑定须为未另设可见岗位的必填字段");
+            return f;
+        }
+
+        private void validateAllocation(Definition app, Set<String> endpoints) {
+            checkLabel(allocation.unit);
+            require(scope == Scope.ALL && ledger == null && claim == null && states.size() == 2 && actions.size() == 1
+                    && actions.getFirst().approval == null && actions.getFirst().from.equals(states.getFirst()),
+                    "分配单须为全部记录可见，仅设一个从初始状态出发的普通动作，不可同时分账或领取");
+            require(binding(allocation.quantity).type == Kind.NUMBER, "分配量须为必填数字");
+            require(allocation.demand != null && allocation.supply != null, "请指定需求方和供给方");
+            require((allocation.demand.match == null) == (allocation.supply.match == null), "请同时指定双方匹配字段或同时留空");
+            Field match = null;
+            for (var side : List.of(allocation.demand, allocation.supply)) {
+                var ref = binding(side.reference);
+                require(ref.type == Kind.REFERENCE && endpoints.add(ref.target), "分配双方须关联不同的台账，每个台账只能参与一种分配");
+                var target = app.module(ref.target);
+                require(target.scope == Scope.ALL && readRole.equals(target.readRole) && target.ledger == null
+                                && target.claim == null && target.actions.isEmpty(),
+                        "分配双方须为无动作、无领取的普通台账，与分配单查看岗位相同且全部记录可见");
+                var total = target.binding(side.total);
+                require(total.type == Kind.NUMBER || total.type == Kind.DETAIL && total.total != null,
+                        "分配总量须为必填数字或明细合计");
+                if (side.match == null) continue;
+                var key = target.binding(side.match);
+                require(key.type == Kind.TEXT || key.type == Kind.CHOICE || key.type == Kind.REFERENCE,
+                        "匹配字段须为文本、单选或关联");
+                if (key.target != null) {
+                    var linked = app.module(key.target);
+                    require(linked.scope == Scope.ALL && linked.readRole.equals(readRole)
+                            && linked.fields.stream().anyMatch(f -> f.visibleRole.isEmpty() && f.target == null),
+                            "匹配关联须指向同查看岗位、全部记录可见且有公开普通字段的模块");
+                }
+                require(match == null || key.type == match.type && java.util.Objects.equals(key.target, match.target),
+                        "双方匹配字段须同类型，关联须指向同一模块");
+                match = key;
+            }
         }
 
         private void validateEffect(Action a) {
@@ -341,9 +389,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         unique(modules, Module::name, 1, 24, "模块名称");
         modules.forEach(m -> m.validate(this));
         var resources = new HashSet<String>();
+        var endpoints = new HashSet<String>();
         for (var m : modules) {
             if (m.ledger != null) require(resources.add(m.field(m.ledger.resource).target), "同一资源台账只能绑定一个分账模块");
+            if (m.allocation != null) m.validateAllocation(this, endpoints);
         }
+        require(java.util.Collections.disjoint(resources, endpoints), "分配台账不能同时作为共享分账资源");
     }
 
     void requireResolved() {
@@ -363,6 +414,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         for (Module before : old.modules) {
             Module next = module(before.id);
             require(java.util.Objects.equals(before.ledger, next.ledger), "已发布模块不能直接改动分账绑定、账户或单位");
+            require(java.util.Objects.equals(before.allocation, next.allocation), "已发布模块不能直接改动分配双方、口径或单位");
             require(before.claim == null || next.claim != null, "已发布的领取规则不能直接移除");
             require(next.states.containsAll(before.states) && next.states.getFirst().equals(before.states.getFirst()),
                     "不能移除已发布状态或更换初始状态");

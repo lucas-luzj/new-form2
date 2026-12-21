@@ -43,7 +43,7 @@ class Records {
     }
     record Row(UUID id, int revision, String state, Map<String, String> values, List<String> actions,
                Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
-               Claims.Holder holder) {}
+               Claims.Holder holder, AllocationBook.Status allocation) {}
     record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
 
@@ -124,7 +124,7 @@ class Records {
     private static Row projected(Module module, Record row) {
         var values = values(module.fields(), row);
         var actions = module.available(row.get(STATE), values).stream().map(Definition.Action::name).toList();
-        return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(), null, null, null);
+        return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(), null, null, null, null);
     }
 
     private static List<Row> hydrate(DSLContext tx, UUID app, Definition definition, Module module, List<Row> rows, User user) {
@@ -148,9 +148,11 @@ class Records {
                 : new LedgerBook(app, definition, module).load(tx, rows, user.admin());
         var pending = Approvals.load(tx, app, module, rows, user);
         var holders = Claims.load(tx, app, module, rows, user);
+        var allocations = AllocationBook.load(tx, app, definition, module, rows, user.admin());
         return rows.stream().map(r -> new Row(r.id, r.revision, r.state, r.values,
                 pending.containsKey(r.id) || holders.containsKey(r.id) && !holders.get(r.id).mine() && !user.admin()
-                        ? List.of() : r.actions, r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id))).toList();
+                        ? List.of() : r.actions, r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id),
+                allocations.get(r.id))).toList();
     }
 
     List<Todo> inbox(User user) {
@@ -213,9 +215,12 @@ class Records {
             }
             return tx.fetch("""
                     select u.login, h.operation, h.revision, h.release, h.occurred_at::text,
-                           p.source,p.destination,p.amount,p.reverses
+                           coalesce(p.source,case when a.reverses is null then a.supply_id else a.demand_id end::text) as source,
+                           coalesce(p.destination,case when a.reverses is null then a.demand_id else a.supply_id end::text) as destination,
+                           coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
+                    left join nf_allocation a using (app_id,module_id,record_id,revision)
                     where h.app_id=? and h.module_id=? and h.record_id=?
                     union all
                     select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
@@ -313,13 +318,18 @@ class Records {
                     var action = projected.actions().stream().filter(a -> a.name().equals(cmd.action)).findFirst().orElseThrow();
                     require(action.move() != null || cmd.amount == null, "此动作不需要数量");
                     state = action.move() == null ? action.to() : new LedgerBook(app, definition, module).move(tx, current, action, cmd.amount);
+                    if (module.allocation() != null) AllocationBook.apply(tx, app, definition, module, current, null);
                     if (action.approval() != null) {
                         Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
                     }
                     operation = cmd.action;
                 } else if (cmd.operation == Operation.REVERSE) {
-                    require(module.ledger() != null, "此模块不支持冲销");
-                    state = new LedgerBook(app, definition, module).reverse(tx, current, cmd.reverses);
+                    if (module.allocation() != null) {
+                        AllocationBook.apply(tx, app, definition, module, current, cmd.reverses);
+                    } else {
+                        require(module.ledger() != null, "此模块不支持冲销");
+                        state = new LedgerBook(app, definition, module).reverse(tx, current, cmd.reverses);
+                    }
                     operation = "冲销";
                 } else if (cmd.operation == Operation.UPDATE) {
                     require(state.equals(current.state), "仅初始状态允许修改数据");
@@ -386,6 +396,7 @@ class Records {
                 }
             }
             Row saved = projected(projected, tx.select().from(table).where(ID.eq(id)).fetchSingle());
+            if (writing) AllocationBook.checkWrite(tx, app, definition, module, before, saved);
             Row result = hydrate(tx, app, definition, projected, List.of(saved), user).getFirst();
             if (cmd.operation == Operation.ACTION) Claims.activity(tx, app, projected, result, user, cmd.action);
             tx.execute("""

@@ -216,6 +216,8 @@ class Platform {
                 } else if (action.move() != null) {
                     var move = action.move();
                     effect = move.from() + " → " + move.to() + (move.partial() ? "，清零后" : "，全额后") + action.to();
+                } else if (module.allocation() != null) {
+                    effect = "双方匹配及剩余量需在办理时核验，通过后转为" + action.to();
                 }
                 lines.add(action.name() + "：" + effect);
             }
@@ -269,6 +271,12 @@ class Platform {
                     Module before = previous == null ? null : previous.modules().stream()
                             .filter(m -> m.id().equals(module.id())).findFirst().orElse(null);
                     Records.migrate(tx, id, module, before);
+                }
+                for (Module module : input.definition.modules()) {
+                    if (module.allocation() != null && previous != null
+                            && previous.modules().stream().noneMatch(m -> m.id().equals(module.id()))) {
+                        AllocationBook.checkExisting(tx, id, input.definition, module);
+                    }
                 }
                 active++;
                 tx.execute("insert into nf_release(app_id, version, definition, publisher) values (?, ?, ?::jsonb, ?)",

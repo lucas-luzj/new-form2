@@ -110,6 +110,7 @@ class PlatformTest {
                         .isInstanceOf(IllegalArgumentException.class);
                 verifyDetailsAndVisibility(store, runtime, admin, worker);
                 verifyPostings(store, runtime, admin, worker);
+                verifyAllocations(store, runtime, admin, worker, other);
                 verifyApprovals(store, runtime, admin, worker, other);
                 verifyAssignments(store, runtime, admin, worker, other);
                 verifyRecycle(store, runtime, admin, worker);
@@ -164,7 +165,8 @@ class PlatformTest {
 
     private Command decide(Records.Row row, int release, Operation operation) {
         return new Command(UUID.randomUUID(), release, operation, row.id(), row.revision(), Map.of(), null, Map.of(),
-                null, operation == Operation.REVERSE ? row.position().reversible() : null);
+                null, operation != Operation.REVERSE ? null
+                        : row.position() != null ? row.position().reversible() : row.allocation().reversible());
     }
 
     private void race(Callable<Records.Row> a, Callable<Records.Row> b, String message) throws Exception {
@@ -226,6 +228,78 @@ class PlatformTest {
         race(() -> runtime.execute(worker, id, "doc", act(a, "领取", null)),
                 () -> runtime.execute(worker, id, "doc", act(b, "领取", null)), "余额");
         assertThat(runtime.list(worker, id, "doc", 1)).allSatisfy(r -> assertThat(r.position().balances()).containsEntry("可用", "2"));
+    }
+
+    private void verifyAllocations(Platform store, Records runtime, Platform.User admin,
+                                   Platform.User worker, Platform.User other) throws Exception {
+        var fields = List.of(new Field("party", "往来方", Kind.TEXT, true, List.of(), null),
+                new Field("value", "金额", Kind.NUMBER, true, List.of(), null));
+        var demand = new Module("due", "应收", fields, List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var supply = new Module("paid", "到账", fields, List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var rule = new Allocation(new Side("invoice", "value", "party"), new Side("payment", "value", "party"), "amount", "元");
+        var voucher = new Module("link", "核销", List.of(
+                new Field("invoice", "应收单", Kind.REFERENCE, true, List.of(), "due"),
+                new Field("payment", "到账单", Kind.REFERENCE, true, List.of(), "paid"),
+                new Field("amount", "核销金额", Kind.NUMBER, true, List.of(), null)),
+                List.of("草稿", "已核销"), List.of(new Action("确认", "草稿", "已核销", worker.role(), null)),
+                "*", "*", Scope.ALL, null, null, null, rule);
+        var definition = new Definition(1, "到账核销", List.of(demand, supply, voucher));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        var invoice = runtime.execute(worker, id, "due", create(Map.of("party", "甲", "value", "180")));
+        var payment = runtime.execute(worker, id, "paid", create(Map.of("party", "甲", "value", "100")));
+        var another = runtime.execute(worker, id, "due", create(Map.of("party", "甲", "value", "30")));
+        var wrong = runtime.execute(worker, id, "due", create(Map.of("party", "乙", "value", "100")));
+        var link = runtime.execute(worker, id, "link", allocate(invoice, payment, "100"));
+        var post = act(link, "确认", null);
+        assertThatThrownBy(() -> runtime.execute(other, id, "link", post)).isInstanceOf(ResponseStatusException.class);
+        var mismatch = runtime.execute(worker, id, "link", allocate(wrong, payment, "50"));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(mismatch, "确认", null))).hasMessageContaining("匹配");
+        var over = runtime.execute(worker, id, "link", allocate(another, payment, "30.000001"));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(over, "确认", null))).hasMessageContaining("应收剩余");
+        var posted = runtime.execute(worker, id, "link", post);
+        assertThat(runtime.execute(worker, id, "link", post)).isEqualTo(posted);
+        assertThat(posted.allocation().reversible()).isNull();
+        assertThat(remaining(runtime, worker, id, "due", invoice)).isEqualTo("80");
+        assertThat(remaining(runtime, worker, id, "paid", payment)).isEqualTo("0");
+        var duplicate = runtime.execute(worker, id, "link", allocate(another, payment, "1"));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(duplicate, "确认", null))).hasMessageContaining("到账剩余");
+        assertThat(runtime.history(worker, id, "link", 1, duplicate.id())).hasSize(1);
+        for (var changes : List.of(Map.of("party", "乙"), Map.of("value", "50"))) {
+            assertThatThrownBy(() -> runtime.execute(worker, id, "paid", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                    payment.id(), 1, changes, null))).hasMessageContaining("已有分配");
+        }
+        var active = runtime.list(admin, id, "link", 1).stream().filter(r -> r.id().equals(link.id())).findFirst().orElseThrow();
+        var undo = decide(active, 1, Operation.REVERSE);
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", undo)).isInstanceOf(ResponseStatusException.class);
+        var restored = runtime.execute(admin, id, "link", undo);
+        assertThat(restored.state()).isEqualTo("草稿");
+        assertThat(runtime.execute(admin, id, "link", undo)).isEqualTo(restored);
+        assertThat(runtime.history(admin, id, "link", 1, link.id()).getLast().entry().reverses()).isEqualTo(posted.revision());
+        assertThat(remaining(runtime, worker, id, "due", invoice)).isEqualTo("180");
+        assertThat(remaining(runtime, worker, id, "paid", payment)).isEqualTo("100");
+        assertThatThrownBy(() -> runtime.execute(admin, id, "link", new Command(UUID.randomUUID(), 1, Operation.REVERSE,
+                link.id(), restored.revision(), Map.of(), null, Map.of(), null, posted.revision()))).hasMessageContaining("冲销");
+        var second = runtime.execute(worker, id, "link", allocate(invoice, payment, "99.999999"));
+        race(() -> runtime.execute(worker, id, "link", act(duplicate, "确认", null)),
+                () -> runtime.execute(worker, id, "link", act(second, "确认", null)), "到账剩余");
+        var remaining = remaining(runtime, worker, id, "paid", payment);
+        assertThat(remaining).isIn("99", "0.000001");
+        var extra = runtime.execute(worker, id, "paid", create(Map.of("party", "甲", "value", "200")));
+        var extra2 = runtime.execute(worker, id, "paid", create(Map.of("party", "甲", "value", "200")));
+        var first = runtime.execute(worker, id, "link", allocate(another, extra, "20"));
+        var next = runtime.execute(worker, id, "link", allocate(another, extra2, "20"));
+        race(() -> runtime.execute(worker, id, "link", act(first, "确认", null)),
+                () -> runtime.execute(worker, id, "link", act(next, "确认", null)), "应收剩余");
+        assertThat(remaining(runtime, worker, id, "due", another)).isEqualTo(remaining.equals("99") ? "9" : "10");
+    }
+
+    private Command allocate(Records.Row invoice, Records.Row payment, String amount) {
+        return create(Map.of("invoice", invoice.id().toString(), "payment", payment.id().toString(), "amount", amount));
+    }
+
+    private String remaining(Records runtime, Platform.User user, UUID app, String key, Records.Row row) {
+        return runtime.list(user, app, key, 1).stream().filter(r -> r.id().equals(row.id()))
+                .findFirst().orElseThrow().allocation().remaining();
     }
 
     private Definition approval(String threshold) {

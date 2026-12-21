@@ -28,6 +28,8 @@ const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
 const regular = computed(() => mod.value.fields.filter(f => f.type !== 'DETAIL' && f.type !== 'FORMULA'))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
+const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
+  && (f.id === m.allocation?.demand.reference || f.id === m.allocation?.supply.reference)))?.allocation?.unit)
 const path = (key: string) => `apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
 const visible = computed(() => rows.value.filter(row =>
@@ -95,7 +97,7 @@ async function execute(row?: Row, action?: string, special?: keyof typeof operat
     const command = {
       release: props.app.active, operation: special ?? (action ? 'ACTION' : row ? 'UPDATE' : 'CREATE'),
       action: action ?? null, values: label ? {} : values.value, id: row?.id ?? null, revision: row?.revision ?? 0,
-      details: label ? {} : details.value, amount, reverses: special === 'REVERSE' ? row?.position?.reversible : undefined,
+      details: label ? {} : details.value, amount, reverses: special === 'REVERSE' ? row?.position?.reversible ?? row?.allocation?.reversible : undefined,
     }
     const key = mod.value.id + JSON.stringify(command)
     if (lastRequest?.key !== key) lastRequest = { key, id: crypto.randomUUID() }
@@ -152,7 +154,7 @@ async function showHistory(row: Row) {
     <p v-if="error && !form?.open && !transfer?.open" class="error" role="alert">{{ error }}</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th v-for="f in mod.fields" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th v-for="f in mod.fields" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
           <td v-for="f in mod.fields" :key="f.id" :data-label="f.label">
             <details v-if="f.type==='DETAIL' && row.details[f.id].length">
@@ -164,6 +166,7 @@ async function showHistory(row: Row) {
           <td v-if="mod.ledger && row.position" :data-label="`余额（${mod.ledger.unit}）`">
             <div v-for="(account,n) in mod.ledger.accounts" :key="account">{{ account }}{{ n ? '' : '（共享）' }}：{{ row.position.balances[account] }}</div>
           </td>
+          <td v-if="allocationUnit" :data-label="`待分配（${allocationUnit}）`">{{ row.allocation?.remaining }}</td>
           <td data-label="状态"><span class="badge">{{ row.state }}</span>
             <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}</p>
             <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}` : '共享池' }}</p>
@@ -179,6 +182,7 @@ async function showHistory(row: Row) {
             </template>
             <button v-if="row.pending?.withdrawable" @click="execute(row,undefined,'WITHDRAW')">撤回申请</button>
             <button v-if="row.position?.reversible" @click="execute(row,undefined,'REVERSE')">冲销第 {{ row.position.reversible }} 版流水</button>
+            <button v-if="row.allocation?.reversible" @click="execute(row,undefined,'REVERSE')">冲销分配</button>
             <button class="link" @click="showHistory(row)"><Clock />历史</button>
           </div></td>
         </tr></tbody>
@@ -201,7 +205,7 @@ async function showHistory(row: Row) {
           </select>
           <select v-else-if="f.type==='REFERENCE' && f.target" v-model="values[f.id]" :required="f.required">
             <option value="">请选择</option>
-            <option v-for="r in related[f.target]" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}</option>
+            <option v-for="r in related[f.target]" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
           </select>
           <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
         </label>
@@ -231,7 +235,7 @@ async function showHistory(row: Row) {
   </dialog>
   <dialog ref="timeline"><h2>操作历史</h2>
     <p v-for="event in history" :key="event.revision"><b>{{ event.login }} · {{ event.operation }}</b><br>
-      <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
+      <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
       {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}</p>
     <button @click="timeline?.close()">关闭</button>
   </dialog>

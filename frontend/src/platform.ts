@@ -11,6 +11,8 @@ export interface Field {
 }
 export interface Rule { field: string; op: keyof typeof operators; value: string }
 export interface Ledger { resource: string; opening: string; quantity: string; unit: string; accounts: string[] }
+export interface AllocationSide { reference: string; total: string; match: string | null }
+export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string }
 export interface Move { from: string; to: string; partial: boolean }
 export interface Step { role: string; all: boolean; when: Rule | null }
 export interface Action {
@@ -23,6 +25,7 @@ export interface Module {
   id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
+  allocation?: Allocation | null
   reminder?: { date: string; state: string } | null
   claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
 }
@@ -39,6 +42,7 @@ export type Details = Record<string, Record<string, string>[]>
 export interface Row {
   id: string; revision: number; state: string; values: Record<string, string>; actions: string[]; details: Details
   position: { balances: Record<string, string>; reversible: number | null } | null
+  allocation: { unit: string; remaining: string | null; reversible: number | null } | null
   pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean } | null
   holder: { login: string; mine: boolean; since: string } | null
 }
@@ -70,6 +74,11 @@ function condition(module: Module, check: Rule) {
 export function explain(module: Module, action: Action) {
   const when = action.when ? `，且${condition(module, action.when)}` : ''
   const start = `当状态为「${action.from}」${when}时，${action.role === '*' ? '所有有权查看者' : action.role || '管理员'}可执行「${action.name}」`
+  if (module.allocation) {
+    const rule = module.allocation
+    const label = (id: string) => module.fields.find(f => f.id === id)?.label || '未选择字段'
+    return `${start}，从「${label(rule.supply.reference)}」向「${label(rule.demand.reference)}」分配「${label(rule.quantity)}」（${rule.unit}），${rule.supply.match ? '匹配字段须一致，' : ''}不得超过任一方剩余量，成功后转为「${action.to}」。`
+  }
   if (action.move) {
     const m = action.move
     return `${start}，从「${m.from}」${m.partial ? '按输入量' : '全额'}转至「${m.to}」，${m.partial ? '来源清零后' : ''}转为「${action.to}」。`

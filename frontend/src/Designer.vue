@@ -44,6 +44,28 @@ const operands = computed(() => mod.value.fields.filter(f => f.type === 'NUMBER'
 const activitySources = computed(() => app.value.definition.modules.filter(m => m.id!==mod.value.id
   && m.actions.length && m.fields.some(f=>f.target===mod.value.id)))
 const activity = computed(() => activitySources.value.find(m=>m.id===mod.value.claim?.recycle?.source))
+const sides = [{ key: 'demand', label: '需求方' }, { key: 'supply', label: '供给方' }] as const
+const numeric = computed(() => quantities.value.filter(f => f.type === 'NUMBER'))
+function endpointFields(reference: string) {
+  const target = resources.value.find(f => f.id === reference)?.target
+  return app.value.definition.modules.find(m => m.id === target)?.fields.filter(f => f.required && !f.visibleRole) ?? []
+}
+function toggleAllocation() {
+  if (mod.value.allocation) {
+    mod.value.allocation = null
+    return
+  }
+  const refs = resources.value
+  const side = (f?: Field) => ({ reference: f?.id ?? '', total: '', match: null })
+  mod.value.allocation = {
+    demand: side(refs[0]), supply: side(refs.find(f => f.target !== refs[0].target)),
+    quantity: numeric.value[0].id, unit: '',
+  }
+  if (!mod.value.actions.length) {
+    addAction()
+    mod.value.actions[0].name = '确认分配'
+  }
+}
 
 async function showVersions() {
   busy.value = true
@@ -171,7 +193,7 @@ async function save(publish: boolean, migrate = false) {
         <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />移除模块</button>
       </div>
       <div class="examples">
-        <button v-for="v in ['字段','状态与动作','岗位权限','待办与领取','分账','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
+        <button v-for="v in ['字段','状态与动作','岗位权限','待办与领取','分账','跨单分配','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
       </div>
       <template v-if="tab === '字段'">
         <p>每个字段都是表单中的一项，也会显示为列表的一列。</p>
@@ -249,11 +271,11 @@ async function save(publish: boolean, migrate = false) {
             <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null})">+ 添加审批节点</button>
           </div>
           <div class="row-line">
-            <button v-if="!mod.ledger" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="!mod.ledger && !mod.allocation" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
             <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
           <p>{{ explain(mod,a) }}</p>
         </div>
-        <button class="link" @click="addAction"><Plus />添加动作</button>
+        <button class="link" :disabled="!!mod.allocation && !!mod.actions.length" @click="addAction"><Plus />添加动作</button>
       </template>
       <template v-else-if="tab==='需求与确认'">
         <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
@@ -275,7 +297,7 @@ async function save(publish: boolean, migrate = false) {
         </div>
         <h3>共享池领取</h3>
         <p>面向本部门或全部记录。领取后只有持有人和管理员可以办理；退回共享池后释放名额。</p>
-        <button :disabled="!!mod.ledger || mod.actions.some(a=>a.approval)" @click="mod.claim=mod.claim?null:{role:mod.writeRole,limit:200}">{{ mod.claim ? '关闭领取' : '启用领取' }}</button>
+        <button :disabled="!!mod.ledger || !!mod.allocation || mod.actions.some(a=>a.approval)" @click="mod.claim=mod.claim?null:{role:mod.writeRole,limit:200}">{{ mod.claim ? '关闭领取' : '启用领取' }}</button>
         <div class="grid" v-if="mod.claim">
           <label>领取岗位<input v-model="mod.claim.role" maxlength="40"></label>
           <label>每人名额<input v-model.number="mod.claim.limit" type="number" min="1" max="100000"></label>
@@ -302,7 +324,7 @@ async function save(publish: boolean, migrate = false) {
       <template v-else-if="tab==='分账'">
         <h3>共享额度与单据余额</h3>
         <p>先建立资源台账及必填数字期初量，再在本模块添加必填关联和数量。两个模块需使用相同查看岗位、全部记录范围；绑定字段不能另设可见岗位。</p>
-        <button :disabled="mod.actions.some(a=>a.approval) || (!mod.ledger && (!resources.length || !quantities.length))" @click="toggleLedger">{{ mod.ledger ? '移除分账' : '启用分账' }}</button>
+        <button :disabled="!!mod.allocation || mod.actions.some(a=>a.approval) || (!mod.ledger && (!resources.length || !quantities.length))" @click="toggleLedger">{{ mod.ledger ? '移除分账' : '启用分账' }}</button>
         <div v-if="mod.ledger" class="grid">
           <label>资源关联<select v-model="mod.ledger.resource" @change="mod.ledger.opening=''">
             <option v-for="f in resources" :key="f.id" :value="f.id">{{ f.label }}</option>
@@ -319,6 +341,34 @@ async function save(publish: boolean, migrate = false) {
           </label>
           <p class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
         </div>
+      </template>
+      <template v-else-if="tab==='跨单分配'">
+        <h3>把一笔供给分配给一笔需求</h3>
+        <p>例如到账核销应收。先建两个无动作的台账，各设必填总量，再在新模块添加两个必填关联和一个必填数字。三个模块须查看岗位一致、全部记录可见，绑定字段不能另设可见岗位。</p>
+        <button :disabled="!mod.allocation && (!!mod.ledger || !!mod.claim || mod.actions.length>1 || mod.actions.some(a=>a.approval) || mod.states.length>2 || new Set(resources.map(f=>f.target)).size<2 || !numeric.length)"
+          @click="toggleAllocation">{{ mod.allocation ? '移除跨单分配' : '启用跨单分配' }}</button>
+        <template v-if="mod.allocation">
+          <div class="rule" v-for="side in sides" :key="side.key">
+            <div class="grid">
+              <label>{{ side.label }}关联<select v-model="mod.allocation[side.key].reference"
+                @change="mod.allocation[side.key].total=''; mod.allocation[side.key].match=null">
+                <option v-for="f in resources" :key="f.id" :value="f.id">{{ f.label }}</option>
+              </select></label>
+              <label>{{ side.label }}总量<select v-model="mod.allocation[side.key].total">
+                <option v-for="f in endpointFields(mod.allocation[side.key].reference).filter(f=>f.type==='NUMBER' || f.total)" :key="f.id" :value="f.id">{{ f.label }}</option>
+              </select></label>
+              <label>{{ side.label }}匹配字段<select v-model="mod.allocation[side.key].match">
+                <option :value="null">不限</option>
+                <option v-for="f in endpointFields(mod.allocation[side.key].reference).filter(f=>['TEXT','CHOICE','REFERENCE'].includes(f.type))" :key="f.id" :value="f.id">{{ f.label }}</option>
+              </select></label>
+            </div>
+          </div>
+          <div class="grid">
+            <label>分配量<select v-model="mod.allocation.quantity"><option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
+            <label>分配单位<input v-model="mod.allocation.unit" maxlength="40" placeholder="元、件、小时…"></label>
+          </div>
+          <p>如需限定同一客户或物品，请成对选择匹配字段。“状态与动作”中唯一的动作负责扣减双方剩余量，可设置执行岗位与条件。管理员冲销后恢复双方余额。发布后不可更换绑定或单位。</p>
+        </template>
       </template>
       <template v-else>
         <p>填写与成员一致的岗位名称。留空仅管理员可用，* 表示所有登录成员。填报和执行动作也需要查看权限。</p>

@@ -1,0 +1,131 @@
+package com.newform.studio.platform;
+
+import com.newform.studio.platform.Definition.Module;
+import com.newform.studio.platform.Definition.Side;
+import org.jooq.DSLContext;
+
+import java.math.BigDecimal;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+
+import static com.newform.studio.platform.Definition.require;
+import static org.jooq.impl.DSL.*;
+
+final class AllocationBook {
+    record Status(String unit, String remaining, Integer reversible) {}
+
+    private record Endpoint(Module voucher, Side side, String column) {
+        String moduleId() {
+            return voucher.field(side.reference()).target();
+        }
+
+        Map<UUID, BigDecimal> used(DSLContext tx, UUID app, List<UUID> ids) {
+            var key = field(name(column), UUID.class);
+            var delta = field("case when reverses is null then amount else -amount end", BigDecimal.class);
+            return tx.select(key, sum(delta)).from(table(name("nf_allocation")))
+                    .where(field(name("app_id"), UUID.class).eq(app))
+                    .and(field(name("module_id"), String.class).eq(voucher.id()))
+                    .and(key.in(ids)).groupBy(key).fetchMap(key, sum(delta));
+        }
+
+        String lockAndCheck(DSLContext tx, UUID app, Definition definition, UUID id, BigDecimal amount, boolean reversing) {
+            var target = definition.module(moduleId());
+            var record = tx.select().from(Records.tableFor(app, target))
+                    .where(field(name("id"), UUID.class).eq(id)).forUpdate().fetchOne();
+            require(record != null, target.name() + "：关联记录不存在");
+            if (reversing) return null;
+            var total = record.get("f_" + side.total(), BigDecimal.class);
+            var remaining = total.subtract(used(tx, app, List.of(id)).getOrDefault(id, BigDecimal.ZERO));
+            require(amount.compareTo(remaining) <= 0, target.name() + "剩余 " + decimal(remaining)
+                    + " " + voucher.allocation().unit() + "，不能超额分配");
+            return side.match() == null ? null : record.get("f_" + side.match(), String.class);
+        }
+    }
+
+    private static Endpoint endpoint(Definition definition, Module module) {
+        for (var m : definition.modules()) {
+            var rule = m.allocation();
+            if (rule == null) continue;
+            var demand = new Endpoint(m, rule.demand(), "demand_id");
+            var supply = new Endpoint(m, rule.supply(), "supply_id");
+            if (module.id().equals(demand.moduleId())) return demand;
+            if (module.id().equals(supply.moduleId())) return supply;
+        }
+        return null;
+    }
+
+    static void checkExisting(DSLContext tx, UUID app, Definition definition, Module voucher) {
+        var rule = voucher.allocation();
+        for (var side : List.of(rule.demand(), rule.supply())) {
+            var target = definition.module(voucher.field(side.reference()).target());
+            require(!tx.fetchExists(Records.tableFor(app, target),
+                    field(name("f_" + side.total()), BigDecimal.class).lt(BigDecimal.ZERO)),
+                    target.name() + "存在负数总量，不能启用分配");
+        }
+    }
+
+    static void checkWrite(DSLContext tx, UUID app, Definition definition, Module module,
+                           Map<String, String> before, Records.Row saved) {
+        var endpoint = endpoint(definition, module);
+        if (endpoint == null) return;
+        var side = endpoint.side();
+        require(new BigDecimal(saved.values().get(side.total())).signum() >= 0, "分配总量不能为负数");
+        if (before == null) return;
+        if (!before.get(side.total()).equals(saved.values().get(side.total()))
+                || side.match() != null && !before.get(side.match()).equals(saved.values().get(side.match()))) {
+            require(endpoint.used(tx, app, List.of(saved.id())).isEmpty(), "已有分配流水，不能修改总量或匹配字段");
+        }
+    }
+
+    static void apply(DSLContext tx, UUID app, Definition definition, Module voucher, Records.Row row, Integer reverses) {
+        var rule = voucher.allocation();
+        var demand = UUID.fromString(row.values().get(rule.demand().reference()));
+        var supply = UUID.fromString(row.values().get(rule.supply().reference()));
+        var amount = new BigDecimal(row.values().get(rule.quantity()));
+        require(amount.signum() > 0, "分配量必须为正数");
+        if (reverses != null) {
+            require(reverses == row.revision() && tx.fetchOne("""
+                    select 1 from nf_allocation where app_id=? and module_id=? and record_id=? and revision=?
+                    and demand_id=? and supply_id=? and amount=? and reverses is null
+                    """, app, voucher.id(), row.id(), reverses, demand, supply, amount) != null, "只能冲销当前生效的分配");
+        }
+        // One rule per endpoint makes demand-before-supply a consistent lock order, including reversals.
+        var left = new Endpoint(voucher, rule.demand(), "demand_id")
+                .lockAndCheck(tx, app, definition, demand, amount, reverses != null);
+        var right = new Endpoint(voucher, rule.supply(), "supply_id")
+                .lockAndCheck(tx, app, definition, supply, amount, reverses != null);
+        require(Objects.equals(left, right), "分配双方的匹配字段不一致");
+        tx.execute("""
+                insert into nf_allocation(app_id,module_id,record_id,revision,demand_id,supply_id,amount,reverses)
+                values(?,?,?,?,?,?,?,?)
+                """, app, voucher.id(), row.id(), row.revision() + 1, demand, supply, amount, reverses);
+    }
+
+    static Map<UUID, Status> load(DSLContext tx, UUID app, Definition definition, Module module,
+                                  List<Records.Row> rows, boolean admin) {
+        var result = new HashMap<UUID, Status>();
+        if (module.allocation() != null) {
+            for (var row : rows) {
+                boolean posted = !row.state().equals(module.states().getFirst());
+                result.put(row.id(), new Status(module.allocation().unit(), null, admin && posted ? row.revision() : null));
+            }
+            return result;
+        }
+        var endpoint = endpoint(definition, module);
+        if (endpoint == null) return Map.of();
+        var used = endpoint.used(tx, app, rows.stream().map(Records.Row::id).toList());
+        for (var row : rows) {
+            var total = new BigDecimal(row.values().get(endpoint.side().total()));
+            var remaining = total.subtract(used.getOrDefault(row.id(), BigDecimal.ZERO));
+            result.put(row.id(), new Status(endpoint.voucher().allocation().unit(), decimal(remaining), null));
+        }
+        return result;
+    }
+
+    private static String decimal(BigDecimal value) {
+        return value.stripTrailingZeros().toPlainString();
+    }
+}

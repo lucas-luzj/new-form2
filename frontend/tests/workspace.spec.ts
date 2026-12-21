@@ -192,6 +192,59 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await click('确认迁移并发布')
   await expect(page.getByRole('cell', { name: '3000.5' })).toBeVisible()
   await click('应用中心')
+  await click('新建应用')
+  await page.getByLabel('应用名称').fill('工时分配')
+  const addRequired = async (label: string, target?: string) => {
+    await click('添加字段')
+    const field = page.locator('.field-row').last()
+    await field.getByLabel('字段名称').fill(label)
+    await field.getByLabel('类型').selectOption(target ? 'REFERENCE' : 'NUMBER')
+    await field.getByLabel('必填').check()
+    if (target) await field.getByLabel('关联到').selectOption({ label: target })
+  }
+  for (const name of ['工单', '工时包', '分配单']) {
+    if (name !== '工单') await click('添加模块')
+    await page.getByLabel('模块名称').fill(name)
+    if (name === '分配单') {
+      await addRequired('需求单', '工单')
+      await addRequired('来源包', '工时包')
+    }
+    await addRequired('小时数')
+    await click('岗位权限')
+    await page.getByLabel('可见记录').selectOption('ALL')
+  }
+  await click('跨单分配')
+  await click('启用跨单分配')
+  for (const side of ['需求方', '供给方']) {
+    await page.getByLabel(`${side}总量`).selectOption({ label: '小时数' })
+  }
+  await page.getByLabel('分配单位').fill('小时')
+  await click('发布并运行')
+  for (const [name, hours] of [['工单', '8'], ['工时包', '5'], ['分配单', '3']]) {
+    await click(name)
+    await click(`新建${name}`)
+    const form = page.getByRole('dialog')
+    await form.getByLabel('名称').fill(`${name}一`)
+    if (name === '分配单') {
+      await form.getByLabel('需求单').selectOption({ index: 1 })
+      await form.getByLabel('来源包').selectOption({ index: 1 })
+    }
+    await form.getByLabel('小时数').fill(hours)
+    await click('保存记录')
+    await expect(page.getByRole('cell', { name: `${name}一` })).toBeVisible()
+  }
+  await click('确认分配')
+  await expect(page.getByRole('button', { name: '冲销分配' })).toBeVisible()
+  await click('工时包')
+  await expect(page.getByRole('cell', { name: '2', exact: true })).toBeVisible()
+  await click('工单')
+  await expect(page.getByRole('cell', { name: '5', exact: true })).toBeVisible()
+  await click('分配单')
+  await click('冲销分配')
+  await expect(page.getByRole('button', { name: '确认分配' })).toBeVisible()
+  await click('工时包')
+  await expect(page.getByRole('cell', { name: '5', exact: true })).toHaveCount(2)
+  await click('应用中心')
   await click('退出登录')
   await click('登录')
   await page.getByLabel('账号').fill('测试主管')
