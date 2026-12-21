@@ -28,13 +28,19 @@ import static org.jooq.impl.DSL.*;
 import static org.springframework.http.HttpStatus.*;
 
 class Records {
-    enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, CLAIM, RELEASE, OPEN_COUNT, POST_COUNT, CANCEL_COUNT }
+    enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, HANDOFF, CLAIM, RELEASE, OPEN_COUNT, POST_COUNT, CANCEL_COUNT }
     enum Channel { DESKTOP, CARD, SCAN }
     record Command(UUID requestId, int release, Operation operation, UUID id, int revision,
                    Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
-                   String amount, Integer reverses, @JsonInclude(JsonInclude.Include.NON_NULL) Channel channel) {
+                   String amount, Integer reverses, @JsonInclude(JsonInclude.Include.NON_NULL) Channel channel,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) Approvals.Handoff handoff) {
         Command {
             if (details == null) details = Map.of();
+        }
+        Command(UUID requestId, int release, Operation operation, UUID id, int revision,
+                Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
+                String amount, Integer reverses, Channel channel) {
+            this(requestId, release, operation, id, revision, values, action, details, amount, reverses, channel, null);
         }
         Command(UUID requestId, int release, Operation operation, UUID id, int revision,
                 Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
@@ -53,7 +59,8 @@ class Records {
                Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
                Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files,
                LedgerBook.Stock stock) {}
-    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry, LocalDate due, String channel) {}
+    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry, LocalDate due,
+                 String channel, Approvals.Handoff handoff) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
     record Suggestion(int release, UUID record, int revision, String action) {}
     record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
@@ -300,6 +307,18 @@ class Records {
         });
     }
 
+    Approvals.Choices handoffChoices(User user, UUID app, String key, int release, UUID id) {
+        user.requireAdmin();
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var module = definition.module(key);
+            var row = tx.select(DEPT).from(tableFor(app, module)).where(ID.eq(id)).forShare().fetchOne();
+            if (row == null) throw new ResponseStatusException(NOT_FOUND, "记录不存在");
+            return Approvals.choices(platform, tx, app, definition, module, id, row.value1());
+        });
+    }
+
     List<Event> history(User user, UUID app, String key, int release, UUID id) {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
@@ -327,7 +346,8 @@ class Records {
                            coalesce(p.destination,case when a.reverses is null then a.demand_id else a.supply_id end::text) as destination,
                            coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses,p.line,
                            h.result->'values'->>?::text as original_date,h.result->>'state' as original_state,
-                           coalesce(h.payload->>'channel', h.payload->'command'->>'channel') as channel
+                           coalesce(h.payload->>'channel', h.payload->'command'->>'channel') as channel,
+                           case when ? then h.payload->'handoff' end as handoff
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
                     left join nf_allocation a using (app_id,module_id,record_id,revision)
@@ -335,17 +355,18 @@ class Records {
                     where h.app_id=? and h.module_id=? and h.record_id=?
                     union all
                     select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
-                           revision,release,occurred_at::text,null,null,null,null,null,null,null,null
+                           revision,release,occurred_at::text,null,null,null,null,null,null,null,null,null
                     from nf_auto_release join nf_user u on former_holder=u.id
                     where app_id=? and module_id=? and record_id=? order by revision,line
-                    """, module.reminder() == null ? null : module.reminder().date(), app, key, id, app, key, id).map(r -> {
+                    """, module.reminder() == null ? null : module.reminder().date(), user.admin(), app, key, id, app, key, id).map(r -> {
                 int version = r.get(3, int.class);
                 var reminder = reminders.get(version);
                 var date = r.get("original_date", String.class);
                 var due = reminder != null && date != null && reminder.state().equals(r.get("original_state"))
                         ? reminder.due(LocalDate.parse(date)) : null;
                 return new Event(r.get(0, String.class), r.get(1, String.class), r.get(2, int.class), version,
-                        r.get(4, String.class), LedgerBook.entry(r), due, r.get("channel", String.class));
+                        r.get(4, String.class), LedgerBook.entry(r), due, r.get("channel", String.class),
+                        r.get("handoff") == null ? null : platform.mapper.readValue(r.get("handoff").toString(), Approvals.Handoff.class));
             });
         });
     }
@@ -382,6 +403,7 @@ class Records {
         boolean writing = cmd.operation == Operation.CREATE || cmd.operation == Operation.UPDATE;
         require(writing || cmd.values.isEmpty() && cmd.details.isEmpty() && uploads.isEmpty(), "办理时不能同时修改字段");
         require((cmd.operation == Operation.ACTION) == (cmd.action != null)
+                && (cmd.operation == Operation.HANDOFF) == (cmd.handoff != null)
                 && (cmd.operation == Operation.ACTION || cmd.operation == Operation.APPROVE || cmd.operation == Operation.POST_COUNT || cmd.amount == null)
                 && (cmd.operation == Operation.REVERSE) == (cmd.reverses != null), "办理参数与操作不匹配");
         return c -> {
@@ -394,7 +416,7 @@ class Records {
             if (writing && !user.allows(module.writeRole())) {
                 throw new ResponseStatusException(FORBIDDEN, "没有填报权限");
             }
-            if (cmd.operation == Operation.REVERSE) user.requireAdmin();
+            if (cmd.operation == Operation.REVERSE || cmd.operation == Operation.HANDOFF) user.requireAdmin();
             var metadata = Attachments.validate(projected, uploads);
             var payload = platform.mapper.writeValueAsString(metadata.isEmpty() ? cmd : Map.of("command", cmd, "files", metadata));
             var context = platform.mapper.writeValueAsString(user);
@@ -476,6 +498,10 @@ class Records {
                         Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
                     }
                     operation = cmd.action;
+                } else if (cmd.operation == Operation.HANDOFF) {
+                    Approvals.handoff(platform, tx, app, definition, module, id, existing.get(DEPT), cmd.handoff);
+                    state = current.state;
+                    operation = "审批转交";
                 } else if (cmd.operation == Operation.REVERSE) {
                     if (module.allocation() != null) {
                         AllocationBook.apply(tx, app, definition, module, current, cmd.reverses);

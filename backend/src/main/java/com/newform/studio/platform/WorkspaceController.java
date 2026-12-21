@@ -408,6 +408,12 @@ class WorkspaceController {
         return withRecords(current(session), path, (runtime, user) -> runtime.batch(user, app, module, commands));
     }
 
+    @GetMapping({LIVE + "/{id}/handoff", SIM + "/{id}/handoff"})
+    Approvals.Choices handoff(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                             @PathVariable String module, @PathVariable UUID id, @RequestParam int release) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.handoffChoices(user, app, module, release, id));
+    }
+
     @GetMapping({LIVE + "/{id}/history", SIM + "/{id}/history"})
     List<Records.Event> history(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app, @PathVariable String module,
                                  @PathVariable UUID id, @RequestParam int release) {

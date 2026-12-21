@@ -16,6 +16,64 @@ import static com.newform.studio.platform.Definition.require;
 import static org.springframework.http.HttpStatus.FORBIDDEN;
 
 final class Approvals {
+    record Handoff(String from, String to, String reason) {}
+    record Choices(List<String> assignees, List<String> replacements) {}
+    private record Seats(UUID process, int step, String role, Choices choices) {}
+
+    private static Seats seats(Platform platform, DSLContext tx, UUID app, Definition definition, Module module,
+                               UUID record, String department) {
+        var process = tx.fetchOne("""
+                select id,current_step,release,initiator from nf_approval
+                where app_id=? and module_id=? and record_id=? and outcome is null
+                """, app, module.id(), record);
+        require(process != null, "没有等待中的审批");
+        var id = process.get(0, UUID.class);
+        int step = process.get(1, int.class);
+        var tasks = tx.fetch("""
+                select u.login,t.role_name from nf_task t join nf_user u on u.id=t.assignee
+                where t.process_id=? and t.step=? and t.decision is null order by u.login
+                """, id, step);
+        require(!tasks.isEmpty(), "当前节点没有可转交的任务");
+        String role = tasks.getFirst().get(1, String.class);
+        var original = platform.release(tx, app, process.get(2, int.class)).module(module.id());
+        boolean all = original.scope() == Definition.Scope.ALL && module.scope() == Definition.Scope.ALL;
+        var candidates = tx.fetch("""
+                select distinct u.id,u.login,i.department,u.administrator from nf_identity i join nf_user u on u.id=i.id
+                where i.role_name=? and (? or i.department=?) and u.id<>?
+                  and not exists(select 1 from nf_task t where t.process_id=? and t.step=? and t.assignee=u.id)
+                order by u.login
+                """, role, all, department, process.get(3, UUID.class), id, step);
+        var replacements = candidates.stream().map(r -> new User(r.get(0, UUID.class), r.get(1, String.class),
+                        r.get(2, String.class), role, r.get(3, boolean.class)))
+                .filter(u -> module.project(u, definition).readable(u)
+                        && (module.scope() != Definition.Scope.OWN || tx.fetchExists(Records.tableFor(app, module),
+                        Records.scope(u, module).and(org.jooq.impl.DSL.field("id", UUID.class).eq(record)))))
+                .map(User::login).distinct().toList();
+        return new Seats(id, step, role, new Choices(tasks.getValues(0, String.class), replacements));
+    }
+
+    static Choices choices(Platform platform, DSLContext tx, UUID app, Definition definition, Module module,
+                           UUID record, String department) {
+        return seats(platform, tx, app, definition, module, record, department).choices;
+    }
+
+    static void handoff(Platform platform, DSLContext tx, UUID app, Definition definition, Module module,
+                        UUID record, String department, Handoff input) {
+        require(input.reason != null && !input.reason.isBlank() && input.reason.length() <= 300, "请填写转交原因，最多 300 字");
+        var seats = seats(platform, tx, app, definition, module, record, department);
+        require(input.from != null && seats.choices.assignees.contains(input.from), "原审批人没有待处理任务");
+        require(input.to != null && seats.choices.replacements.contains(input.to), "接收人不符合当前转交条件");
+        var updated = tx.fetchOne("""
+                update nf_task set assignee=(select id from nf_user where login=?)
+                where process_id=? and step=? and assignee=(select id from nf_user where login=?) and decision is null
+                returning assignee
+                """, input.to, seats.process, seats.step, input.from);
+        require(updated != null, "审批任务已变化，请刷新");
+        tx.execute("""
+                insert into nf_outbox(app_id,module_id,record_id,recipient,role_name,subject) values(?,?,?,?,?,?)
+                """, app, module.id(), record, updated.get(0, UUID.class), seats.role, "收到转交的审批任务 · 第 " + seats.step + " 步");
+    }
+
     record Pending(int release, int step, String role, boolean unanimous, boolean assigned, boolean withdrawable,
                    Boolean partial, String agreed) {
         Pending {

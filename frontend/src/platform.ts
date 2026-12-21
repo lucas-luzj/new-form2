@@ -96,8 +96,10 @@ export interface Row {
   holder: { login: string; mine: boolean; since: string } | null
   stock: { unit: string; available: string; allowed: boolean; cutoff: string | null; book: string | null } | null
 }
+export interface Handoff { from: string; to: string; reason: string }
 export interface HistoryItem {
   login: string; operation: string; revision: number; release: number; time: string
+  handoff: Handoff | null
   due: string | null
   channel: 'DESKTOP' | 'CARD' | 'SCAN' | null
   entry: { source: string; destination: string; amount: string; reverses: number | null } | null

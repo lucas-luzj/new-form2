@@ -6,7 +6,7 @@ import Reports from './Reports.vue'
 import Assistant from './Assistant.vue'
 import ListPreferences from './ListPreferences.vue'
 import ScanDesk from './ScanDesk.vue'
-import type { Metric, ReportGroup } from './platform'
+import type { Handoff, Metric, ReportGroup } from './platform'
 import { api, can, condition, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
@@ -61,6 +61,8 @@ const busy = ref(false)
 const error = ref('')
 const form = ref<HTMLDialogElement>()
 const transfer = ref<HTMLDialogElement>()
+const handoffDialog = ref<HTMLDialogElement>()
+const handoff = ref<{ row: Row; assignees: string[]; replacements: string[]; input: Handoff }>()
 const partial = ref<{ row: Row; action?: string; source: string; amount: string; counting?: boolean }>()
 const assigned = ref(false)
 const timeline = ref<HTMLDialogElement>()
@@ -152,7 +154,7 @@ function act(row: Row, action: string) {
     transfer.value?.showModal()
   } else execute(row, action)
 }
-const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池',
+const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', HANDOFF: '审批转交', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池',
   OPEN_COUNT: '开始盘点', POST_COUNT: '盘点入账', CANCEL_COUNT: '取消盘点' }
 function count(row: Row) {
   error.value = ''
@@ -165,6 +167,16 @@ function approve(row: Row) {
   const source = mod.value.ledger.accounts[1]
   partial.value = { row, source, amount: row.pending.agreed ?? row.position?.balances[source] ?? '' }
   transfer.value?.showModal()
+}
+async function startHandoff(row: Row) {
+  busy.value = true
+  error.value = ''
+  try {
+    const choices = await api<{ assignees: string[]; replacements: string[] }>(`${path(mod.value.id)}/${row.id}/handoff?release=${props.app.active}`)
+    handoff.value = { row, ...choices, input: { from: '', to: '', reason: '' } }
+    handoffDialog.value?.showModal()
+  } catch (e) { error.value = (e as Error).message }
+  finally { busy.value = false }
 }
 let lastRequest: { key: string; id: string } | undefined
 async function execute(row?: Row, action?: string, special?: keyof typeof operations, amount?: string) {
@@ -179,6 +191,7 @@ async function execute(row?: Row, action?: string, special?: keyof typeof operat
       channel: scanning.value ? 'SCAN' : mobile.value ? 'CARD' : 'DESKTOP',
       action: action ?? null, values: label ? {} : values.value, id: row?.id ?? null, revision: row?.revision ?? 0,
       details: label ? {} : details.value, amount, reverses: special === 'REVERSE' ? row?.position?.reversible ?? row?.allocation?.reversible : undefined,
+      handoff: special === 'HANDOFF' ? handoff.value?.input : undefined,
     }
     const key = mod.value.id + JSON.stringify(command)
     if (lastRequest?.key !== key) lastRequest = { key, id: crypto.randomUUID() }
@@ -199,6 +212,7 @@ async function execute(row?: Row, action?: string, special?: keyof typeof operat
     lastRequest = undefined
     form.value?.close()
     transfer.value?.close()
+    handoffDialog.value?.close()
     search.value = ''
     status.value = ''
     await refresh()
@@ -254,7 +268,7 @@ async function showHistory(row: Row) {
         @filter="status=$event" @imported="focused=undefined; assigned=false; search=''; status=''; refresh()" />
       <small>{{ visible.length }} 条记录</small>
     </div>
-    <p v-if="error && !form?.open && !transfer?.open" class="error" role="alert">{{ error }}</p>
+    <p v-if="error && !form?.open && !transfer?.open && !handoffDialog?.open" class="error" role="alert">{{ error }}</p>
     <div v-if="!scanning || scanned" class="table-wrap">
       <table>
         <thead><tr><th v-for="f in shown" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th v-if="allocationUnit">分配进度</th><th>状态</th><th>操作</th></tr></thead>
@@ -295,6 +309,7 @@ async function showHistory(row: Row) {
               <button @click="execute(row,undefined,'REJECT')">审批退回</button>
             </template>
             <button v-if="row.pending?.withdrawable" @click="execute(row,undefined,'WITHDRAW')">撤回申请</button>
+            <button v-if="user.admin && row.pending" @click="startHandoff(row)">转交审批</button>
             <button v-if="row.position?.reversible" @click="execute(row,undefined,'REVERSE')">冲销第 {{ row.position.reversible }} 版流水</button>
             <button v-if="row.allocation?.reversible" @click="execute(row,undefined,'REVERSE')">冲销分配</button>
             <template v-if="row.stock?.allowed">
@@ -380,8 +395,32 @@ async function showHistory(row: Row) {
       <div class="actions"><button type="button" :disabled="busy" @click="transfer?.close()">取消</button><button :disabled="busy" class="primary">确认办理</button></div>
     </form>
   </dialog>
+  <dialog ref="handoffDialog" @cancel="busy && $event.preventDefault()" @close="error=''; handoff=undefined">
+    <form v-if="handoff" @submit.prevent="execute(handoff.row,undefined,'HANDOFF')">
+      <h2>转交审批 · 第 {{ handoff.row.pending?.step }} 步</h2>
+      <p>只替换一个未处理的「{{ handoff.row.pending?.role }}」席位，不改变已签意见、审批路线或冻结量。</p>
+      <label>原审批人<select v-model="handoff.input.from" required>
+        <option value="" disabled>请选择未处理的审批人</option>
+        <option v-for="name in handoff.assignees" :key="name">{{ name }}</option>
+      </select></label>
+      <template v-if="handoff.replacements.length">
+        <label>接收人<select v-model="handoff.input.to" required>
+          <option value="" disabled>请选择接收人</option>
+          <option v-for="name in handoff.replacements" :key="name">{{ name }}</option>
+        </select></label>
+        <label>转交原因<input v-model.trim="handoff.input.reason" maxlength="300" required></label>
+      </template>
+      <p v-else class="notice">暂无符合条件的其他成员。请先在成员管理中核对部门和岗位。发起人、本节点已有成员不能接手。</p>
+      <p v-if="error" role="alert" class="error">{{ error }}</p>
+      <div class="actions">
+        <button type="button" :disabled="busy" @click="handoffDialog?.close()">取消</button>
+        <button class="primary" :disabled="busy || !handoff.input.from || !handoff.input.to || !handoff.input.reason">确认转交</button>
+      </div>
+    </form>
+  </dialog>
   <dialog ref="timeline"><h2>操作历史</h2>
     <p v-for="(event,i) in history" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
+      <span v-if="event.handoff">{{ event.handoff.from }} → {{ event.handoff.to }} · {{ event.handoff.reason }}<br></span>
       <span v-if="event.due">当时的截止日：{{ event.due }}<br></span>
       <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
       {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}{{ event.channel ? ` · ${channels[event.channel]}` : '' }}</p>

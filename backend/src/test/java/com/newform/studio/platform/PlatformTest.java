@@ -775,8 +775,36 @@ class PlatformTest {
         var smallStep = runtime.execute(reviewer, partialId, "bill", decide(smallHeld, 1, Operation.APPROVE));
         var zero = runtime.execute(cashier, partialId, "bill", approve(smallStep, "0"));
         store.save(admin, new Save(partialId, 1, definition), true);
-        var released = runtime.execute(second, partialId, "bill", new Command(UUID.randomUUID(), 2, Operation.APPROVE,
-                zero.id(), zero.revision(), Map.of(), null, Map.of(), "0", null));
+        var replacement = store.account(new Account("出纳丁", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
+        var outsider = store.account(new Account("异地出纳", UUID.randomUUID().toString(), "外地", "出纳"), false);
+        var choices = runtime.handoffChoices(admin, partialId, "bill", 2, zero.id());
+        assertThat(choices.assignees()).containsExactly(second.login());
+        assertThat(choices.replacements()).containsExactly(replacement.login());
+        assertThatThrownBy(() -> runtime.handoffChoices(worker, partialId, "bill", 2, zero.id()))
+                .isInstanceOf(ResponseStatusException.class);
+        java.util.function.Function<String, Command> handoff = target -> new Command(UUID.randomUUID(), 2, Operation.HANDOFF,
+                zero.id(), zero.revision(), Map.of(), null, Map.of(), null, null, null,
+                new Approvals.Handoff(second.login(), target, "审批人调岗"));
+        for (var invalid : List.of(cashier, worker, outsider, second)) {
+            assertThatThrownBy(() -> runtime.execute(admin, partialId, "bill", handoff.apply(invalid.login())))
+                    .hasMessageContaining("接收人");
+        }
+        var transfer = handoff.apply(replacement.login());
+        assertThatThrownBy(() -> runtime.execute(second, partialId, "bill", transfer)).isInstanceOf(ResponseStatusException.class);
+        var reassigned = runtime.execute(admin, partialId, "bill", transfer);
+        assertThat(runtime.execute(admin, partialId, "bill", transfer)).isEqualTo(reassigned);
+        assertThat(reassigned.pending().release()).isOne();
+        assertThat(reassigned.pending().agreed()).isEqualTo("0");
+        assertThat(reassigned.position()).isEqualTo(zero.position());
+        assertThat(runtime.history(admin, partialId, "bill", 2, zero.id()).getLast().handoff()).isEqualTo(transfer.handoff());
+        assertThat(runtime.history(worker, partialId, "bill", 2, zero.id()).getLast().handoff()).isNull();
+        assertThat(runtime.inbox(second)).noneMatch(t -> t.record().equals(zero.id()));
+        assertThat(runtime.inbox(replacement)).anyMatch(t -> t.record().equals(zero.id()));
+        var finishTransferred = new Command(UUID.randomUUID(), 2, Operation.APPROVE,
+                zero.id(), reassigned.revision(), Map.of(), null, Map.of(), "0", null);
+        assertThatThrownBy(() -> runtime.execute(second, partialId, "bill", finishTransferred))
+                .isInstanceOf(ResponseStatusException.class);
+        var released = runtime.execute(replacement, partialId, "bill", finishTransferred);
         assertThat(released.position().balances()).isEqualTo(Map.of("可用", "2999.5", "冻结", "0", "已用", "0"));
     }
 
