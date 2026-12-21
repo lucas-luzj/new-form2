@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="708" viewBox="0 0 1040 708" role="img" aria-labelledby="title description" lang="zh-CN">
+  <title id="title">销售说一次，主管得到承诺清单，客户不会收到消息</title>
+  <desc id="description">左边为手机上的操作预览，右边展示业务负责人如何从一条应兑现的承诺反推所需信息。语音中的五十台仅是估计，不建商机。换成对方答应时不生成我方报价任务。</desc>
+  <style>
+    text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 19px; fill: #192f3e }
+    .bold { font-weight: 700 }
+    .muted { fill: #536b7b }
+    .green { fill: #056954 }
+    .small { font-size: 16px }
+    .white { fill: #fff }
+    .strong { font-size: 24px; font-weight: 700 }
+  </style>
+  <rect width="1040" height="708" rx="20" fill="#eff3f5"/>
+  <rect x="28" y="22" width="400" height="664" rx="33" fill="#fff" stroke="#19394a" stroke-width="5"/>
+  <path d="M63 52L54 61L63 70" fill="none" stroke="#19394a" stroke-width="3" stroke-linecap="round"/>
+  <text x="228" y="69" text-anchor="middle" class="bold">销售助手</text>
+  <circle cx="371" cy="61" r="2.5" fill="#19394a"/>
+  <circle cx="381" cy="61" r="2.5" fill="#19394a"/>
+  <circle cx="391" cy="61" r="2.5" fill="#19394a"/>
+  <path d="M32 90H424" stroke="#e0e6ea"/>
+  <text x="228" y="117" class="small muted" text-anchor="middle">12 月 18 日　周五　·　林悦</text>
+  <rect x="52" y="135" width="352" height="126" rx="15" fill="#e4f4ec"/>
+  <path d="M76 229H264" stroke="#96dbc1" stroke-width="8"/>
+  <text x="76" y="169">昨天见了恒达的李经理，</text>
+  <text x="76" y="201">50 台只是估数，先别建商机。</text>
+  <text x="76" y="233" class="green bold">我答应下周三给报价。</text>
+  <text x="56" y="301" class="strong">将保存两项</text>
+  <text x="397" y="299" class="muted small" text-anchor="end">尚未写入</text>
+  <rect x="52" y="320" width="352" height="100" rx="12" fill="#f2f6f8"/>
+  <text x="70" y="354" class="bold">拜访补记　·　12 月 17 日</text>
+  <text x="70" y="391" class="muted small">恒达机械　李经理　/　无现场签到</text>
+  <rect x="52" y="432" width="352" height="104" rx="12" fill="#f1f7ff" stroke="#c4d7ec"/>
+  <text x="70" y="468" class="bold">我的承诺　·　给李经理报价</text>
+  <text x="70" y="506" class="muted small">到期日　12 月 23 日　周三</text>
+  <text x="228" y="571" class="green bold" text-anchor="middle">不建商机，也不向客户发消息</text>
+  <rect x="52" y="596" width="106" height="56" rx="12" fill="#eff3f5"/>
+  <rect x="170" y="596" width="234" height="56" rx="12" fill="#096f5c"/>
+  <text x="105" y="631" class="bold" text-anchor="middle">更正</text>
+  <text x="287" y="631" class="white bold" text-anchor="middle">确认保存两项</text>
+
+  <text x="466" y="65" class="muted bold small">主管设计视角　/　从想要的结果倒推</text>
+  <text x="466" y="112" style="font-size:30px;font-weight:700">下周，我的团队答应了客户什么？</text>
+  <rect x="464" y="140" width="550" height="110" fill="#153547" rx="13"/>
+  <g>
+    <text x="485" y="177" class="small white">承诺人</text>
+    <text x="577" y="177" class="small white">客户</text>
+    <text x="720" y="177" class="small white">要交付的事</text>
+    <text x="898" y="177" class="small white">到期日</text>
+    <text x="485" y="219" class="white bold">林悦</text>
+    <text x="577" y="219" class="white bold">恒达机械</text>
+    <text x="720" y="219" class="white bold">给李经理报价</text>
+    <text x="898" y="219" class="white bold">12 / 23</text>
+  </g>
+  <rect x="464" y="269" width="550" height="249" rx="14" fill="white"/>
+  <text x="486" y="307" class="bold">这行数据从哪里来？</text>
+  <text x="991" y="306" class="small green" text-anchor="end">本例无需重复填表</text>
+  <path d="M485 323H993 M485 369H993 M485 416H993 M485 463H993" stroke="#e0e6ea"/>
+  <g>
+    <text x="486" y="354" class="muted">承诺人</text>
+    <text x="610" y="354">“我答应”　→　当前说话人</text>
+    <text x="486" y="401" class="muted">客户</text>
+    <text x="610" y="401">“恒达”　→　可见档案中唯一匹配</text>
+    <text x="486" y="448" class="muted">事项</text>
+    <text x="610" y="448">“给报价”　→　未完成，不等于已发送</text>
+    <text x="486" y="495" class="muted">到期日</text>
+    <text x="610" y="495">“下周三”　→　按录音日期解释</text>
+  </g>
+  <rect x="464" y="538" width="550" height="121" rx="13" fill="#d7efe6"/>
+  <text x="485" y="575" class="green bold">换一句试试　/　“李经理答应下周三给我报价。”</text>
+  <text x="485" y="609">应进入「等对方回复」，不是「我要交付」。</text>
+  <text x="485" y="638" class="muted small">把这一对例子保存为以后改规则时必须通过的检查。</text>
+  <text x="469" y="689" class="muted small">纸面设计稿 · 虚构样例 · 假设公司允许事后补记</text>
+</svg>

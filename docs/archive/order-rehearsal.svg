@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="728" viewBox="0 0 1080 728" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">给销售的试单：恒达周五能否一次提走二十四盏灯</title>
+  <desc id="desc">门店已卖三盏，二十二盏现货中二十盏属于原订单的预留，另有两盏可争取，还要组装两盏。要等生产确认和特价审批，当前只能答复原定二十盏。此图是纸面设计稿。</desc>
+  <style>
+    text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:19px;fill:#183747}
+    .b{font-weight:700}.s{font-size:16px}.m{font-size:17px}.h{font-size:25px;font-weight:700}.hero{font-size:31px;font-weight:700}
+    .muted{fill:#526a77}.w{fill:#fff}.ok{fill:#006c58}.warn{fill:#904408}.blue{fill:#2a558e}
+  </style>
+  <rect width="1080" height="728" fill="#eff3f5" rx="20"/>
+  <path d="M20 0H1060Q1080 0 1080 20V73H0V20Q0 0 20 0" fill="#132f40"/>
+  <g transform="translate(30 20)" fill="none" stroke="#9befc3" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 27L17 4L30 27H4M12 27L21 12M20 27L25 19"/>
+  </g>
+  <text x="78" y="45" class="w b">销售工作台</text>
+  <text x="227" y="45" class="w m">恒达机械　/　订单 0628　/　试加单</text>
+  <rect x="735" y="17" width="312" height="39" rx="19" fill="#254c5d"/>
+  <circle cx="758" cy="36.5" r="5" fill="#9befc3"/>
+  <text x="775" y="43" class="w s">试算中 · 不改原单、不占货、不外发</text>
+  <rect x="25" y="94" width="1030" height="292" rx="16" fill="#fff"/>
+  <text x="52" y="133" class="s muted">12 月 21 日　周一　09:15　·　城南店　/　M1 台灯</text>
+  <text x="52" y="182" class="hero">周五 16:00，能一次提走 24 盏吗？</text>
+  <rect x="805" y="145" width="220" height="49" rx="10" fill="#fff0d9"/>
+  <text x="915" y="177" text-anchor="middle" class="warn b">新增 4 盏尚不能承诺</text>
+  <g>
+    <rect x="53" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="94" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="135" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="176" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="217" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="258" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="299" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="340" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="381" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="422" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="463" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="504" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="545" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="586" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="627" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="668" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="709" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="750" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="791" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="832" y="219" width="31" height="47" rx="5" fill="#09836b"/>
+    <rect x="873" y="219" width="31" height="47" rx="5" fill="#9dbde7"/>
+    <rect x="914" y="219" width="31" height="47" rx="5" fill="#9dbde7"/>
+    <rect x="955" y="219" width="31" height="47" rx="5" fill="#fff3df" stroke="#b36011" stroke-width="2" stroke-dasharray="5 3"/>
+    <rect x="996" y="219" width="31" height="47" rx="5" fill="#fff3df" stroke="#b36011" stroke-width="2" stroke-dasharray="5 3"/>
+  </g>
+  <rect x="54" y="295" width="14" height="14" rx="3" fill="#09836b"/>
+  <text x="82" y="309" class="b ok">20 盏　原单已留</text>
+  <text x="82" y="344" class="muted m">不受这次询价影响</text>
+  <rect x="374" y="295" width="14" height="14" rx="3" fill="#9dbde7"/>
+  <text x="402" y="309" class="b blue">2 盏　现货可用</text>
+  <text x="402" y="344" class="muted m">尚未留给恒达，确认时再核对</text>
+  <rect x="714" y="295" width="14" height="14" rx="3" fill="#fff3df" stroke="#b36011" stroke-width="2"/>
+  <text x="742" y="309" class="b warn">2 盏　需要补做</text>
+  <text x="742" y="344" class="muted m">预计周四完工，不能当作现货</text>
+  <rect x="25" y="404" width="508" height="202" rx="16" fill="#fff"/>
+  <text x="52" y="446" class="h">刚才还有 5 盏，怎么少了？</text>
+  <path d="M63 478V564" fill="none" stroke="#c7d7dc" stroke-width="2"/>
+  <g fill="#66808e"><circle cx="63" cy="480" r="5"/><circle cx="63" cy="522" r="5"/><circle cx="63" cy="564" r="5" fill="#09836b"/></g>
+  <text x="83" y="486" class="muted m">09:10</text>
+  <text x="157" y="486" class="m">店内 25 盏，已预留 20 盏</text>
+  <text x="83" y="528" class="muted m">09:12</text>
+  <text x="157" y="528" class="m">收银台暂留 3 盏，等待支付结果</text>
+  <text x="83" y="570" class="muted m">09:14</text>
+  <text x="157" y="570" class="m ok b">已收款并交货，店内剩 22 盏</text>
+  <rect x="549" y="404" width="506" height="202" rx="16" fill="#fff"/>
+  <text x="576" y="446" class="h">答复客户之前，还差两件事</text>
+  <rect x="576" y="467" width="76" height="33" rx="7" fill="#e8f0fa"/>
+  <text x="614" y="490" class="s b blue" text-anchor="middle">主管</text>
+  <text x="669" y="491" class="m">确认新增 4 盏能否按 170 元报价</text>
+  <rect x="576" y="513" width="76" height="33" rx="7" fill="#e8f0fa"/>
+  <text x="614" y="536" class="s b blue" text-anchor="middle">计划员</text>
+  <text x="669" y="537" class="m">确认缺的 1 个驱动及组装、质检时间</text>
+  <text x="576" y="579" class="s muted">两项可同时问。答复不等于接单，也不等于占货。</text>
+  <rect x="25" y="624" width="1030" height="80" rx="15" fill="#15384b"/>
+  <text x="50" y="672" class="w b">只发起内部询问，原单保持 20 盏</text>
+  <rect x="585" y="639" width="203" height="50" rx="9" fill="none" stroke="#a6c5d4"/>
+  <text x="686" y="671" class="w m" text-anchor="middle">改成分批提货试试</text>
+  <rect x="801" y="639" width="227" height="50" rx="9" fill="#a2edcc"/>
+  <text x="914" y="671" class="b" text-anchor="middle">预览两项内部请求</text>
+</svg>

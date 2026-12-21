@@ -1,0 +1,260 @@
+# 样板一：OA（费用报销 + 请假 + 会议室预订 + 发文）
+# 覆盖场景：#1 #2 #3 #4 #5 #7 #8 #9 #10 #11 #13 #14 #50 #52 #55 #60
+
+app:
+  key: oa
+  name: 办公
+  dimensions:
+    - { key: month, type: month }
+    - { key: dept, type: dept }
+
+  ledgers:
+    - key: budget
+      name: 部门费用预算
+      dimensions: [{ key: dept, type: dept }, { key: year, type: number }]
+      measures: [{ key: amount, name: 金额, precision: 2 }]
+      allowNegative: false
+    - key: annual_leave
+      name: 年假余额
+      dimensions: [{ key: user, type: user }, { key: year, type: number }]
+      measures: [{ key: days, name: 天数, precision: 1 }]
+      allowNegative: false
+
+  modules:
+    # ---------- 预算设置：为预算台账提供初始额度 ----------
+    - key: budget_setting
+      name: 预算设置
+      titleField: dept
+      fields:
+        - { key: dept, name: 部门, type: dept, required: true }
+        - { key: year, name: 年度, type: number, required: true, default: "YEAR($today)" }
+        - { key: amount, name: 预算金额, type: money, required: true, min: 0 }
+      validations:
+        - { name: 同部门同年度只能设置一次, builtin: unique, params: { fields: [dept, year] } }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 草稿 }, { key: effective, name: 已生效 }, { key: void, name: 已作废, final: true }]
+        transitions:
+          - { key: effect, from: [draft], to: effective, button: 生效, allow: { roles: [财务] } }
+          - { key: void, from: [effective], to: void, button: 作废, allow: { roles: [财务] } }
+      postings:
+        - { ledger: budget, on: "transition:effect", dims: { dept: dept, year: year }, delta: { amount: amount }, reverseOn: ["transition:void"] }
+      permissions:
+        - { who: { role: 财务 }, can: [view, create, edit, "action:effect", "action:void"], scope: all }
+
+    # ---------- 费用报销 ----------
+    - key: expense
+      name: 费用报销
+      ai: "员工报销差旅费、招待费等。用户说“报销”“报个账”时指这里"
+      numbering: { field: code, pattern: "BX{yyyy}{MM}{seq:4}", reset: monthly }
+      titleField: code
+      fields:
+        - { key: code, name: 单号, type: serial }
+        - { key: reason, name: 事由, type: textarea, required: true }
+        - { key: lines, name: 费用明细, type: lines, module: expense_line, minRows: 1 }
+        - { key: total, name: 合计, type: formula, expr: "SUM(lines.amount)", mode: live }
+        - { key: actual_amount, name: 实际报销金额, type: money, default: "total" }
+        - { key: budget_left, name: 部门剩余预算, type: formula, mode: live,
+            expr: "BALANCE(budget, {dept: owner_dept, year: YEAR($today)}, amount)" }
+        - { key: payee_sign, name: 领款人签名, type: signature }
+      validations:
+        - { name: 实际金额不超过申请金额, when: [save], expr: "actual_amount <= total", message: "实际报销金额不能超过申请合计" }
+      linkages:
+        - { when: "flow_status <> 'draft'", readonly: all }
+      stateMachine:
+        initial: draft
+        states:
+          - { key: draft, name: 草稿 }
+          - { key: approving, name: 审批中 }
+          - { key: approved, name: 已通过 }
+          - { key: rejected, name: 已驳回 }
+          - { key: void, name: 已作废, final: true }
+        transitions:
+          - { key: submit, from: [draft, rejected], to: approving, button: 提交, allow: { owner: true }, approval: expense_approval }
+          - { key: approve, from: [approving], to: approved, system: true }   # system：只能由审批结果或自动化触发，不显示按钮
+          - { key: reject, from: [approving], to: rejected, system: true }
+          - { key: void, from: [approved], to: void, button: 作废, allow: { roles: [财务] } }
+      postings:
+        # 审批通过时扣减预算；余额不足时，最后一位审批人的“同意”动作会失败，并提示“预算不足”
+        - { ledger: budget, on: "transition:approve", dims: { dept: owner_dept, year: "YEAR(created_at)" },
+            delta: { amount: "-actual_amount" }, reverseOn: ["transition:void"] }
+      views:
+        form:
+          layout:
+            - section: { title: 基本信息, columns: 2, items: [code, reason, budget_left] }
+            - lines: { field: lines, columns: [type, date, amount, invoice], mobile: card }
+            - section: { title: 金额, columns: 2, items: [total, actual_amount, payee_sign] }
+        list:
+          - { key: mine, type: table, columns: [code, reason, total, flow_status, created_at],
+              quickFilters: [{ name: 我的, where: "owner = $user" }, { name: 待我审批, where: "$pendingForMe" }] }
+        card: { title: reason, subtitle: "CONCAT(code, ' · ', owner.name)", tags: [flow_status], fields: [total] }
+      permissions:
+        - { who: { allUsers: true }, can: [view, create, edit, "action:submit"], scope: owner }
+        - { who: { deptLeader: true }, can: [view], scope: deptTree }
+        - { who: { role: 财务 }, can: [view, export, print, "action:void"], scope: all }
+
+    - key: expense_line
+      name: 费用明细
+      kind: detail
+      parent: expense
+      fields:
+        - { key: type, name: 费用类型, type: select, required: true,
+            options: [{ value: travel, label: 差旅 }, { value: meal, label: 招待 }, { value: office, label: 办公 }] }
+        - { key: date, name: 发生日期, type: date, required: true }
+        - { key: amount, name: 金额, type: money, required: true, min: 0.01 }
+        - { key: invoice, name: 发票, type: image, camera: true, max: 5 }
+      validations:
+        - { name: 发生日期不能晚于今天, expr: "date <= $today", message: "发生日期不能晚于今天" }
+        - { name: 招待费必须有发票, expr: "type <> 'meal' OR NOT ISBLANK(invoice)", message: "招待费必须上传发票" }
+
+    # ---------- 请假 ----------
+    - key: leave
+      name: 请假
+      ai: "员工请假申请。用户说“请假”“休年假”时指这里"
+      titleField: type
+      fields:
+        - { key: type, name: 假期类型, type: select, required: true,
+            options: [{ value: annual, label: 年假 }, { value: sick, label: 病假 }, { value: personal, label: 事假 }] }
+        - { key: start_date, name: 开始日期, type: date, required: true }
+        - { key: end_date, name: 结束日期, type: date, required: true }
+        - { key: days, name: 天数, type: formula, expr: "WORKDAYS(start_date, end_date)", mode: live }
+        - { key: annual_left, name: 年假余额, type: formula, mode: live,
+            expr: "BALANCE(annual_leave, {user: owner, year: YEAR(start_date)}, days)" }
+        - { key: reason, name: 事由, type: textarea }
+      linkages:
+        - { when: "type = 'annual'", show: [annual_left] }
+        - { when: "type = 'sick'", require: [reason] }
+      validations:
+        - { name: 结束不早于开始, expr: "end_date >= start_date", message: "结束日期不能早于开始日期" }
+        - { name: 不跨年, expr: "YEAR(start_date) = YEAR(end_date)", message: "请假不能跨年，请分两次提交" }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 草稿 }, { key: approving, name: 审批中 }, { key: approved, name: 已通过 },
+                 { key: rejected, name: 已驳回 }, { key: cancelled, name: 已销假, final: true }]
+        transitions:
+          - { key: submit, from: [draft, rejected], to: approving, button: 提交, allow: { owner: true }, approval: leave_approval }
+          - { key: approve, from: [approving], to: approved, system: true,
+              do: [{ create: { module: $schedule, values: { title: "CONCAT(owner.name, ' 请假')", start: start_date, end: end_date, user: owner } } }] }
+          - { key: reject, from: [approving], to: rejected, system: true }
+          - { key: cancel, from: [approved], to: cancelled, button: 销假, allow: { owner: true } }
+      postings:
+        - { ledger: annual_leave, on: "transition:approve", when: "type = 'annual'",
+            dims: { user: owner, year: "YEAR(start_date)" }, delta: { days: "-days" }, reverseOn: ["transition:cancel"] }
+      permissions:
+        - { who: { allUsers: true }, can: [view, create, edit, "action:submit", "action:cancel"], scope: owner }
+        - { who: { deptLeader: true }, can: [view], scope: deptTree }
+        - { who: { role: 人事 }, can: [view, export], scope: all }
+
+    # ---------- 会议室 ----------
+    - key: room
+      name: 会议室
+      titleField: name
+      fields:
+        - { key: name, name: 名称, type: text, required: true, unique: true }
+        - { key: capacity, name: 容纳人数, type: number }
+      permissions:
+        - { who: { allUsers: true }, can: [view], scope: all }
+        - { who: { role: 行政 }, can: [view, create, edit, delete], scope: all }
+
+    - key: booking
+      name: 会议室预订
+      ai: "预订会议室。用户说“订个会议室”时指这里"
+      titleField: subject
+      fields:
+        - { key: room, name: 会议室, type: ref, module: room, required: true, display: name }
+        - { key: subject, name: 会议主题, type: text, required: true }
+        - { key: start_at, name: 开始时间, type: datetime, required: true }
+        - { key: end_at, name: 结束时间, type: datetime, required: true }
+        - { key: attendees, name: 参会人, type: users }
+      validations:
+        - { name: 结束晚于开始, expr: "end_at > start_at", message: "结束时间必须晚于开始时间" }
+        - builtin: no_overlap
+          params: { start: start_at, end: end_at, groupBy: [room], where: "biz_status <> 'cancelled'" }
+          message: "该会议室此时间段已被预订"
+      stateMachine:
+        initial: booked
+        states: [{ key: booked, name: 已预订 }, { key: cancelled, name: 已取消, final: true }]
+        transitions:
+          - { key: cancel, from: [booked], to: cancelled, button: 取消预订, allow: { owner: true } }
+      views:
+        list:
+          - { key: calendar, type: calendar, start: start_at, end: end_at, groupBy: room, title: subject }
+      permissions:
+        - { who: { allUsers: true }, can: [view, create], scope: all }
+        - { who: { allUsers: true }, can: [edit, "action:cancel"], scope: owner }
+
+    # ---------- 发文 ----------
+    - key: document
+      name: 发文
+      numbering: { field: doc_no, pattern: "X发〔{yyyy}〕{seq}号", reset: yearly, assignOn: "transition:approve" }  # 签发后才分配文号，避免断号
+      titleField: title
+      fields:
+        - { key: doc_no, name: 文号, type: serial }
+        - { key: title, name: 标题, type: text, required: true }
+        - { key: body, name: 正文, type: richtext, required: true }
+        - { key: recipients, name: 主送, type: depts }
+        - { key: attachments, name: 附件, type: file, max: 10 }
+      features: { readReceipt: true }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 拟稿 }, { key: approving, name: 审核中 }, { key: published, name: 已发布 }]
+        transitions:
+          - { key: submit, from: [draft], to: approving, button: 送审, approval: doc_approval }
+          - { key: approve, from: [approving], to: published, system: true,
+              do: [{ notify: { to: { depts: recipients }, title: "CONCAT('新发文：', title)", channels: [inapp, wecom] } }] }
+      permissions:
+        - { who: { role: 办公室 }, can: [view, create, edit, print, "action:submit"], scope: all }
+        - { who: { allUsers: true }, can: [view], scope: { expr: "biz_status = 'published' AND IN_DEPT($user, recipients, true)" } }
+
+  workflows:
+    - key: expense_approval
+      name: 报销审批
+      module: expense
+      nodes:
+        - approver: { name: 部门负责人, who: { deptLeader: { of: initiator_dept, level: 1 } }, mode: or }
+        - branch:
+            - when: "total > 5000"
+              nodes: [{ approver: { name: 总经理, who: { role: 总经理 }, mode: or } }]
+            - else: []
+        - approver: { name: 财务审核, who: { role: 财务 }, mode: or, fieldPerms: { actual_amount: edit, "*": read } }
+      options: { allowWithdraw: true, allowAddSign: true, returnTo: any, autoApproveSameUser: true }
+      onApproved: [{ transition: approve }]
+      onRejected: [{ transition: reject }]
+
+    - key: leave_approval
+      name: 请假审批
+      module: leave
+      nodes:
+        - approver: { name: 直属负责人, who: { deptLeader: { of: initiator_dept, level: 1 } }, mode: or }
+        - branch:
+            - when: "days > 3"
+              nodes: [{ approver: { name: 上级负责人, who: { deptLeader: { of: initiator_dept, level: 2 } }, mode: or } }]
+            - else: []
+        - cc: { who: { role: 人事 } }
+      onApproved: [{ transition: approve }]
+      onRejected: [{ transition: reject }]
+
+    - key: doc_approval
+      name: 发文审核
+      module: document
+      nodes:
+        - approver: { name: 办公室主任, who: { role: 办公室主任 }, mode: or, fieldPerms: { body: edit } }
+        - approver: { name: 领导签发, who: { role: 总经理 }, mode: or }
+      onApproved: [{ transition: approve }]
+
+  automations:
+    - key: grant_annual_leave
+      name: 每年 1 月 1 日发放年假
+      trigger: { type: schedule, cron: "0 1 1 1 *" }
+      runAs: system
+      steps:
+        - query: { module: $users, where: "status = 'active'", as: users }   # $users：平台内置的用户模块
+        - foreach:
+            items: users
+            steps:
+              - post: { ledger: annual_leave, dims: { user: item, year: "YEAR($today)" },
+                        delta: { days: "IFS(DATEDIF(item.hire_date, $today, 'Y') >= 10, 10, DATEDIF(item.hire_date, $today, 'Y') >= 1, 5, TRUE, 0)" } }
+
+  printTemplates:
+    - { key: doc_red, name: 红头文件, module: document, engine: word, file: templates/red_head.docx, output: pdf }
+    - { key: expense_print, name: 报销单打印, module: expense, engine: html, pageSize: A5, linesPerPage: 8 }

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>明川照明 · 从空白到营业｜产品效果图</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#dee6eb;color:#172e43;font:15px/1.65 "Microsoft YaHei",sans-serif}button,select{font:inherit;cursor:pointer;color:inherit;border:0;background:none}button:hover{filter:brightness(.93);text-decoration:underline}button:focus-visible{outline:3px solid #e7a841}
+nav,footer{max-width:1380px;margin:auto;display:flex;align-items:center;gap:12px;padding:16px 20px;flex-wrap:wrap}nav strong{margin-right:auto}select,nav button,footer button{background:white;padding:7px 14px;border-radius:9px}footer{justify-content:center;font-size:14px}#frame{margin:auto;overflow:hidden;box-shadow:0 16px 45px #1631471c;border-radius:14px}
+main{width:1320px;height:812px;transform-origin:top left;background:#f2f6f8;display:grid;grid-template-columns:202px 1fr;overflow:hidden}
+aside{background:#102b3d;color:#bcd0da;padding:24px 15px;display:flex;flex-direction:column;gap:7px}aside b{color:white;font-size:19px;margin-bottom:25px}aside i{display:inline-block;background:#60e1c0;color:#123446;font-style:normal;border-radius:12px 12px 2px;padding:2px 7px;margin:0 8px}aside div{padding:10px 15px;border-radius:9px}aside .on{background:#235063;color:#89efd4}aside small{color:#8daab9;margin:16px 15px 2px}aside .end{margin-top:auto;border-top:1px solid #315063;font-size:13px}
+header{height:65px;background:white;border-bottom:1px solid #e0e8eb;display:flex;align-items:center;padding:0 30px;gap:16px}header span{margin-right:auto}header b{border-radius:50%;background:#d6f3eb;color:#087666;padding:5px 10px}article{padding:24px 30px}h1,h2,h3,p{margin:0}h1{font-size:27px;letter-spacing:1px}h2{font-size:20px}h3{font-size:16px}small,.muted{color:#627989;font-size:14px}p{margin:7px 0 14px}strong{color:#097b69}em{color:#a65a0a;font-style:normal}.row,.title{display:flex;align-items:center;gap:12px}.title{justify-content:space-between;margin-bottom:17px}.grid{display:grid;grid-template-columns:1.8fr 1fr;gap:18px;align-items:start}.stack{display:grid;gap:16px}.box{background:white;border:1px solid #e0e9ed;border-radius:16px;padding:21px;box-shadow:0 3px 6px #16314704}.ai{background:linear-gradient(135deg,#e5f8f3,#f7fbff);border-color:#bce5db}.btn,.alt{display:inline-block;border-radius:8px;padding:9px 17px;background:#087b69;color:white;font-weight:bold}.alt{background:#e8f3f2;color:#15675f}.tag{display:inline-block;border-radius:6px;background:#e0f6ef;color:#097261;padding:3px 9px;font-size:13px}.warn{background:#fff1da;color:#96540c}.note{border-left:3px solid #eeae54;background:#fff7ea;padding:12px 15px;margin:14px 0;border-radius:4px 10px 10px 4px}.line{padding:14px 0;border-bottom:1px solid #e5edef}.line:last-child{border:0}.line b{display:block}.field{border:1px solid #dbe5e9;border-radius:8px;padding:10px 13px;margin:6px 0 14px;background:white}.big{font:600 34px/1.4 "Segoe UI",sans-serif}.metrics{display:flex;gap:30px;justify-content:space-around;margin:17px 0}.metrics div{flex:1}.metrics b{display:block;font:600 30px/1.5 "Segoe UI",sans-serif}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}td,th{padding:15px 9px;border-bottom:1px solid #e8eef0}th{background:#f3f7f9;color:#567082;font-weight:400}td:first-child{font-weight:bold}tr:last-child td{border:0}.hero{position:relative;overflow:hidden;background:linear-gradient(115deg,#123e4a,#147867);color:white;padding:26px 28px;border-radius:18px}.hero svg{position:absolute;right:0;top:0;height:100%}.hero p{color:#d1ece6}.hero .btn{background:#bcf7df;color:#104f45}.phone{background:#f3f7fa;border:9px solid #153447;border-radius:39px;padding:16px;width:358px;box-shadow:0 15px 28px #14354728;margin:auto}.phone .box{padding:15px}.phone .btn{width:100%}.phone .line{padding:10px 0}.quote{background:#d2f3e7;padding:14px 17px;border-radius:16px 3px 16px 16px;margin:12px 0}.bar{display:flex;height:15px;gap:3px;border-radius:6px;overflow:hidden;margin:14px 0}.bar i{background:#169882;flex:1}.bar i:nth-child(2){background:#6d91c0}.bar i:last-child{background:#efb864}.steps{display:flex;align-items:center;gap:10px;margin:18px 0;color:#5e7382}.steps b{background:#ecf4f7;padding:10px;border-radius:9px}.steps b:last-child{background:#dcf5ec;color:#087561}.work{background:#fafcfd;border:1px dashed #a9c2cc;padding:18px;border-radius:12px}.pick{width:100%;text-align:left;background:#f2f6f8;border-radius:9px;padding:11px;margin-top:9px}.pick.on{background:#dcf5ed;color:#087561;box-shadow:inset 0 0 0 1px #36ab94}
+@media(max-width:720px){nav,footer{padding:9px;gap:6px}nav strong{width:100%}select{max-width:62%}#frame{overflow:auto;border-radius:0}footer span{width:100%}}
+@media print{nav,footer{display:none}}
+</style>
+<nav><strong>成品漫游　/　明川照明　·　虚构数据，交互示意</strong><select aria-label="切换岗位场景"></select><button onclick="go(index-1)">← 上一幕</button><button onclick="go(index+1)">下一幕 →</button></nav>
+<div id="frame"><main></main></div>
+<footer><span id="caption"></span><button onclick="resetTour()">重新体验</button></footer>
+<script>
+const $=s=>document.querySelector(s)
+const next=(label,n,style='btn')=>`<button class="${style}" onclick="go(${n})">${label}</button>`
+const tag=(text,warn=false)=>`<span class="tag ${warn?'warn':''}">${text}</span>`
+const box=(text,style='')=>`<div class="box ${style}">${text}</div>`
+const grid=(a,b,cols='1.8fr 1fr')=>`<div class="grid" style="grid-template-columns:${cols}"><div class="stack">${a}</div><div class="stack">${b}</div></div>`
+const title=(a,b='')=>`<div class="title"><h1>${a}</h1>${b}</div>`
+const line=(a,b)=>`<div class="line"><b>${a}</b><small>${b}</small></div>`
+const table=(head,...rows)=>`<table>${[head,...rows].map((r,i)=>`<tr>${r.split('|').map(v=>i?`<td>${v}</td>`:`<th>${v}</th>`).join('')}</tr>`).join('')}</table>`
+const metrics=(...items)=>`<div class="metrics">${items.map(([a,b])=>`<div><small>${a}</small><b>${b}</b></div>`).join('')}</div>`
+const lamp=`<svg viewBox="0 0 320 230" aria-hidden="true"><defs><linearGradient id="light" x2="0" y2="1"><stop stop-color="#ffecb0" stop-opacity=".65"/><stop offset="1" stop-color="#ffecb0" stop-opacity="0"/></linearGradient></defs>
+${[ [85,46,.68],[184,85,1],[273,21,.56] ].map(([x,y,s])=>`<g transform="translate(${x} ${y}) scale(${s})"><path stroke="#86c8bc" stroke-width="2" d="M0 0V-140"/><path fill="url(#light)" d="M-52 43L-110 165H110L52 43Z"/><rect x="-10" width="20" height="21" rx="5" fill="#cea56b"/><path fill="#b2e2d6" d="M-55 48Q-47 10 0 10T55 48Z"/><ellipse cy="48" rx="55" ry="9" fill="#ffe9aa"/><ellipse cy="48" rx="24" ry="6" fill="#fffef2"/></g>`).join('')}</svg>`
+let index=0,limit=7,qty=3,view=0,owner=true
+const change=(key,value)=>`onclick="${key}=${value};render()"`
+const pick=(label,key,value,current)=>`<button class="pick ${current===value?'on':''}" ${change(key,value)}>${current===value?'●':'○'}　${label}</button>`
+const caseName='恒达酒店　/　JY-0621'
+const pages=[
+['成品首页','销售主管','周岚','先看成品，再点「从空白搭一个」倒回设计现场。岗位切换仅供看图，员工不能自行换权。',()=>title('早上好，周岚',tag('华东销售部　·　6 月 8 日 周一'))+
+grid(`<div class="hero">${lamp}<p>我的工作台　 /　 今日关注</p><h1>还有 1 盏在客户手中</h1><p>恒达酒店 · 已申请延期，今天需要你决定。</p>${next('处理延期　→',8)}</div>`+
+box(`<div class="title"><h2>我的应用</h2>${next('＋ 从空白搭一个',1,'alt')}</div>`+
+table('应用|现在要做的事|入口',`样品借还|1 笔在外，1 盏待检|${next('打开清单',6,'alt')}`,`客户与销售|恒达有一笔样品转购|${next('看转购',9,'alt')}`,`协同办公|有 1 项延期审批|${next('看审批',8,'alt')}`)) ,
+box(`<strong>✦　经营助手</strong><h2 style="margin-top:12px">恒达这三盏去哪了？</h2><p>一盏退回待检，一盏转成销售，最后一盏仍在客户处。不是丢了两盏。</p><div class="bar"><i></i><i></i><i></i></div><small>退回 1　　　 转购 1　　　 在外 1</small><p>依据：借出单、收货单、转购单</p>${next('逐笔追溯',10,'alt')}`,'ai')+
+box(`<h3>跨部门协作</h3>${line('09:10　仓库签收','待检不计入可售库存')}${line('09:35　财务待收','转购单已确认 · ¥180')}${next('查看补货安排 →',11,'alt')}`))],
+['从空白开始','业务搭建者','林晓','输入不是数据库字段，而是主管想看到的清单。可以点选不同的交接制度。',()=>title('新建应用　/　样品借还',tag('草稿 · 仅自己可见'))+
+grid(box(`<h2>你想让同事怎样做事？</h2><div class="quote">把借样登记表变成一个应用。每周我要知道哪家客户手上还有什么、谁负责、什么时候归还。可以分批归还，也可以直接买走。</div>
+<small>已附样单　·　借样登记表.xlsx　 /　 归还签收单.jpg</small><p></p>${table('客户|样品|数量|经办|约定归还','恒达酒店|云弧吊灯|3 盏|陈凯|06-08')}
+<div class="note">原表只有一列「已归还」。如果归还一盏又买走一盏，覆盖这一列就查不到两次办理的时间。</div><h3>建议保留每次办理的凭据</h3><div class="steps"><b>借出单</b> → <b>多行样品</b> → <b>逐次归还 / 转购</b></div>`),
+box(`<strong>✦　搭建助手　·　需要你判断</strong><p>客户拿到样品就算销售吗？</p>${pick('只是借用，买下时才算','view',0,view)}${pick('送达即销售','view',1,view)}<p>${view?'这更像销售送货。应改用销售与退货，不再套用借还流程。':'借出只转移保管责任，转购时才改变归属、生成应收。'}</p>${view?'<em>请先改回「只是借用」继续本案例。</em>':next('采用建议，排版 →',2)}`,'ai')+
+box(`<h3>复用企业已有资料</h3>${line('客户 → CRM 客户档案','按客户编号匹配，重名由人确认')}${line('样品 → 商品目录','复用单位与规格，不复制一套商品')}`))],
+['所见即所得','业务搭建者','林晓','点左栏切换清单、表单、详情、手机卡片。四个画面共用一份业务定义。',()=>{
+const previews=[
+`<h2>在外样品</h2><p>全部　　仅看逾期　　按负责人分组</p>${table('客户|样品|在外|到期'+(owner?'|负责人':''),'恒达酒店|云弧|1 盏|06-08'+(owner?'|陈凯':''),'悦庭公寓|星轨|2 盏|06-12'+(owner?'|陈凯':''))}<p></p><button class="alt" ${change('owner',!owner)}>${owner?'隐藏':'添加'}「负责人」列</button>`,
+`<h2>借样申请</h2><p>客户 *</p><div class="field">恒达酒店　　　　　　　　　⌄</div>约定归还 *<div class="field">06 月 08 日</div>${table('样品明细|数量|单位','云弧吊灯|3|盏')}<strong>＋ 增加一行</strong>`,
+`<h2>恒达酒店</h2>${metrics(['借出','3'],['已结','2'],['在外','1'])}${line('06-01　借出 3 盏','陈凯 · 华东仓')}${line('06-08　退回 1，转购 1','剩余 1 盏可办理')}`,
+`<div class="phone">${box(`${tag('今天到期',true)}<h2>恒达酒店</h2><p>云弧吊灯　×　1 盏</p><small>陈凯　 /　 06-08 到期</small><div class="line">申请延期　　　登记归还</div>`)}</div>`]
+return title('样品借还　/　页面设计',next('设置办理规则 →',3))+
+grid(box(`<h3>编辑哪个页面</h3>${['电脑清单','填写表单','单据详情','手机卡片'].map((s,i)=>pick(s,'view',i,view)).join('')}<p></p><h3>可用组件</h3>${line('⠿　客户','关联资料')}${line('⠿　样品明细','可重复添加')}${line('⠿　在外数量','自动计算')}`),
+grid(box(`<div class="title"><strong>实时预览</strong>${tag('示例数据')}</div><div class="work">${previews[view]}</div>`),
+box(`<h3>字段设置　/　在外数量</h3>${line('显示名称','还在客户手中')}${line('业务含义','借出 − 已收回 − 已转购')}${line('谁能修改','无人 · 根据有效凭据计算')}${line('在什么时候显示','发出之后，按每行样品计算')}<div class="note">填单时不让销售自己填余额。</div>`),'1.7fr 1fr'),'210px 1fr')}],
+['流程与彩排','制度负责人','周岚','试着把免批期限从 7 天改为 3 天。看同一份延期申请如何换了去向。',()=>title('延期制度　/　换个情况试试',tag('隔离彩排 · 不发送通知',true))+
+grid(box(`<h3>在客户手中还有样品时</h3><div class="steps"><b>销售申请</b> → <b>判断延期天数</b> → <b>更新期限与待办</b></div>
+<p>第一次延期，不超过几天可以直接办理？</p>${pick('3 个自然日','limit',3,limit)}${pick('7 个自然日','limit',7,limit)}<p>超过期限或再次延期 → 交销售主管审批。审批期间仍按原期限显示。</p>
+${table('第一次申请|原制度 · 7 天|拟用制度',...[3,4,7,8].map(n=>`${n} 天|${n<=7?'直接办理':'主管审批'}|${tag(n<=limit?'直接办理':'主管审批',n>limit&&n<=7)}`))}`),
+box(`<strong>✦　最值得看的一笔</strong><h2>恒达第一次延期 4 天</h2><p>06-08 → 06-12，剩余 1 盏</p><div class="note">${limit===3?'转主管审批。4 天超过 3 天，不能直接改到期日。':'直接办理。4 天没有超过 7 天，无需主管审批。'}</div><p>四个样例中有 ${limit===3?2:0} 个结果改变。没有生产历史，不能推算实际增加多少审批。</p>${next('看发布前检查 →',4)}`,'ai')+
+box(`${line('再试：还 2 盏','阻止 · 只有 1 盏未结')}${line('再试：再次延期 1 天','无论上限几天，都交主管')}`))],
+['权限与发布','发布管理员','许宁','这里检查看得见什么、能做什么。下半场演示一笔延长 10 天的申请，两种制度都要审批。',()=>title('样品借还　/　发布预览',tag('版本 1.0 · 尚未发布'))+
+grid(box(`<h2>以岗位身份预览</h2><p>未授予的操作默认不可用，搭建者不会自动获得客户资料。</p>${table('岗位|数据范围|可办动作|看不到','销售|本人负责|申请、延期、转购申请|成本','销售主管|本部门|审批、交接|其他部门','仓管员|负责仓库|发出、签收、送检|售价、电话','财务|获授权应收|核销、冲正|拜访录音','负责人|授权部门|经营汇总|未授权明细')}
+<div class="note">反例：仓管员通过关联客户打开详情，仍不能查看手机号。语音和导出也一样。</div>`),
+box(`<h3>发布到　明川照明</h3>${line('岗位入口','电脑工作台、手机卡片、语音申请')}${line('本次制度',`首次延期 ≤ ${limit} 天直接办理，其余交主管`)}${line('专业能力','保管交接 · 按行结清 · 应收分配')}${line('发布范围','新单生效；不重算历史交易')}<p>发布人核对权限、演练结果与变更范围后确认。</p>${next('模拟发布，去手机办一单 →',5)}`))],
+['手机语音申请','一线销售','陈凯','6 月 1 日。点「改为 2 盏」可看纠错；恢复为 3 盏后继续标准案例。',()=>title('客户现场　/　说一次，不填三张表')+
+grid(`<div class="phone"><div class="title"><b>09:41　　业务助手</b>•••</div><div class="quote">给恒达酒店借三盏云弧，下周一还。李经理说可能买一盏。</div>${box(`<strong>✦　请核对借样申请</strong>${line('恒达酒店 · 杭州','匹配自你负责的客户 · 李经理')}${line(`云弧吊灯　×　${qty} 盏`,'华东仓　 /　 6 月 8 日归还')}<p><button class="alt" ${change('qty',qty===3?2:3)}>改为 ${qty===3?2:3} 盏</button></p>${qty===3?next('确认提交申请',7):'已改为 2 盏 · 此分支仅预览'}`)}<center><small>也可使用普通表单</small></center></div>`,
+box(`<h2>确认后会发生什么</h2>${line(`新增 1 张借样申请，数量 ${qty} 盏`,'发给华东仓备货。仓库实发才改变保管数量。')}${line('保留拜访原话中的意向','“可能买”不是成交，不生成订单或应收。')}${line('没有给客户发消息','外发需要单独授权和确认。')}`)+box(`<strong>✦　如果客户还没建档</strong><p>先在授权范围内查重。确属新客户时，把客户、联系人和申请并排给销售核对；同名不确定就先问，不替人选。</p>`,'ai'),'1fr 1.25fr')],
+['上线后的应用','一线销售','陈凯','这就是搭建者交给销售的软件。日常没有字段树和流程节点；点右侧动作进入下一岗位。',()=>title('样品借还　/　我的在外样品',next('＋ 语音借样',5))+
+box(`<div class="title"><h2>全部在外　　<small>今天到期　　已逾期　　已结清</small></h2>${tag('仅看我负责的')}</div>${table('客户|样品|借出|退回|转购|还在外|约定归还|进度','恒达酒店|云弧吊灯|3|1|1|1 盏|06-08|'+tag('延期审批中',true),'悦庭公寓|星轨壁灯|2|0|0|2 盏|06-12|'+tag('借用中'))}`)+
+`<p></p>`+grid(box(`<h2>${caseName}</h2>${line('06-01　华东仓交出 3 盏','签收凭据已附 · 原定 06-08 归还')}${line('06-08　收回 1 盏，另 1 盏转购','剩余 1 盏 · 不能再申请归还 2 盏')}${line('06-08　申请延期至 06-18','客户展厅尚未完工 · 等周岚批准')}`),
+box(`<strong>✦　为什么还显示今天到期？</strong><p>申请延期不等于批准。主管通过后，原待办才会改到 6 月 18 日。</p>${next('看主管收到的卡片 →',8)}<p></p>${next('看仓库怎么记账',7,'alt')}`,'ai'))],
+['仓库收发','仓管员','赵峰','先看 6 月 1 日发出，再看 6 月 8 日扫码收回。退回、转购、延期是三件不同的事。',()=>title('华东仓　/　扫码交接',tag('仓库专用工作台'))+
+grid(box(`<small>扫码匹配　 /　 JY-0621　 /　 只显示本仓任务</small><h2>恒达酒店　·　云弧吊灯</h2>${metrics(['原借出','3 盏'],['今日实收','1 盏'],['送往','待检区'])}${table('时间|交接|本次变化','06-01 10:30|合格区 → 客户|在外增加 3','06-08 09:10|客户 → 待检区|在外减少 1','06-08 09:35|客户处转购|在外减少 1，无搬运')}
+<div class="note">退回灯具外箱破损，质检通过前不能重新借出。转购的灯已经在客户处，不再生成拣货任务。</div>${next('回到销售的在外清单 →',6)}`),
+box(`<h3>签收凭据　/　SH-0801</h3><div class="work" style="text-align:center"><div style="font-size:74px;color:#087b69">✓</div><h2>已收 1 盏</h2><p>待检区 · A-03</p></div>${line('重复扫码','显示原签收结果，不再入库')}${line('下一位 · 质检员','合格转可用，破损转维修')}`))],
+['OA 延期审批','销售主管','周岚','主管看理由和后果，不需要从头翻单。批准只改变剩余一盏的期限。',()=>title('我的待办　/　延期审批',tag('待我处理',true))+
+grid(box(`<small>陈凯　 /　 华东销售部　 /　 06-08 10:00</small><h2>恒达酒店申请再借 10 天</h2><div class="quote">展厅还在施工，客户希望保留最后一盏，到 6 月 18 日再归还。</div>${metrics(['原期限','06-08'],['申请期限','06-18'],['涉及','1 盏'])}${line('为什么找我？',`首次延期 10 天，超过 ${limit} 天。你是发起部门负责人。`)}${line('如果退回补充','保留原期限和原任务，请销售补充理由。')}<p></p>${next('模拟批准，查看经营结果 →',10)}`),
+box(`<strong>✦　批准前后</strong><p>同一条催还任务从 6 月 8 日移到 6 月 18 日，保留原期限和审批凭据。</p>${line('不会改变','已退回的 1 盏、已转购的 1 盏')}${line('如果审批时已全部归还','停止办理，提示重新加载')}${next('转到财务视角',9,'alt')}`,'ai'))],
+['销售与财务','应收会计','唐静','销售确认转购价格，财务按到账凭据核销；只有实际买走的那一盏产生应收。',()=>title('收款核销　/　恒达酒店',tag('销售转购 · XS-0801'))+
+grid(box(`<h2>选择本次到账对应的单据</h2>${metrics(['应收金额','¥180'],['银行到账','¥100'],['核销后待收','¥80'])}${table('凭据|来源|可核销|本次分配','XS-0801|云弧 × 1|¥180|¥100','合计|到账单 SK-0912| |¥100')}
+<div class="note">本例为 6 月 9 日部分到账。余款继续挂在原单，不把“已转购”当成“已收清”。</div>${next('模拟核销，查看全链路 →',10)}`),
+box(`<h3>从哪来</h3>${line('06-01　样品借出','不产生应收')}${line('06-08　客户确认购买','销售确认单价 ¥180，引用原借样行')}${line('06-09　银行收款','按凭据分配，重复提交不重复核销')}${line('如果收款分错','冲回原分配再重新匹配，不删除历史')}`))],
+['经营与追溯','经营负责人','沈宁','6 月 9 日。主管看在外责任，财务看未收金额，老板能沿一行数字回到原始凭据。',()=>title('经营简报　/　恒达酒店',tag('截至 06-09 17:00 · 仅此单'))+
+grid(`<div class="hero">${lamp}<p>问经营助手　/　这笔业务结束了吗？</p><h1>还要收回 1 盏，收款 80 元</h1><p>陈凯负责 6 月 18 日催还，唐静负责余款。</p>${next('看下游补货 →',11)}</div>`+
+box(`<h2>从结果追到凭据</h2>${table('结果|依据|下一步','1 盏待检|签收单 SH-0801|质检员判定','1 盏转购|销售单 XS-0801|不再发货','1 盏在外|延期批准 YQ-0801|06-18 催还','¥80 待收|应收 180 − 到账 100|跟进余额')}`),
+box(`<strong>✦　报表设计时，先选一行代表什么</strong>${line('一行是一种借出样品','按客户、负责人汇总还在外的数量')}${line('一行是一笔应收','按销售单汇总未收金额')}${line('共同筛选 · 客户和截止日','不把三次办理连成三笔销售')}<div class="note">若只有汇总权限，打开凭据时只显示授权范围，不让助手复述隐藏字段。</div>${next('回看应用设计',2,'alt')}`,'ai'))],
+['采购与生产','计划员','陆遥','这是下一笔独立需求。采购、车间、质检共用库存事实，模型解释缺口而不承诺交期。',()=>title('供需工作台　/　云弧吊灯',tag('试算 · 尚未下单',true))+
+grid(box(`<h2>新询单　/　悦庭公寓需要 4 盏</h2>${metrics(['合格现货','22'],['已为别单预留','20'],['可承诺','2'])}<div class="bar"><i style="flex:20"></i><i style="flex:2"></i></div><small>已留货 20 盏　 /　 可用 2 盏　 /　 恒达退回的待检品不在合格现货中</small><p></p>${table('岗位|下一步|条件','计划员|试排组装 2 盏|查物料与班次','采购员|补 1 个驱动|已有 1 个，每盏用 1 个','车间班长|确认工单与工位|齐料才开工','质检员|检验后入合格区|不合格转返工')}`),
+box(`<strong>✦　可以答应周五交货吗？</strong><h2>暂时不能确认</h2><p>缺 1 个驱动，供应商到货时间和工位均未确认。</p><div class="note">若退回的那盏先通过检验，可重新试算。不能提前把它算成现货。</div>${next('看能力从哪来 →',12)}`,'ai')+box(`<h3>门店也看同一份可售量</h3><p>柜台扫码只能出售未被占用的货。支付与跨店退货由零售能力包处理。</p>`))],
+['平台与扩展','平台管理员','许宁','换一家公司，保留能力，替换制度和页面。能力缺口交由插件开发者解决，不让业务人员写脚本。',()=>title('企业设置　/　能力库',tag('独立实例 · 明川照明'))+
+grid(box(`<h2>这套应用用了哪些能力？</h2><p>没有安装「借样系统」。业务搭建者给通用动作起了自己的名字。</p>${table('通用能力|在这里叫|换一个行业','保管移交|借出、归还|工具领用与交回','按行结清|部分转购|寄售结算','限期与审批|延期|设备续借','检验处置|退回待检|采购质检','逐笔分配|转购核销|分期回款')}
+<div class="note">插件开发者交付输入、结果、权限、失败处理、彩排样例和升级说明。缺少专业能力时明确阻止发布，不生成临时脚本。</div>`),
+box(`<h3>模型与渠道</h3>${line('搭建助手','可读授权样单、生成草稿，不能发布')}${line('业务助手','语音查单、起草申请，不允许核销')}${line('企业管理员','映射岗位，选私有或云端模型，配置留存')}${line('审计员','按授权查谁确认、用哪版规则、写了什么')}${line('停用模型之后','表单、扫码、审批和报表仍可用')}${next('返回成品首页',0)}`))]
+]
+const menu=['工作台','应用设计','样品借还','客户与销售','协同办公','仓库作业','应收管理','供需计划','经营简报','企业设置']
+const active=[0,1,1,1,1,2,2,5,4,6,8,7,9]
+const roles=[[0,2,3,4],[1],[1],[1,4],[1,9],[0,2,3],[0,2,3],[5],[0,2,3,4],[6],[8],[7],[9]]
+function render(){
+ const [name,role,user,caption,content]=pages[index]
+ $('select').value=index
+ $('#caption').textContent=caption
+ $('main').innerHTML=`<aside><b><i>川</i> 明川照明</b><small>岗位空间</small>${roles[index].map(n=>`<div class="${n===active[index]?'on':''}">${['◫','◇','▤','○','▣','▥','◈','◷','◩','◎'][n]}　${menu[n]}</div>`).join('')}<div class="end">当前身份<br>${role} · ${user}</div></aside><section><header><span>${menu[active[index]]}　 /　 ${{0:'今日关注',2:'页面布局',6:'我的借样'}[index]||name}</span><strong>✦　智能助手</strong>　 ${role} <b>${user[0]}</b></header><article>${content()}</article></section>`
+ fit()
+}
+function fit(){
+ const scale=Math.min(1,Math.max(.55,(innerWidth-20)/1320))
+ $('main').style.transform=`scale(${scale})`
+ $('#frame').style.width=Math.min(innerWidth,1320*scale)+'px'
+ $('#frame').style.height=812*scale+'px'
+}
+function go(n){
+ index=(n+pages.length)%pages.length
+ if(index===1||index===2)view=0
+ location.hash=index
+ $('#frame').scrollLeft=0
+ render()
+}
+function resetTour(){limit=7;qty=3;owner=true;go(0)}
+$('select').innerHTML=pages.map(([name,role],i)=>`<option value="${i}">${String(i+1).padStart(2,'0')}　${role} · ${name}</option>`).join('')
+$('select').onchange=e=>go(Number(e.target.value))
+onresize=fit
+onhashchange=()=>{if(Number(location.hash.slice(1))!==index)loadScene()}
+function loadScene(){const n=Number(location.hash.slice(1));go(pages[n]?n:0)}
+loadScene()
+</script>
+</html>

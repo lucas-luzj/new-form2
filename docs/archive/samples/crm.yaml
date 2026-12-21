@@ -1,0 +1,235 @@
+# 样板二：CRM（客户 + 联系人 + 拜访/跟进 + 商机 + 销售目标）
+# 覆盖场景：#16 #17 #18 #19 #20 #21 #22 #23 #24 #25 #26 #27 #46 #51
+
+app:
+  key: crm
+  name: 客户管理
+  dimensions:
+    - { key: month, type: month }
+    - { key: dept, type: dept }
+    - { key: user, type: user }
+
+  modules:
+    # ---------- 客户 ----------
+    - key: customer
+      name: 客户
+      ai: "企业客户档案。用户说“客户”“公司”“单位”或直接说公司名时，通常指这里"
+      numbering: { field: code, pattern: "KH{seq:6}", reset: never }
+      titleField: name
+      fields:
+        - { key: code, name: 客户编号, type: serial }
+        - { key: name, name: 客户名称, type: text, required: true, unique: true, ai: "公司全称，可能带“有限公司”等后缀" }
+        - { key: credit_code, name: 统一社会信用代码, type: text, unique: true }
+        - { key: level, name: 客户等级, type: select, dict: customer_level, ai: "A 为重点客户，D 为最低" }
+        - { key: industry, name: 行业, type: select, dict: industry }
+        - { key: phone, name: 电话, type: phone }
+        - { key: address, name: 地址, type: text }
+        - { key: location, name: 定位, type: location }
+        - { key: source, name: 来源, type: select, options: [{ value: visit, label: 陌拜 }, { value: referral, label: 转介绍 }, { value: event, label: 活动 }, { value: online, label: 线上 }] }
+        - { key: last_followup_at, name: 最后跟进时间, type: rollup, source: followup.customer, fn: max, field: visit_at }
+        - { key: followup_count, name: 跟进次数, type: rollup, source: followup.customer, fn: count }
+        - { key: open_amount, name: 进行中商机金额, type: rollup, source: opportunity.customer, fn: sum, field: amount, where: "biz_status IN ('lead','proposal','negotiation')" }
+        - { key: pool_reason, name: 退回公海原因, type: text }
+      validations:
+        - builtin: "plugin:fuzzy_duplicate"                 # L3 插件：名称模糊查重
+          when: [create]
+          params: { field: name, threshold: 0.85, mode: warn }  # warn：仅提示，用户确认后可以继续保存
+          message: "可能与已有客户重复"
+        - builtin: "plugin:uscc"                            # L3 插件：统一社会信用代码校验
+          params: { field: credit_code }
+      actions:
+        - key: fill_by_company
+          name: 查询工商信息
+          scope: form                                       # 表单内动作：保存前填充当前表单
+          steps:
+            - plugin: { id: business_registry, params: { name: "$form.name" }, as: info }
+            - setForm: { credit_code: info.credit_code, address: info.address, industry: info.industry }
+        - key: claim
+          name: 领取
+          scope: record
+          visibleWhen: "owner IS NULL"
+          validate:
+            - { expr: "COUNTIF(customer, owner = $user) < 200", message: "每人最多持有 200 个客户，请先释放部分客户" }
+          steps:
+            - update: { target: $record, set: { owner: $user, owner_dept: $dept, pool_reason: null } }
+        - key: release
+          name: 退回公海
+          scope: record
+          visibleWhen: "owner = $user"
+          input: [{ key: reason, name: 原因, type: text, required: true }]   # 点击按钮后弹窗输入原因
+          steps:
+            - update: { target: $record, set: { owner: null, pool_reason: "$input.reason" } }
+        - key: transfer
+          name: 转移
+          scope: batch
+          input: [{ key: to, name: 转移给, type: user, required: true }]
+          steps:
+            - update: { target: $selected, set: { owner: "$input.to", owner_dept: "$input.to.main_dept" } }
+      views:
+        list:
+          - key: default
+            type: table
+            columns: [code, name, level, owner, last_followup_at, open_amount]
+            filters: [level, industry, owner, last_followup_at]
+            quickFilters:
+              - { name: 我的客户, where: "owner = $user" }
+              - { name: 公海, where: "owner IS NULL" }
+              - { name: 超 15 天未跟进, where: "owner = $user AND DATEDIF(last_followup_at, $today) > 15" }
+            batchActions: [transfer]
+          - { key: map, type: map, location: location, title: name }
+        detail:
+          header: [name, level, owner, last_followup_at]
+          related:
+            - { module: contact, via: customer }
+            - { module: followup, via: customer, sort: "-visit_at" }
+            - { module: opportunity, via: customer }
+          timeline: true
+        card: { title: name, subtitle: "CONCAT(level, ' · ', owner.name)", tags: [level], fields: [last_followup_at, open_amount] }
+      permissions:
+        - { who: { role: 销售 }, can: [view, create, edit, "action:release", "action:fill_by_company"], scope: owner }
+        - { who: { role: 销售 }, can: [view, "action:claim"], scope: { expr: "owner IS NULL" }, fields: { phone: hidden } }  # 公海客户隐藏电话
+        - { who: { deptLeader: true }, can: [view, edit, export, "action:transfer"], scope: deptTree }
+        - { who: { role: 销售总监 }, can: [view, edit, export, import, "action:transfer"], scope: all }
+
+    # ---------- 联系人 ----------
+    - key: contact
+      name: 联系人
+      ai: "客户方的联系人，例如“李经理”“王总”"
+      titleField: name
+      fields:
+        - { key: customer, name: 所属客户, type: ref, module: customer, required: true, display: name }
+        - { key: name, name: 姓名, type: text, required: true }
+        - { key: title, name: 职务, type: text }
+        - { key: mobile, name: 手机, type: phone, unique: { scope: [customer] } }
+        - { key: is_key, name: 关键决策人, type: bool }
+      permissions:
+        - { who: { allUsers: true }, can: [view, create, edit], scope: { inherit: customer } }   # 权限继承所属客户：能看到客户，就能看到其联系人
+
+    # ---------- 拜访/跟进 ----------
+    - key: followup
+      name: 拜访记录
+      ai: "销售拜访或电话跟进客户后记录的情况。用户说“刚拜访了……”“跟……聊了一下”时新建这里的记录；新客户需要同时新建客户和联系人"
+      titleField: summary
+      fields:
+        - { key: customer, name: 客户, type: ref, module: customer, required: true, display: name,
+            filter: "owner = $user OR owner IS NULL" }
+        - { key: contact, name: 联系人, type: ref, module: contact, display: "CONCAT(name, ' ', title)",
+            filter: "customer = $form.customer" }                              # 级联：只显示当前客户的联系人
+        - { key: method, name: 方式, type: select, options: [{ value: visit, label: 上门拜访 }, { value: phone, label: 电话 }, { value: wechat, label: 微信 }] }
+        - { key: visit_at, name: 跟进时间, type: datetime, required: true, default: "$now" }
+        - { key: summary, name: 情况说明, type: textarea, required: true, ai: "拜访过程和客户反馈的要点" }
+        - { key: intention, name: 意向, type: select, options: [{ value: high, label: 高 }, { value: mid, label: 中 }, { value: low, label: 低 }, { value: none, label: 无 }] }
+        - { key: next_at, name: 下次跟进日期, type: date }
+        - { key: checkin, name: 签到定位, type: location }
+        - { key: photos, name: 现场照片, type: image, camera: true, watermark: true, max: 9 }
+        - { key: voice, name: 原始语音, type: file, ai: "由语音助理自动填写" }
+      linkages:
+        - { when: "method = 'visit'", show: [checkin, photos], require: [checkin] }
+      automations: []
+      permissions:
+        - { who: { allUsers: true }, can: [view, create, edit], scope: owner }
+        - { who: { deptLeader: true }, can: [view], scope: deptTree }
+
+    # ---------- 商机 ----------
+    - key: opportunity
+      name: 商机
+      ai: "销售机会。用户说“单子”“项目”“商机”时通常指这里"
+      titleField: name
+      fields:
+        - { key: name, name: 商机名称, type: text, required: true }
+        - { key: customer, name: 客户, type: ref, module: customer, required: true, display: name, carry: {} }
+        - { key: amount, name: 预计金额, type: money, required: true }
+        - { key: expected_date, name: 预计成交日期, type: date }
+        - { key: won_date, name: 赢单日期, type: date }
+        - { key: lost_reason, name: 输单原因, type: select, options: [{ value: price, label: 价格 }, { value: competitor, label: 竞争对手 }, { value: no_budget, label: 无预算 }, { value: other, label: 其他 }] }
+        - { key: solution, name: 方案附件, type: file }
+      stateMachine:
+        initial: lead
+        states:
+          - { key: lead, name: 初步接洽 }
+          - { key: proposal, name: 方案报价 }
+          - { key: negotiation, name: 商务谈判 }
+          - { key: won, name: 赢单, final: true }
+          - { key: lost, name: 输单, final: true }
+        transitions:
+          - { key: to_proposal, from: [lead], to: proposal, button: 进入方案, allow: { owner: true },
+              validate: [{ expr: "NOT ISBLANK(solution)", message: "请先上传方案附件" }] }
+          - { key: to_negotiation, from: [proposal], to: negotiation, button: 进入谈判, allow: { owner: true } }
+          - { key: win, from: [negotiation], to: won, button: 赢单, allow: { owner: true },
+              do: [{ update: { target: $record, set: { won_date: $today } } }] }
+          - { key: lose, from: [lead, proposal, negotiation], to: lost, button: 输单, allow: { owner: true },
+              input: [{ key: reason, name: 输单原因, type: select, ref: lost_reason, required: true }],
+              do: [{ update: { target: $record, set: { lost_reason: "$input.reason" } } }] }
+      views:
+        list:
+          - { key: kanban, type: kanban, groupBy: biz_status, card: card, summary: { amount: sum } }
+        card: { title: name, subtitle: customer.name, fields: [amount, expected_date] }
+      permissions:
+        - { who: { role: 销售 }, can: [view, create, edit, "action:*"], scope: owner }
+        - { who: { deptLeader: true }, can: [view], scope: deptTree }
+
+    # ---------- 销售目标 ----------
+    - key: sales_target
+      name: 销售目标
+      titleField: user
+      fields:
+        - { key: user, name: 销售, type: user, required: true }
+        - { key: dept, name: 部门, type: dept, required: true, default: "user.main_dept" }
+        - { key: month, name: 月份, type: date, granularity: month, required: true }
+        - { key: amount, name: 目标金额, type: money, required: true }
+      validations:
+        - { builtin: unique, params: { fields: [user, month] }, message: "该销售本月已有目标" }
+      permissions:
+        - { who: { role: 销售总监 }, can: [view, create, edit, import], scope: all }
+        - { who: { deptLeader: true }, can: [view], scope: { expr: "IN_DEPT(user, $dept, true)" } }
+
+  automations:
+    - key: return_to_pool
+      name: 30 天未跟进退回公海
+      trigger: { type: schedule, cron: "0 2 * * *" }
+      runAs: system
+      steps:
+        - query: { module: customer, where: "owner IS NOT NULL AND DATEDIF(COALESCE(last_followup_at, created_at), $today) > 30", as: list }
+        - foreach:
+            items: list
+            steps:
+              - notify: { to: { user: item.owner }, title: "CONCAT('客户已退回公海：', item.name)", channels: [wecom] }
+              - update: { target: item, set: { owner: null, pool_reason: "'超过 30 天未跟进'" } }
+
+    - key: next_followup_todo
+      name: 生成下次跟进待办
+      trigger: { type: field_changed, module: followup, fields: [next_at] }
+      when: "NOT ISBLANK(next_at)"
+      steps:
+        - create: { module: $todo, values: { title: "CONCAT('跟进 ', customer.name)", due: next_at, user: owner, link: $record } }
+
+    - key: before_visit_brief
+      name: 拜访前推送客户近况
+      trigger: { type: date_relative, module: $schedule, field: start, offset: "-1h", when: "NOT ISBLANK(link_customer)" }
+      steps:
+        - plugin: { id: ai_summary, params: { record: link_customer, include: [followup, opportunity], prompt: "总结最近 3 次跟进和进行中的商机" }, as: brief }
+        - notify: { to: { user: owner }, title: "CONCAT('拜访提醒：', link_customer.name)", content: brief.text, channels: [wecom] }
+
+    - key: assign_new_lead
+      name: 线上来源客户轮询分配
+      trigger: { type: created, module: customer }
+      when: "source = 'online' AND ISBLANK(owner)"
+      steps:
+        - assign: { target: $record, field: owner, strategy: round_robin, pool: { role: 销售 } }
+
+  metrics:
+    - { key: won_amount, name: 赢单金额, source: opportunity, measure: "SUM(amount)", filter: "biz_status = 'won'",
+        dims: { month: won_date, dept: owner_dept, user: owner } }
+    - { key: target_amount, name: 目标金额, source: sales_target, measure: "SUM(amount)",
+        dims: { month: month, dept: dept, user: user } }
+    - { key: completion, name: 目标完成率, expr: "won_amount / target_amount", format: percent }
+    - { key: visit_count, name: 拜访次数, source: followup, measure: "COUNT()", filter: "method = 'visit'",
+        dims: { month: visit_at, dept: owner_dept, user: owner } }
+    - { key: win_rate, name: 赢单率, source: opportunity, measure: "COUNT(biz_status = 'won') / COUNT(biz_status IN ('won','lost'))",
+        dims: { month: updated_at, dept: owner_dept, user: owner }, format: percent }
+
+  reports:
+    - { key: perf, name: 业绩达成, type: chart, chart: bar_line, metrics: [won_amount, target_amount, completion],
+        rows: [dept], filters: [{ dim: month, default: this_year }] }
+    - { key: funnel, name: 销售漏斗, type: chart, chart: funnel, source: opportunity, measure: "SUM(amount)", groupBy: biz_status }
+    - { key: activity, name: 销售活动量, type: pivot, metrics: [visit_count, won_amount, win_rate], rows: [user], cols: [month] }

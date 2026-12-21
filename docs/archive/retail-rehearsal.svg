@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="646" viewBox="0 0 1080 646" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">把一张小票拖进促销规则，预演隔天跨店退一盏</title>
+  <desc id="desc">三盏台灯每盏二百元，满六百减六十，原付五百四十元。按原小票实付退一百八十，与按剩余商品重新定价退一百四十作对照。图中选用第一种，不对真实订单退款。</desc>
+  <style>
+    text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:19px;fill:#19384a}
+    .sm{font-size:16px}.b{font-weight:700}.muted{fill:#556e7c}.w{fill:#fff}.h{font-size:25px;font-weight:700}.ok{fill:#096a57}.num{font-size:34px;font-weight:700}
+  </style>
+  <rect width="1080" height="646" rx="20" fill="#eff3f5"/>
+  <path d="M20 0H1060Q1080 0 1080 20V73H0V20Q0 0 20 0" fill="#153549"/>
+  <text x="32" y="46" class="b w">零售搭建室　/　满减活动</text>
+  <text x="1018" y="44" text-anchor="end" class="w sm">门店主管预览　·　只试算，不会退款</text>
+  <path d="M26 97H395V581L379 595L363 581L347 595L331 581L315 595L299 581L283 595L267 581L251 595L235 581L219 595L203 581L187 595L171 581L155 595L139 581L123 595L107 581L91 595L75 581L59 595L43 581L26 595Z" fill="#fff"/>
+  <text x="210" y="149" class="h" text-anchor="middle">城南店　/　小票 037</text>
+  <text x="210" y="181" class="sm muted" text-anchor="middle">12 月 21 日　09:14　·　已收款</text>
+  <path d="M53 203H369 M53 381H369 M53 481H369" stroke="#a9b9c3" stroke-dasharray="5 5"/>
+  <text x="55" y="234" class="sm muted">商品</text>
+  <text x="218" y="234" text-anchor="end" class="sm muted">原价</text>
+  <text x="365" y="234" text-anchor="end" class="sm muted">分摊后实付</text>
+  <rect x="42" y="248" width="335" height="40" rx="7" fill="#dff5ec"/>
+  <g class="b">
+    <text x="55" y="276" class="ok">M1 台灯</text><text x="218" y="276" text-anchor="end" class="ok">200</text>
+    <text x="365" y="276" text-anchor="end" class="ok">180</text>
+  </g>
+  <text x="55" y="318">M1 台灯</text><text x="218" y="318" text-anchor="end">200</text><text x="365" y="318" text-anchor="end">180</text>
+  <text x="55" y="360">M1 台灯</text><text x="218" y="360" text-anchor="end">200</text><text x="365" y="360" text-anchor="end">180</text>
+  <text x="55" y="418" class="muted">本单满 600 减 60</text><text x="365" y="418" class="muted" text-anchor="end">−60</text>
+  <text x="55" y="460" class="b">微信实收</text><text x="365" y="460" class="h" text-anchor="end">¥540</text>
+  <g stroke="#19384a">
+    <path d="M105 507V549M120 507V549M129 507V549M145 507V549M164 507V549M176 507V549M193 507V549M213 507V549M232 507V549M246 507V549M264 507V549M285 507V549M299 507V549M311 507V549" stroke-width="5"/>
+    <path d="M112 507V549M137 507V549M154 507V549M184 507V549M200 507V549M205 507V549M221 507V549M226 507V549M239 507V549M254 507V549M274 507V549M279 507V549M293 507V549M305 507V549" stroke-width="2"/>
+  </g>
+  <text x="424" y="132" class="h">第二天，顾客去城北店退一盏。</text>
+  <text x="424" y="172" class="muted">退回一盏后不满 600 元，还保留原优惠吗？</text>
+  <rect x="424" y="199" width="302" height="173" rx="14" fill="#e1f5ec" stroke="#118362" stroke-width="2"/>
+  <circle cx="453" cy="230" r="10" stroke="#08775e" fill="#fff" stroke-width="2"/>
+  <circle cx="453" cy="230" r="6" fill="#08775e"/>
+  <text x="476" y="237" class="b ok">按原小票分摊退款</text>
+  <text x="447" y="296" class="num ok">退 ¥180</text>
+  <text x="447" y="342" class="sm ok">留下的两盏仍各付 180 元</text>
+  <rect x="741" y="199" width="313" height="173" rx="14" fill="#fff" stroke="#cedbe3"/>
+  <circle cx="769" cy="230" r="10" fill="#fff" stroke="#91a5b0" stroke-width="2"/>
+  <text x="791" y="237" class="b">按余下两盏重新算价</text>
+  <text x="765" y="296" class="num">退 ¥140</text>
+  <text x="765" y="342" class="sm muted">留下的两盏恢复各付 200 元</text>
+  <rect x="424" y="392" width="630" height="201" rx="14" fill="#fff"/>
+  <text x="448" y="430" class="b">按左侧方案，收银员只看到一个结果</text>
+  <path d="M448 449H1026" stroke="#d5e0e6"/>
+  <text x="448" y="485" class="sm muted">钱</text>
+  <text x="504" y="485">原路申请退 180 元，渠道确认后才显示已退款</text>
+  <text x="448" y="525" class="sm muted">货</text>
+  <text x="504" y="525">城北店收货待检，不增加城南店可售库存</text>
+  <text x="448" y="565" class="sm muted">账</text>
+  <text x="504" y="565">关联原小票，保留销售店、受理店和退款进度</text>
+  <text x="29" y="627" class="sm muted">虚构小票 · 两种口径用于上线前对照，实际按适用规定、已公示的活动条款和原交易约定办理。</text>
+</svg>

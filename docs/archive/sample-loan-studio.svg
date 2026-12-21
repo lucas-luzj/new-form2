@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="762" viewBox="0 0 1080 762" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">用一张借样单教系统如何处理试用，不写流程脚本</title>
+  <desc id="desc">给客户试用三盏灯。拖入收回、转购、延期，选中收回后选择待检。让系统演一遍，收回一盏、转购一盏、延期一盏，最后问已借出三盏后是否能收回第四盏。</desc>
+  <style>
+    text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:19px;fill:#19374b}
+    .sm{font-size:16px}.b{font-weight:700}.muted{fill:#556e7e}.w{fill:white}.h{font-size:24px;font-weight:700}.ok{fill:#076952}.warn{fill:#974315}
+  </style>
+  <rect width="1080" height="762" rx="20" fill="#eff3f5"/>
+  <path d="M20 0H1060Q1080 0 1080 20V74H0V20Q0 0 20 0" fill="#153549"/>
+  <text x="31" y="46" class="w b">公司搭建室　/　借样试用</text>
+  <text x="568" y="46" class="w sm" text-anchor="middle">样单　　　做法　　　试一遍</text>
+  <rect x="542" y="68" width="52" height="5" rx="2" fill="#93ecc1"/>
+  <rect x="828" y="18" width="219" height="38" rx="19" fill="#2a5061"/>
+  <text x="938" y="43" class="sm w" text-anchor="middle">草稿 · 客户不会收到通知</text>
+  <rect x="25" y="94" width="218" height="398" rx="15" fill="white"/>
+  <text x="48" y="133" class="b">可拖入的做法</text>
+  <text x="48" y="164" class="sm muted">从已有能力中选择</text>
+  <rect x="42" y="186" width="184" height="51" rx="9" fill="#e1f5ed" stroke="#209377" stroke-width="1.5"/>
+  <rect x="42" y="247" width="184" height="51" rx="9" fill="#f2f5f8"/>
+  <rect x="42" y="308" width="184" height="51" rx="9" fill="#f2f5f8"/>
+  <rect x="42" y="369" width="184" height="51" rx="9" fill="#f2f5f8"/>
+  <g stroke="#90a6ae" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="0.1 7">
+    <path d="M59 205V220M66 205V220M59 266V281M66 266V281M59 327V342M66 327V342M59 388V403M66 388V403"/>
+  </g>
+  <text x="82" y="219" class="ok b">收回物品</text>
+  <text x="82" y="280">转为销售</text>
+  <text x="82" y="341">延长到期日</text>
+  <text x="82" y="402">登记损坏</text>
+  <text x="48" y="462" class="sm muted">已选的做法可以改名</text>
+  <rect x="257" y="94" width="420" height="398" rx="15" fill="#fff"/>
+  <text x="280" y="133" class="b">销售看到的借样单</text>
+  <text x="652" y="133" class="sm muted" text-anchor="end">手机预览</text>
+  <rect x="279" y="157" width="376" height="254" rx="15" fill="#f4f7fa" stroke="#dce6ec"/>
+  <text x="302" y="197" class="h">南桥机电</text>
+  <text x="630" y="195" class="sm muted" text-anchor="end">经办人　林悦</text>
+  <path d="M302 215H631" stroke="#d9e2e6"/>
+  <text x="302" y="251" class="b">M1 台灯　/　借出 3 盏</text>
+  <text x="302" y="286" class="sm muted">12 月 28 日到期　·　仍在试用 3 盏</text>
+  <rect x="301" y="327" width="104" height="53" rx="9" fill="#08775e"/>
+  <rect x="414" y="327" width="104" height="53" rx="9" fill="#fff" stroke="#bfd0da"/>
+  <rect x="527" y="327" width="104" height="53" rx="9" fill="#fff" stroke="#bfd0da"/>
+  <text x="353" y="361" class="w b" text-anchor="middle">收回</text>
+  <text x="466" y="361" class="b" text-anchor="middle">转购</text>
+  <text x="579" y="361" class="b" text-anchor="middle">延期</text>
+  <rect x="279" y="428" width="376" height="44" rx="9" fill="none" stroke="#8ba7b4" stroke-dasharray="5 4"/>
+  <text x="467" y="456" class="muted sm" text-anchor="middle">＋　把其他允许办理的事拖到这里</text>
+  <rect x="691" y="94" width="364" height="398" rx="15" fill="#fff"/>
+  <text x="715" y="133" class="b">收回　/　到店以后</text>
+  <text x="715" y="179" class="sm muted">谁确认收到实物？</text>
+  <rect x="714" y="193" width="316" height="46" rx="7" fill="#f4f7fa"/>
+  <text x="730" y="223">接收门店的仓管</text>
+  <path d="M998 212L1005 219L1012 212" fill="none" stroke="#617c8a" stroke-width="2"/>
+  <text x="715" y="278" class="sm muted">实物能直接卖给下一位顾客吗？</text>
+  <circle cx="728" cy="310" r="9" stroke="#9cafb9" fill="#fff" stroke-width="2"/>
+  <text x="750" y="317">能，直接回可售库</text>
+  <circle cx="728" cy="353" r="9" stroke="#08775e" fill="#fff" stroke-width="2"/>
+  <circle cx="728" cy="353" r="5" fill="#08775e"/>
+  <text x="750" y="360" class="b ok">不能，先交质检</text>
+  <rect x="714" y="393" width="316" height="78" rx="8" fill="#e4f5ee"/>
+  <text x="730" y="424" class="sm ok b">收回 1 盏，待检多 1 盏。</text>
+  <text x="730" y="452" class="sm ok">直到合格，可售数都不增加。</text>
+  <rect x="25" y="510" width="1030" height="226" rx="16" fill="#fff"/>
+  <text x="50" y="550" class="h">把这次试用快进到下一周</text>
+  <text x="1027" y="548" text-anchor="end" class="muted sm">模拟记录　/　不动真库存</text>
+  <g fill="#eff4f7">
+    <rect x="50" y="573" width="217" height="76" rx="9"/>
+    <rect x="304" y="573" width="217" height="76" rx="9"/>
+    <rect x="558" y="573" width="217" height="76" rx="9"/>
+    <rect x="812" y="573" width="217" height="76" rx="9" fill="#e1f5ed"/>
+  </g>
+  <g stroke="#6d8797" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M276 611H295M289 605L295 611L289 617M530 611H549M543 605L549 611L543 617M784 611H803M797 605L803 611L797 617"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="159" y="604" class="b">借出 3 盏</text><text x="159" y="633" class="sm muted">试用中 3</text>
+    <text x="413" y="604" class="b">收回 1 盏</text><text x="413" y="633" class="sm muted">试用中 2　·　待检 1</text>
+    <text x="667" y="604" class="b">转购 1 盏</text><text x="667" y="633" class="sm muted">试用中 1　·　不重复发货</text>
+    <text x="921" y="604" class="b ok">剩下 1 盏延期</text><text x="921" y="633" class="sm ok">仍在试用 1　·　只改期限</text>
+  </g>
+  <text x="51" y="701" class="warn b">再试一次：现在要求收回 2 盏</text>
+  <text x="383" y="701">应当拦住，只剩 1 盏可收。</text>
+  <rect x="796" y="672" width="233" height="45" rx="8" fill="#15384b"/>
+  <text x="913" y="701" class="sm w b" text-anchor="middle">保存为以后必查的例子</text>
+</svg>

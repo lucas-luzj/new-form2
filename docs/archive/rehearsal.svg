@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="748" viewBox="0 0 1040 748" role="img" aria-labelledby="title description" lang="zh-CN">
+  <title id="title">公海回收规则：两种制度都能保住刚领的客户，第八天才能看出区别</title>
+  <desc id="description">纸面设计稿。恒达机械上次跟进在四十五天前，刚刚领取。主管要求保留。系统对比现行规则、保护七天和重新起算三十天，请主管判断已经领取八天的南桥机电。没有领取时间的历史客户转为待核实。</desc>
+  <style>
+    text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 19px; fill: #192f3e }
+    .bold { font-weight: 700 }
+    .small { font-size: 16px }
+    .muted { fill: #536b7b }
+    .white { fill: #fff }
+    .green { fill: #046853 }
+    .rust { fill: #9f422d }
+    .gold { fill: #86510c }
+    .large { font-size: 24px; font-weight: 700 }
+  </style>
+  <rect width="1040" height="748" rx="20" fill="#eff3f5"/>
+  <path d="M20 0H1020Q1040 0 1040 20V72H0V20Q0 0 20 0" fill="#153547"/>
+  <g fill="none" stroke="#9bf0c6" stroke-width="3.2" stroke-linecap="round">
+    <path d="M31 47V26L48 36Z M54 26V47"/>
+  </g>
+  <text x="76" y="44" class="white large">业务彩排</text>
+  <text x="207" y="43" class="white">客户公海　/　自动回收</text>
+  <rect x="734" y="17" width="278" height="38" rx="19" fill="#254e5a"/>
+  <circle cx="756" cy="36" r="5" fill="#9bf0c6"/>
+  <text x="775" y="42" class="white small">模拟数据 · 不会修改客户归属</text>
+
+  <rect x="24" y="92" width="992" height="146" rx="15" fill="white"/>
+  <text x="50" y="131" class="large">恒达机械</text>
+  <text x="50" y="164" class="muted small">主管标记的期望结果</text>
+  <rect x="50" y="179" width="136" height="38" rx="8" fill="#d8f4e9"/>
+  <text x="68" y="205" class="green bold">保留给林悦</text>
+  <path d="M235 114V216" stroke="#dce4e8"/>
+  <path d="M354 166H875" stroke="#c8d7dc" stroke-width="3"/>
+  <path d="M611 166H875" stroke="#c56c4d" stroke-width="3" stroke-dasharray="6 7"/>
+  <g text-anchor="middle">
+    <text x="354" y="143" class="bold">11 月 3 日</text>
+    <text x="611" y="143" class="bold">12 月 18 日　01:59</text>
+    <text x="875" y="143" class="bold">02:00</text>
+    <circle cx="354" cy="166" r="7" fill="#718d9a"/>
+    <circle cx="611" cy="166" r="7" fill="#087861"/>
+    <circle cx="875" cy="166" r="11" fill="#ffe4d8"/>
+    <circle cx="875" cy="166" r="6" fill="#b54e30"/>
+    <text x="354" y="203" class="muted">上次有效跟进</text>
+    <text x="611" y="203" class="green bold">林悦领取</text>
+    <text x="875" y="203" class="rust bold">原规则将退回公海</text>
+  </g>
+
+  <rect x="24" y="256" width="992" height="316" rx="15" fill="white"/>
+  <text x="50" y="296" class="large">两种改法都能保住恒达。看看它们在哪里意见不同。</text>
+  <rect x="43" y="315" width="954" height="41" rx="6" fill="#f1f5f7"/>
+  <g class="bold">
+    <text x="57" y="342" class="muted small">示例客户</text>
+    <text x="212" y="342" class="muted small">上次有效跟进</text>
+    <text x="375" y="342" class="muted small">已领取</text>
+    <text x="530" y="342" text-anchor="middle" class="muted small">现行规则</text>
+    <text x="714" y="342" text-anchor="middle" class="green small">甲 · 保护 7 天</text>
+    <text x="903" y="342" text-anchor="middle" class="green small">乙 · 重算 30 天</text>
+  </g>
+  <rect x="43" y="406" width="954" height="50" rx="6" fill="#fff1d8"/>
+  <rect x="43" y="406" width="5" height="50" rx="2" fill="#c17b1e"/>
+  <path d="M43 505H997 M618 315V552" stroke="#dce4e8"/>
+  <g>
+    <text x="57" y="388">恒达机械</text><text x="212" y="388">45 天前</text><text x="375" y="388">1 分钟</text>
+    <text x="57" y="438" class="bold">南桥机电</text><text x="212" y="438">45 天前</text><text x="375" y="438" class="gold bold">8 天</text>
+    <text x="57" y="488">青溪工业</text><text x="212" y="488">45 天前</text><text x="375" y="488">31 天</text>
+    <text x="57" y="538">远川设备</text><text x="212" y="538">45 天前</text><text x="375" y="538" class="muted">未导出</text>
+  </g>
+  <g text-anchor="middle">
+    <text x="530" y="388">退回</text><text x="714" y="388" class="green">保留</text><text x="903" y="388" class="green">保留</text>
+    <text x="530" y="438">退回</text><text x="714" y="438" class="rust bold">退回</text><text x="903" y="438" class="green bold">保留</text>
+    <text x="530" y="488">退回</text><text x="714" y="488">退回</text><text x="903" y="488">退回</text>
+    <text x="530" y="538">退回</text><text x="714" y="538" class="muted">待核实</text><text x="903" y="538" class="muted">待核实</text>
+  </g>
+
+  <rect x="24" y="590" width="992" height="104" rx="15" fill="#153547"/>
+  <text x="50" y="635" class="white large">领走 8 天还没跟进，南桥该退回吗？</text>
+  <text x="50" y="668" class="white small">这次回答只修改草案，例子将保留供以后检查。</text>
+  <rect x="565" y="616" width="130" height="52" rx="9" fill="#fff"/>
+  <rect x="710" y="616" width="130" height="52" rx="9" fill="#fff"/>
+  <rect x="855" y="616" width="137" height="52" rx="9" fill="none" stroke="#87a4b3"/>
+  <g text-anchor="middle" class="bold">
+    <text x="630" y="650">退回</text>
+    <text x="775" y="650">保留</text>
+    <text x="923" y="650" class="white">另有条件</text>
+  </g>
+  <text x="35" y="727" class="muted small">设计稿　/　历史归属时间缺失的记录不自动执行。正式发布前，仍需确认规则和生效范围。</text>
+</svg>

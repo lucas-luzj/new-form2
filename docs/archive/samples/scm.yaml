@@ -1,0 +1,362 @@
+# 样板三：销售与库存（商品 + 仓库 + 价格表 + 采购入库 + 销售订单 + 出库 + 调拨 + 盘点 + 信用额度）
+# 覆盖场景：#28 #29 #30 #31 #32 #33 #35 #36 #38 #53 #55 #56 #59
+
+app:
+  key: scm
+  name: 进销存
+  dimensions:
+    - { key: month, type: month }
+    - { key: dept, type: dept }
+    - { key: product, type: ref, module: product }
+    - { key: warehouse, type: ref, module: warehouse }
+
+  ledgers:
+    - key: stock
+      name: 库存
+      dimensions: [{ key: product, ref: product }, { key: warehouse, ref: warehouse }]
+      measures: [{ key: qty, name: 数量, precision: 2 }]
+      allowNegative: false
+      alerts:
+        - { when: "qty < product.safety_stock", notify: { roles: [采购] }, message: "CONCAT(product.name, ' 在 ', warehouse.name, ' 低于安全库存')" }
+    - key: credit
+      name: 客户信用占用
+      dimensions: [{ key: customer, ref: crm.customer }]          # 跨应用引用 CRM 的客户
+      measures: [{ key: amount, name: 占用金额, precision: 2 }]
+      allowNegative: true
+      limit: { measure: amount, max: "customer.credit_limit" }     # 上限约束：占用不能超过信用额度
+
+  modules:
+    # ---------- 基础资料 ----------
+    - key: category
+      name: 商品分类
+      kind: tree
+      titleField: name
+      fields: [{ key: name, name: 名称, type: text, required: true }]
+
+    - key: product
+      name: 商品
+      ai: "公司销售的商品或物料。用户可能说型号、名称或扫码"
+      numbering: { field: code, pattern: "SP{seq:6}" }
+      titleField: name
+      fields:
+        - { key: code, name: 编码, type: serial }
+        - { key: barcode, name: 条码, type: barcode, unique: true }
+        - { key: name, name: 名称, type: text, required: true }
+        - { key: spec, name: 规格型号, type: text }
+        - { key: category, name: 分类, type: ref, module: category, display: name }
+        - { key: unit, name: 单位, type: select, dict: unit }
+        - { key: price, name: 标准售价, type: money }
+        - { key: cost_price, name: 参考成本, type: money }
+        - { key: safety_stock, name: 安全库存, type: number }
+        - { key: stock_total, name: 总库存, type: formula, mode: live, expr: "BALANCE(stock, {product: id}, qty)" }
+      permissions:
+        - { who: { allUsers: true }, can: [view], scope: all, fields: { cost_price: hidden } }
+        - { who: { role: 财务 }, can: [view], scope: all }
+        - { who: { role: 采购 }, can: [view, create, edit, import], scope: all }
+
+    - key: warehouse
+      name: 仓库
+      titleField: name
+      fields:
+        - { key: name, name: 名称, type: text, required: true, unique: true }
+        - { key: keeper, name: 仓管员, type: user }
+      permissions:
+        - { who: { allUsers: true }, can: [view], scope: all }
+
+    - key: price_list
+      name: 价格表
+      titleField: product
+      fields:
+        - { key: product, name: 商品, type: ref, module: product, required: true, display: name }
+        - { key: level, name: 客户等级, type: select, dict: customer_level, required: true }
+        - { key: price, name: 价格, type: money, required: true }
+        - { key: valid_from, name: 生效日期, type: date, required: true }
+        - { key: valid_to, name: 失效日期, type: date }
+      validations:
+        - builtin: no_overlap
+          params: { start: valid_from, end: valid_to, groupBy: [product, level] }
+          message: "同一商品和等级的价格有效期不能重叠"
+
+    # CRM 客户扩展信用额度字段：跨应用扩展，不修改 CRM 应用本身
+    - key: crm.customer
+      extend: true
+      fields:
+        - { key: credit_limit, name: 信用额度, type: money, default: 0 }
+        - { key: credit_used, name: 已用额度, type: formula, mode: live, expr: "BALANCE(credit, {customer: id}, amount)" }
+
+    # ---------- 采购入库 ----------
+    - key: inbound
+      name: 采购入库
+      numbering: { field: code, pattern: "RK{yyyyMMdd}{seq:3}", reset: daily }
+      titleField: code
+      fields:
+        - { key: code, name: 单号, type: serial }
+        - { key: supplier, name: 供应商, type: text }
+        - { key: warehouse, name: 入库仓库, type: ref, module: warehouse, required: true, display: name }
+        - { key: lines, name: 明细, type: lines, module: inbound_line, minRows: 1 }
+      validations:
+        - { expr: "UNIQUE(lines.product)", message: "同一商品请合并为一行" }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 草稿 }, { key: posted, name: 已入库 }, { key: void, name: 已作废, final: true }]
+        transitions:
+          - { key: post, from: [draft], to: posted, button: 确认入库, allow: { roles: [仓管] } }
+          - { key: void, from: [posted], to: void, button: 作废, allow: { roles: [仓管主管] } }   # 若作废导致库存为负（货已被卖出），则作废失败
+      postings:
+        - { ledger: stock, on: "transition:post", foreach: lines,
+            dims: { product: line.product, warehouse: parent.warehouse }, delta: { qty: "line.qty" }, reverseOn: ["transition:void"] }
+      permissions:
+        - { who: { role: 仓管 }, can: [view, create, edit, print, "action:post"], scope: all }
+        - { who: { role: 仓管主管 }, can: [view, "action:void"], scope: all }
+
+    - key: inbound_line
+      name: 入库明细
+      kind: detail
+      parent: inbound
+      fields:
+        - { key: product, name: 商品, type: ref, module: product, required: true, display: "CONCAT(name, ' ', spec)", scan: barcode }   # 支持手机扫码选择商品
+        - { key: qty, name: 数量, type: number, required: true, min: 0.01 }
+        - { key: price, name: 进价, type: money }
+
+    # ---------- 销售订单 ----------
+    - key: sales_order
+      name: 销售订单
+      ai: "客户下的销售订单。用户说“订单”“下单”时指这里"
+      numbering: { field: code, pattern: "XS{yyyyMMdd}{seq:3}", reset: daily }
+      titleField: code
+      fields:
+        - { key: code, name: 单号, type: serial }
+        - { key: customer, name: 客户, type: ref, module: crm.customer, required: true, display: name,
+            carry: { address: address } }
+        - { key: address, name: 收货地址, type: text }
+        - { key: warehouse, name: 发货仓库, type: ref, module: warehouse, required: true, display: name }
+        - { key: order_date, name: 下单日期, type: date, default: "$today" }
+        - { key: lines, name: 明细, type: lines, module: sales_order_line, minRows: 1 }
+        - { key: total, name: 合计金额, type: formula, expr: "SUM(lines.amount)", mode: live }
+        - { key: credit_left, name: 可用信用额度, type: formula, mode: live, expr: "customer.credit_limit - customer.credit_used" }
+      validations:
+        - { expr: "UNIQUE(lines.product)", message: "同一商品请合并为一行" }
+      linkages:
+        - { when: "biz_status <> 'draft'", readonly: [customer, warehouse, lines] }
+      stateMachine:
+        initial: draft
+        states:
+          - { key: draft, name: 草稿 }
+          - { key: confirmed, name: 已确认 }
+          - { key: partial, name: 部分发货 }
+          - { key: done, name: 已完成, final: true }
+          - { key: closed, name: 已关闭, final: true }
+        transitions:
+          - key: confirm
+            from: [draft]
+            to: confirmed
+            button: 确认订单
+            allow: { owner: true }
+            approval: { workflow: order_approval, when: "total > credit_left" }   # 超出信用额度时才走审批
+          - key: close
+            from: [confirmed, partial]
+            to: closed
+            button: 关闭订单
+            allow: { roles: [销售主管] }
+            input: [{ key: reason, name: 关闭原因, type: text, required: true }]
+        auto:
+          - { from: [confirmed], to: partial, when: "ANY(lines, shipped_qty > 0)" }
+          - { from: [confirmed, partial], to: done, when: "ALL(lines, shipped_qty >= qty)" }
+      postings:
+        # 确认时占用信用额度；关闭时释放尚未发货部分的额度
+        - { ledger: credit, on: "transition:confirm", dims: { customer: customer }, delta: { amount: total },
+            enforceLimit: "$approved = FALSE" }   # 审批通过后允许超出额度
+        - { ledger: credit, on: "transition:close", dims: { customer: customer },
+            delta: { amount: "-SUM(lines, (qty - shipped_qty) * price)" } }
+      actions:
+        - { key: to_outbound, name: 生成出库单, scope: record, conversion: order_to_outbound }
+      views:
+        form:
+          layout:
+            - section: { title: 订单信息, columns: 2, items: [code, customer, address, warehouse, order_date, credit_left] }
+            - lines: { field: lines, columns: [product, qty, price, amount, shipped_qty, stock_now], mobile: card, summary: { qty: sum, amount: sum } }
+            - section: { items: [total] }
+        list:
+          - { key: default, type: table, columns: [code, customer, total, biz_status, order_date],
+              quickFilters: [{ name: 待发货, where: "biz_status IN ('confirmed','partial')" }] }
+        card: { title: customer.name, subtitle: code, tags: [biz_status], fields: [total, order_date] }
+      permissions:
+        - { who: { role: 销售 }, can: [view, create, edit, "action:confirm"], scope: owner, fields: { "lines.cost_price": hidden } }
+        - { who: { role: 销售主管 }, can: [view, export, "action:close"], scope: deptTree }
+        - { who: { role: 仓管 }, can: [view, "action:to_outbound"], scope: { expr: "biz_status IN ('confirmed','partial')" } }
+
+    - key: sales_order_line
+      name: 订单明细
+      kind: detail
+      parent: sales_order
+      fields:
+        - { key: product, name: 商品, type: ref, module: product, required: true, display: "CONCAT(name, ' ', spec)", scan: barcode }
+        - { key: qty, name: 数量, type: number, required: true, min: 0.01 }
+        - key: price
+          name: 单价
+          type: formula
+          mode: snapshot                       # 下单时取价，之后价格表变化不影响已有订单
+          when: [create, field_changed:product]
+          editable: true                       # 允许手工改价
+          expr: >
+            COALESCE(
+              LOOKUP(price_list, price, product = line.product AND level = parent.customer.level
+                     AND valid_from <= parent.order_date AND (ISBLANK(valid_to) OR valid_to >= parent.order_date)),
+              product.price)
+        - { key: amount, name: 金额, type: formula, expr: "qty * price", mode: live }
+        - { key: shipped_qty, name: 已发货数量, type: number, default: 0, readonly: true }   # 只能由单据转换回写
+        - { key: stock_now, name: 当前库存, type: formula, mode: live, virtual: true,     # virtual：只显示，不存储
+            expr: "BALANCE(stock, {product: product, warehouse: parent.warehouse}, qty)" }
+        - { key: cost_price, name: 成本价, type: lookup, path: product.cost_price }
+      validations:
+        - { name: 低于成本价提示, expr: "price >= product.cost_price", level: warn, message: "单价低于成本价" }
+
+    # ---------- 销售出库 ----------
+    - key: outbound
+      name: 销售出库
+      numbering: { field: code, pattern: "CK{yyyyMMdd}{seq:3}", reset: daily }
+      titleField: code
+      fields:
+        - { key: code, name: 单号, type: serial }
+        - { key: source_order, name: 来源订单, type: ref, module: sales_order, display: code, readonly: true }
+        - { key: customer, name: 客户, type: ref, module: crm.customer, display: name, readonly: true }
+        - { key: warehouse, name: 出库仓库, type: ref, module: warehouse, required: true, display: name }
+        - { key: lines, name: 明细, type: lines, module: outbound_line, minRows: 1 }
+        - { key: receiver_sign, name: 签收, type: signature }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 草稿 }, { key: posted, name: 已出库 }, { key: void, name: 已作废, final: true }]
+        transitions:
+          - { key: post, from: [draft], to: posted, button: 确认出库, allow: { roles: [仓管] } }
+          - { key: void, from: [posted], to: void, button: 作废, allow: { roles: [仓管主管] },
+              input: [{ key: reason, name: 作废原因, type: text, required: true }] }
+      postings:
+        # 同一事务完成三件事：扣减库存、回写订单已发货数量、重新评估订单状态。
+        # 任一明细库存不足，三件事全部回滚。
+        - { ledger: stock, on: "transition:post", foreach: lines,
+            dims: { product: line.product, warehouse: parent.warehouse }, delta: { qty: "-line.qty" }, reverseOn: ["transition:void"] }
+      permissions:
+        - { who: { role: 仓管 }, can: [view, create, edit, print, "action:post"], scope: all }
+        - { who: { role: 仓管主管 }, can: [view, "action:void"], scope: all }
+        - { who: { role: 销售 }, can: [view], scope: { expr: "source_order.owner = $user" } }
+
+    - key: outbound_line
+      name: 出库明细
+      kind: detail
+      parent: outbound
+      fields:
+        - { key: source_line, name: 来源订单行, type: ref, module: sales_order_line, readonly: true, hidden: true }
+        - { key: product, name: 商品, type: ref, module: product, display: name, readonly: true }
+        - { key: qty, name: 出库数量, type: number, required: true, min: 0.01 }
+        - { key: price, name: 单价, type: money, readonly: true }
+
+    # ---------- 调拨：一张单据同时登记两笔反向流水 ----------
+    - key: transfer
+      name: 库存调拨
+      numbering: { field: code, pattern: "DB{yyyyMMdd}{seq:3}", reset: daily }
+      titleField: code
+      fields:
+        - { key: code, name: 单号, type: serial }
+        - { key: from_wh, name: 调出仓库, type: ref, module: warehouse, required: true, display: name }
+        - { key: to_wh, name: 调入仓库, type: ref, module: warehouse, required: true, display: name }
+        - { key: lines, name: 明细, type: lines, module: transfer_line, minRows: 1 }
+      validations:
+        - { expr: "from_wh <> to_wh", message: "调出和调入仓库不能相同" }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 草稿 }, { key: posted, name: 已调拨 }, { key: void, name: 已作废, final: true }]
+        transitions:
+          - { key: post, from: [draft], to: posted, button: 确认调拨, allow: { roles: [仓管] } }
+          - { key: void, from: [posted], to: void, button: 作废, allow: { roles: [仓管主管] } }
+      postings:
+        - { ledger: stock, on: "transition:post", foreach: lines, dims: { product: line.product, warehouse: parent.from_wh }, delta: { qty: "-line.qty" }, reverseOn: ["transition:void"] }
+        - { ledger: stock, on: "transition:post", foreach: lines, dims: { product: line.product, warehouse: parent.to_wh }, delta: { qty: "line.qty" }, reverseOn: ["transition:void"] }
+
+    - key: transfer_line
+      name: 调拨明细
+      kind: detail
+      parent: transfer
+      fields:
+        - { key: product, name: 商品, type: ref, module: product, required: true, display: name, scan: barcode }
+        - { key: qty, name: 数量, type: number, required: true, min: 0.01 }
+
+    # ---------- 盘点：差异量 = 实盘数量 − 账面数量 ----------
+    - key: stocktake
+      name: 库存盘点
+      titleField: code
+      numbering: { field: code, pattern: "PD{yyyyMMdd}{seq:2}" }
+      fields:
+        - { key: code, name: 单号, type: serial }
+        - { key: warehouse, name: 仓库, type: ref, module: warehouse, required: true, display: name }
+        - { key: lines, name: 明细, type: lines, module: stocktake_line }
+      actions:
+        - key: load_book
+          name: 带出账面库存
+          scope: form
+          steps:
+            - query: { module: $ledger.stock, where: "warehouse = $form.warehouse AND qty <> 0", as: rows }   # 台账余额可作为数据源查询
+            - setForm: { lines: { from: rows, map: { product: product, book_qty: qty, real_qty: qty } } }
+      stateMachine:
+        initial: draft
+        states: [{ key: draft, name: 盘点中 }, { key: posted, name: 已过账 }]
+        transitions:
+          - { key: post, from: [draft], to: posted, button: 盘点过账, allow: { roles: [仓管主管] } }
+      postings:
+        - { ledger: stock, on: "transition:post", foreach: lines, when: "line.real_qty <> line.book_qty",
+            dims: { product: line.product, warehouse: parent.warehouse },
+            delta: { qty: "line.real_qty - $balance.qty" } }
+            # $balance 是过账时加锁读取的实时余额，可避免盘点期间发生出入库导致差异错误
+
+    - key: stocktake_line
+      name: 盘点明细
+      kind: detail
+      parent: stocktake
+      fields:
+        - { key: product, name: 商品, type: ref, module: product, required: true, display: name, scan: barcode }
+        - { key: book_qty, name: 账面数量, type: number, readonly: true }
+        - { key: real_qty, name: 实盘数量, type: number, required: true }
+        - { key: diff, name: 差异, type: formula, expr: "real_qty - book_qty", mode: live }
+
+  conversions:
+    - key: order_to_outbound
+      name: 生成出库单
+      from: sales_order
+      to: outbound
+      allowWhen: "biz_status IN ('confirmed','partial')"
+      header: { source_order: id, customer: customer, warehouse: warehouse }
+      lines:
+        from: lines
+        to: lines
+        where: "shipped_qty < qty"
+        map: { source_line: id, product: product, qty: "qty - shipped_qty", price: price }
+        selectable: true
+        qtyField: qty
+        remaining: "qty - shipped_qty"
+        overflow: false
+      writeback:
+        on: "transition:post"
+        reverseOn: ["transition:void"]
+        set: { "source_line.shipped_qty": "+line.qty" }
+        # 回写后，引擎会自动重新评估来源订单的 auto 状态流转（confirmed → partial → done）
+
+  workflows:
+    - key: order_approval
+      name: 超信用额度审批
+      module: sales_order
+      nodes:
+        - approver: { name: 销售主管, who: { deptLeader: { of: initiator_dept, level: 1 } }, mode: or }
+        - approver: { name: 财务, who: { role: 财务 }, mode: or }
+
+  metrics:
+    - { key: sales_amount, name: 销售额, source: sales_order, measure: "SUM(total)", filter: "biz_status IN ('confirmed','partial','done')",
+        dims: { month: order_date, dept: owner_dept } }
+    - { key: shipped_amount, name: 发货金额, source: outbound_line, measure: "SUM(qty * price)", filter: "parent.biz_status = 'posted'",
+        dims: { month: parent.updated_at, product: product, warehouse: parent.warehouse } }
+    - { key: stock_qty, name: 库存数量, source: $ledger.stock, measure: "SUM(qty)", dims: { product: product, warehouse: warehouse } }
+
+  reports:
+    - { key: stock_report, name: 库存报表, type: table, metrics: [stock_qty], rows: [product, warehouse] }
+    - { key: sales_trend, name: 销售趋势, type: chart, chart: line, metrics: [sales_amount], rows: [month] }
+
+  printTemplates:
+    - { key: outbound_print, name: 出库单, module: outbound, engine: html, pageSize: A4-half, linesPerPage: 10, repeatHeader: true }
