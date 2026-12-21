@@ -38,12 +38,17 @@ export interface Action {
 }
 export interface Columns { order: string[]; hidden: string[] }
 export interface Layout extends Columns { view: 'DESKTOP' | 'CARD'; role: string }
+export const patterns = {
+  APPROVAL: '逐级审批', RESERVATION: '额度审批', POOL: '共享领取', CUSTODY: '借出归还', ALLOCATION: '跨单分配',
+}
+export interface BusinessPattern { kind: keyof typeof patterns; version: 1; inspection: boolean; purchase: boolean }
 export interface Module {
   id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
   allocation?: Allocation | null
   layouts?: Layout[]
+  pattern?: BusinessPattern | null
   reminder?: { date: string; state: string; calendar?: WorkCalendar | null; origin?: { reference: string; state: string } | null } | null
   claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
 }

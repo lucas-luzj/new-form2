@@ -146,6 +146,18 @@ final class ReleaseReview {
             String prefix = m.name() + " · ";
             if (old == null) changes.add(prefix + "新增模块，" + m.fields().size() + " 个字段");
             else if (!m.name().equals(old.name())) changes.add(prefix + "原模块名：" + old.name());
+            if (old == null && m.pattern() != null) {
+                var pattern = m.pattern();
+                String title = switch (pattern.kind()) {
+                    case APPROVAL -> "逐级审批";
+                    case RESERVATION -> "额度审批";
+                    case POOL -> "共享领取";
+                    case ALLOCATION -> "跨单分配";
+                    case CUSTODY -> "借出归还，" + (pattern.inspection() ? "归还待检" : "直接回库")
+                            + (pattern.purchase() ? "，允许转购" : "，不允许转购");
+                };
+                changes.add(prefix + "绑定业务模式 v" + pattern.version() + "：" + title);
+            }
             if (old == null || !access(m).equals(access(old))) changes.add(prefix + (old == null ? "" : access(old) + " → ") + access(m));
             for (var f : m.fields()) {
                 var before = old == null ? null : old.fields().stream().filter(x -> x.id().equals(f.id())).findFirst().orElse(null);

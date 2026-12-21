@@ -263,9 +263,14 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     public record Module(String id, String name, List<Field> fields, List<String> states,
                          List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
-                         Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts) {
+                         Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern) {
         public Module {
             if (layouts == null) layouts = List.of();
+        }
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
+                      Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, ledger, reminder, claim, allocation, layouts, null);
         }
         public Module(String id, String name, List<Field> fields, List<String> states,
                       List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
@@ -311,7 +316,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     readRole, writeRole, scope, ledger,
                     reminder != null && field(reminder.date).visible(user) && (reminder.origin == null
                             || allowed.contains(field(reminder.origin.reference))) ? reminder : null, claim, allocation,
-                    selected.values().stream().map(layout -> layout.project(allowed)).toList());
+                    selected.values().stream().map(layout -> layout.project(allowed)).toList(), pattern);
         }
 
         List<Action> available(String state, Map<String, String> values) {
@@ -643,6 +648,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         for (var m : modules) {
             if (m.ledger != null) require(resources.add(m.field(m.ledger.resource).target), "同一资源台账只能绑定一个分账模块");
             if (m.allocation != null) m.validateAllocation(this, endpoints);
+            if (m.pattern != null) m.pattern.validate(m);
         }
         require(java.util.Collections.disjoint(resources, endpoints), "分配台账不能同时作为共享分账资源");
     }
@@ -665,6 +671,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     void checkUpgrade(Definition old, Conversion.Target conversion) {
         for (Module before : old.modules) {
             Module next = module(before.id);
+            require(java.util.Objects.equals(before.pattern, next.pattern),
+                    before.name + "：已发布模块不能增加、移除或替换业务模式及其固定参数");
+            if (before.pattern != null && before.pattern.kind() == BusinessPattern.Kind.CUSTODY) {
+                require(before.states.equals(next.states), before.name + "：不能调换已发布的借还状态含义");
+            }
             require(before.ledger == null ? next.ledger == null : next.ledger != null
                             && before.ledger.withStocktake(next.ledger.stocktakeRole).equals(next.ledger),
                     "已发布模块不能直接改动分账绑定、账户或单位");

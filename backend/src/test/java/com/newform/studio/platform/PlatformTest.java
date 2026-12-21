@@ -41,6 +41,46 @@ class PlatformTest {
     }
 
     @Test
+    void publishedPatternsCannotBeUnboundOrBypassedByOrdinaryActions() {
+        var source = approval("5000").modules().getFirst();
+        var pattern = new BusinessPattern(BusinessPattern.Kind.APPROVAL, 1, false, false);
+        java.util.function.Function<List<Action>, Definition> bind = actions -> new Definition(1, "审批",
+                List.of(new Module(source.id(), source.name(), source.fields(), source.states(), actions,
+                        "*", "*", Scope.ALL, null, null, null, null, List.of(), pattern)));
+        var published = bind.apply(source.actions());
+        published.validate();
+        var revised = bind.apply(approval("10000").modules().getFirst().actions());
+        revised.validate();
+        revised.checkUpgrade(published);
+        assertThatThrownBy(() -> approval("10000").checkUpgrade(published)).hasMessageContaining("业务模式");
+        assertThatThrownBy(() -> published.checkUpgrade(approval("5000"))).hasMessageContaining("业务模式");
+        var direct = new Action("绕过", "草稿", "已批准", "*", null);
+        assertThatThrownBy(() -> bind.apply(List.of(source.actions().getFirst(), direct)).validate())
+                .hasMessageContaining("审批模式");
+        var conditional = new Action("提交", "草稿", "审批中", "*", null, null,
+                new Approval("已批准", List.of(new Step("主管", false, new Rule("cost", Operator.GT, "0")))));
+        assertThatThrownBy(() -> bind.apply(List.of(conditional)).validate()).hasMessageContaining("无条件审批节点");
+        assertThatThrownBy(() -> new BusinessPattern(BusinessPattern.Kind.POOL, 2, false, false).validate(source))
+                .hasMessageContaining("版本");
+    }
+
+    @Test
+    void patternsRequireTheirUnderlyingRuntimeCapabilities() {
+        var base = approval("5000").modules().getFirst();
+        for (var kind : List.of(BusinessPattern.Kind.RESERVATION, BusinessPattern.Kind.ALLOCATION, BusinessPattern.Kind.POOL)) {
+            var unbound = new Module(base.id(), base.name(), base.fields(), base.states(), base.actions(),
+                    "*", "*", Scope.ALL, null, null, null, null, List.of(), new BusinessPattern(kind, 1, false, false));
+            assertThatThrownBy(() -> new Definition(1, "无绑定", List.of(unbound)).validate())
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("模式");
+        }
+        var everyone = new Module("tasks", "任务池", base.fields(), List.of("可领取"), List.of(),
+                "*", "*", Scope.DEPARTMENT, null, null, new Claim("*", 5), null, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.POOL, 1, false, false));
+        assertThatThrownBy(() -> new Definition(1, "共享任务", List.of(everyone)).validate())
+                .hasMessageContaining("明确的领取岗位");
+    }
+
+    @Test
     void layoutsRespectFieldAccessAndNeverHideRequiredFields() {
         var fields = List.of(new Field("title", "标题", Kind.TEXT, true, List.of(), null),
                 new Field("memo", "备注", Kind.TEXT, false, List.of(), null),
@@ -465,7 +505,29 @@ class PlatformTest {
                 List.of(new Action("领取", "新建", "在用", "*", null, new Move("可用", "在外", false), null),
                         new Action("退还", "在用", "结清", "*", null, new Move("在外", "待检", true), null),
                         new Action("买断", "在用", "结清", "*", null, new Move("在外", "已售", true), null)),
-                "*", "*", Scope.ALL, new Ledger("item", "initial", "count", "件", List.of("可用", "在外", "待检", "已售")));
+                "*", "*", Scope.ALL, new Ledger("item", "initial", "count", "件", List.of("可用", "在外", "待检", "已售")),
+                null, null, null, List.of(), new BusinessPattern(BusinessPattern.Kind.CUSTODY, 1, true, true));
+        var bypass = new Module(document.id(), document.name(), document.fields(), document.states(),
+                List.of(document.actions().getFirst(), document.actions().getLast(),
+                        new Action("退还", "在用", "结清", "*", null, new Move("在外", "可用", true), null)),
+                "*", "*", Scope.ALL, document.ledger(), null, null, null, List.of(), document.pattern());
+        assertThatThrownBy(() -> new Definition(1, "共享资产", List.of(inventory, bypass)).validate())
+                .hasMessageContaining("不能重复或改道");
+        var tools = new Module("tools", "工具领用", document.fields(), document.states(),
+                List.of(document.actions().getFirst(),
+                        new Action("退还", "在用", "结清", "*", null, new Move("在外", "可用", false), null)),
+                "*", "*", Scope.ALL, new Ledger("item", "initial", "count", "台", List.of("可用", "在外")),
+                null, null, null, List.of(), new BusinessPattern(BusinessPattern.Kind.CUSTODY, 1, false, false));
+        var toolsId = store.save(admin, new Save(null, 0, new Definition(1, "工具管理", List.of(inventory, tools))), true).id();
+        var tool = runtime.execute(worker, toolsId, "resource", create(Map.of("initial", "2")));
+        var request = runtime.execute(worker, toolsId, "tools", create(Map.of("item", tool.id().toString(), "count", "2")));
+        var out = runtime.execute(worker, toolsId, "tools", act(request, "领取", null));
+        assertThatThrownBy(() -> runtime.execute(worker, toolsId, "tools", act(out, "买断", "1")))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.execute(worker, toolsId, "tools", act(out, "退还", "1")))
+                .hasMessageContaining("不能指定办理数量");
+        assertThat(runtime.execute(worker, toolsId, "tools", act(out, "退还", null)).position().balances())
+                .isEqualTo(Map.of("可用", "2", "在外", "0"));
         var id = store.save(admin, new Save(null, 0, new Definition(1, "共享资产", List.of(inventory, document))), true).id();
         var item = runtime.execute(worker, id, "resource", create(Map.of("initial", "10")));
         var form = runtime.execute(worker, id, "doc", create(Map.of("item", item.id().toString(), "count", "3")));
@@ -566,7 +628,8 @@ class PlatformTest {
                 new Field("payment", "到账单", Kind.REFERENCE, true, List.of(), "paid"),
                 new Field("amount", "核销金额", Kind.NUMBER, true, List.of(), null)),
                 List.of("草稿", "已核销"), List.of(new Action("确认", "草稿", "已核销", worker.role(), null)),
-                "*", "*", Scope.ALL, null, null, null, rule);
+                "*", "*", Scope.ALL, null, null, null, rule, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.ALLOCATION, 1, false, false));
         var definition = new Definition(1, "到账核销", List.of(demand, supply, voucher));
         var id = store.save(admin, new Save(null, 0, definition), true).id();
         var invoice = runtime.execute(worker, id, "due", create(Map.of("party", "甲", "value", "180")));
@@ -697,7 +760,8 @@ class PlatformTest {
                 new Field("cost", "费用", Kind.NUMBER, true, List.of(), null)),
                 List.of("草稿", "审批中", "已批准"), List.of(new Action("提交", "草稿", "审批中", "*", null, null, flow)),
                 "*", "*", Scope.DEPARTMENT, new Ledger("budget", "initial", "cost", "元",
-                List.of("可用", "冻结", "已用"), new Reservation("date", "year")));
+                List.of("可用", "冻结", "已用"), new Reservation("date", "year")), null, null, null, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.RESERVATION, 1, false, false));
         var definition = new Definition(1, "额度审批", List.of(budget, order));
         var id = store.save(admin, new Save(null, 0, definition), true).id();
         var old = runtime.execute(worker, id, "budget", create(Map.of("year", "2026", "initial", "5000")));
@@ -745,7 +809,7 @@ class PlatformTest {
         var committee = new Approval("已批准", List.of(new Step("审核员", false, null), new Step("出纳", true, null)), true);
         var bill = new Module("bill", "申请", order.fields(), order.states(),
                 List.of(new Action("提交", "草稿", "审批中", "*", null, null, committee)),
-                "*", "*", Scope.DEPARTMENT, order.ledger());
+                "*", "*", Scope.DEPARTMENT, order.ledger(), null, null, null, List.of(), order.pattern());
         var partialId = store.save(admin, new Save(null, 0, new Definition(1, "限额核准", List.of(budget, bill))), true).id();
         var second = store.account(new Account("出纳丙", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
         var source = runtime.execute(worker, partialId, "budget", create(Map.of("year", "2026", "initial", "5000")));
@@ -817,7 +881,8 @@ class PlatformTest {
         var pool = new Module("pool", "报修池", List.of(new Field("issue", "故障", Kind.TEXT, true, List.of(), null),
                 new Field("date", "期限", Kind.DATE, false, List.of(), null)), List.of("开放", "完成"),
                 List.of(new Action("关闭", "开放", "完成", "*", null)), "*", "*", Scope.DEPARTMENT, null,
-                new Reminder("date", "开放"), new Claim("维修员", 1));
+                new Reminder("date", "开放"), new Claim("维修员", 1), null, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.POOL, 1, false, false));
         var id = store.save(admin, new Save(null, 0, new Definition(1, "任务", List.of(pool))), true).id();
         var input = Map.of("issue", "异响", "date", "2027-03-05");
         var first = runtime.execute(worker, id, "pool", create(input));

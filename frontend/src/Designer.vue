@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, type Application, type Definition, type Field, type Layout, type ReleaseReview, type Sandbox, type Version } from './platform'
+import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type ReleaseReview, type Sandbox, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -11,6 +11,7 @@ import Scenarios from './Scenarios.vue'
 import Trial from './Trial.vue'
 import ReleaseReport from './ReleaseReport.vue'
 import ColumnPicker from './ColumnPicker.vue'
+import PatternLibrary from './PatternLibrary.vue'
 
 const props = defineProps<{ initial: Application; signedIn: boolean }>()
 const emit = defineEmits<{ close: []; saved: [app: Application, publish: boolean]; login: [] }>()
@@ -145,6 +146,18 @@ function close() {
 function addModule() {
   index.value = app.value.definition.modules.push(moduleOf()) - 1
   tab.value = '字段'
+}
+const emptyStart = computed(() => {
+  const first = props.initial.definition.modules[0]
+  return !app.value.id && app.value.definition.modules.length === 1 && !first.name
+    && JSON.stringify(mod.value) === JSON.stringify(first) && !app.value.definition.reports?.length
+})
+function insertPattern(modules: Module[]) {
+  const existing = emptyStart.value ? [] : app.value.definition.modules
+  app.value.definition.modules = [...existing, ...modules]
+  index.value = existing.length
+  tab.value = '字段'
+  message.value = `已添加${modules.map(m => `「${m.name}」`).join('、')}。请核对字段、办理规则和岗位后再发布。`
 }
 function removeModule() {
   if (!confirm('从草稿移除此模块？已发布的模块不能在新版本中删除。')) return
@@ -286,10 +299,12 @@ async function publishCandidate() {
         {{ m.name || '未命名模块' }} <small>{{ m.fields.length }} 字段</small>
       </button>
       <button class="link" @click="addModule"><Plus />添加模块</button>
+      <PatternLibrary :existing="emptyStart ? [] : app.definition.modules" @insert="insertPattern" />
     </section>
     <section class="card design-panel">
       <div class="row-line">
         <label>模块名称<input v-model="mod.name" maxlength="40" placeholder="例如：维修工单"></label>
+        <span v-if="mod.pattern" class="badge">{{ patterns[mod.pattern.kind] }} · v{{ mod.pattern.version }}</span>
         <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />移除模块</button>
       </div>
       <div class="examples">
