@@ -27,7 +27,7 @@ import static org.jooq.impl.DSL.*;
 import static org.springframework.http.HttpStatus.*;
 
 class Records {
-    enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, CLAIM, RELEASE }
+    enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, CLAIM, RELEASE, OPEN_COUNT, POST_COUNT, CANCEL_COUNT }
     record Command(UUID requestId, int release, Operation operation, UUID id, int revision,
                    Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
                    String amount, Integer reverses) {
@@ -44,7 +44,8 @@ class Records {
     }
     record Row(UUID id, int revision, String state, Map<String, String> values, List<String> actions,
                Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
-               Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files) {}
+               Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files,
+               LedgerBook.Stock stock) {}
     record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry, LocalDate due) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
     record Suggestion(int release, UUID record, int revision, String action) {}
@@ -139,7 +140,7 @@ class Records {
         var values = values(module.fields(), row);
         var actions = module.available(row.get(STATE), values).stream().map(Definition.Action::name).toList();
         return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(),
-                null, null, null, null, new LinkedHashMap<>());
+                null, null, null, null, new LinkedHashMap<>(), null);
     }
 
     private static List<Row> hydrate(DSLContext tx, UUID app, Definition definition, Module module, List<Row> rows, User user) {
@@ -164,11 +165,13 @@ class Records {
         var pending = Approvals.load(tx, app, module, rows, user);
         var holders = Claims.load(tx, app, module, rows, user);
         var allocations = AllocationBook.load(tx, app, definition, module, rows, user.admin());
+        var book = LedgerBook.stockBook(app, definition, module);
+        Map<UUID, LedgerBook.Stock> stock = book == null ? Map.of() : book.stock(tx, rows, user);
         Attachments.load(tx, app, module, rows);
         return rows.stream().map(r -> new Row(r.id, r.revision, r.state, r.values,
                 pending.containsKey(r.id) || holders.containsKey(r.id) && !holders.get(r.id).mine() && !user.admin()
                         ? List.of() : r.actions, r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id),
-                allocations.get(r.id), r.files)).toList();
+                allocations.get(r.id), r.files, stock.get(r.id))).toList();
     }
 
     List<Todo> inbox(User user) {
@@ -370,7 +373,7 @@ class Records {
         boolean writing = cmd.operation == Operation.CREATE || cmd.operation == Operation.UPDATE;
         require(writing || cmd.values.isEmpty() && cmd.details.isEmpty() && uploads.isEmpty(), "办理时不能同时修改字段");
         require((cmd.operation == Operation.ACTION) == (cmd.action != null)
-                && (cmd.operation == Operation.ACTION || cmd.operation == Operation.APPROVE || cmd.amount == null)
+                && (cmd.operation == Operation.ACTION || cmd.operation == Operation.APPROVE || cmd.operation == Operation.POST_COUNT || cmd.amount == null)
                 && (cmd.operation == Operation.REVERSE) == (cmd.reverses != null), "办理参数与操作不匹配");
         return c -> {
             var tx = c.dsl();
@@ -423,7 +426,12 @@ class Records {
                 if (cmd.operation == Operation.ACTION || writing) {
                     require(Approvals.load(tx, app, module, List.of(current), user).isEmpty(), "审批期间不能修改或执行其他动作");
                 }
-                if (claiming) {
+                if (cmd.operation == Operation.OPEN_COUNT || cmd.operation == Operation.POST_COUNT || cmd.operation == Operation.CANCEL_COUNT) {
+                    var book = LedgerBook.stockBook(app, definition, module);
+                    require(book != null, "此台账未启用盘点");
+                    state = current.state;
+                    operation = book.count(tx, user, existing, cmd);
+                } else if (claiming) {
                     state = current.state;
                     operation = cmd.operation == Operation.CLAIM ? "领取" : "退回共享池";
                 } else if (cmd.operation == Operation.ACTION) {

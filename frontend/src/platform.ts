@@ -19,6 +19,7 @@ export interface DecisionTable { hit: 'FIRST' | 'UNIQUE'; rows: { conditions: Ru
 export interface Ledger {
   resource: string; opening: string; quantity: string; unit: string; accounts: string[]
   reservation?: { date: string | null; year: string | null } | null
+  stocktakeRole?: string | null
 }
 export interface AllocationSide { reference: string; total: string; match: string | null }
 export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string }
@@ -72,6 +73,7 @@ export interface Row {
   files: Record<string, { id: string; name: string; size: number }[]>
   pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean; partial: boolean; agreed: string | null } | null
   holder: { login: string; mine: boolean; since: string } | null
+  stock: { unit: string; available: string; allowed: boolean; cutoff: string | null; book: string | null } | null
 }
 export interface HistoryItem {
   login: string; operation: string; revision: number; release: number; time: string

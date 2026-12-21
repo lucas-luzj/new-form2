@@ -453,6 +453,59 @@ class PlatformTest {
         race(() -> runtime.execute(worker, id, "doc", act(a, "领取", null)),
                 () -> runtime.execute(worker, id, "doc", act(b, "领取", null)), "余额");
         assertThat(runtime.list(worker, id, "doc", 1)).allSatisfy(r -> assertThat(r.position().balances()).containsEntry("可用", "2"));
+        verifyStocktakes(store, runtime, admin, worker, inventory, document);
+    }
+
+    private Command postCount(Records.Row row, String amount) {
+        return new Command(UUID.randomUUID(), 1, Operation.POST_COUNT, row.id(), row.revision(),
+                Map.of(), null, Map.of(), amount, null);
+    }
+
+    private void verifyStocktakes(Platform store, Records runtime, Platform.User admin, Platform.User worker,
+                                  Module inventory, Module document) throws Exception {
+        var issues = new Module(document.id(), document.name(), document.fields(), document.states(), document.actions(),
+                "*", "*", Scope.ALL, document.ledger().withStocktake(""));
+        var definition = new Definition(1, "截止盘点", List.of(inventory, issues));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        for (boolean before : List.of(false, true)) {
+            var item = runtime.execute(worker, id, "resource", create(Map.of("initial", "100")));
+            var start = decide(item, 1, Operation.OPEN_COUNT);
+            assertThatThrownBy(() -> runtime.execute(worker, id, "resource", start)).isInstanceOf(ResponseStatusException.class);
+            var open = runtime.execute(admin, id, "resource", start);
+            assertThat(open.stock().book()).isEqualTo("100");
+            assertThat(open.stock().cutoff()).isNotNull();
+            assertThatThrownBy(() -> runtime.execute(admin, id, "resource", decide(open, 1, Operation.OPEN_COUNT)))
+                    .hasMessageContaining("进行中");
+            assertThatThrownBy(() -> runtime.execute(worker, id, "resource", new Command(UUID.randomUUID(), 1,
+                    Operation.UPDATE, item.id(), open.revision(), Map.of("initial", "101"), null))).hasMessageContaining("盘点");
+            var form = runtime.execute(worker, id, "doc", create(Map.of("item", item.id().toString(), "count", "10")));
+            var count = postCount(open, "98");
+            if (before) runtime.execute(admin, id, "resource", count);
+            var issued = runtime.execute(worker, id, "doc", act(form, "领取", null));
+            assertThat(issued.position().balances().get("可用")).isEqualTo(before ? "88" : "90");
+            if (!before) {
+                for (var invalid : List.of("-1", "0", "2.0000001")) {
+                    assertThatThrownBy(() -> runtime.execute(admin, id, "resource", postCount(open, invalid)))
+                            .isInstanceOf(IllegalArgumentException.class);
+                }
+                var done = runtime.execute(admin, id, "resource", count);
+                assertThat(done.stock().available()).isEqualTo("88");
+                assertThat(runtime.execute(admin, id, "resource", count)).isEqualTo(done);
+                assertThat(runtime.history(admin, id, "resource", 1, item.id())).hasSize(3).last()
+                        .satisfies(e -> assertThat(e.operation()).contains("差异 -2"));
+            }
+            var current = runtime.list(admin, id, "resource", 1).stream().filter(r -> r.id().equals(item.id())).findFirst().orElseThrow();
+            assertThat(current.stock().available()).isEqualTo("88");
+            assertThat(current.stock().cutoff()).isNull();
+            var again = runtime.execute(admin, id, "resource", decide(current, 1, Operation.OPEN_COUNT));
+            var cancel = runtime.execute(admin, id, "resource", decide(again, 1, Operation.CANCEL_COUNT));
+            assertThat(cancel.stock().available()).isEqualTo("88");
+            var retry = runtime.execute(admin, id, "resource", decide(cancel, 1, Operation.OPEN_COUNT));
+            race(() -> runtime.execute(admin, id, "resource", postCount(retry, "90")),
+                    () -> runtime.execute(admin, id, "resource", postCount(retry, "90")), "记录已变化");
+            assertThat(runtime.list(worker, id, "doc", 1)).filteredOn(r -> r.id().equals(form.id()))
+                    .extracting(r -> r.position().balances().get("可用")).containsExactly("90");
+        }
     }
 
     private void verifyAllocations(Platform store, Records runtime, Platform.User admin,

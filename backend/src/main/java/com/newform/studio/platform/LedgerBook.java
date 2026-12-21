@@ -4,6 +4,7 @@ import com.newform.studio.platform.Definition.Module;
 import com.newform.studio.platform.Definition.Move;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
@@ -14,10 +15,12 @@ import java.util.UUID;
 
 import static com.newform.studio.platform.Definition.require;
 import static org.jooq.impl.DSL.*;
+import static org.springframework.http.HttpStatus.FORBIDDEN;
 
 final class LedgerBook {
     record Entry(String source, String destination, String amount, Integer reverses) {}
     record Position(Map<String, String> balances, Integer reversible) {}
+    record Stock(String unit, String available, boolean allowed, String cutoff, String book) {}
 
     private final UUID app;
     private final Module module;
@@ -31,6 +34,16 @@ final class LedgerBook {
         ledger = module.ledger();
         resource = definition.module(module.field(ledger.resource()).target());
         pool = ledger.accounts().getFirst();
+    }
+
+    static LedgerBook stockBook(UUID app, Definition definition, Module resource) {
+        for (var m : definition.modules()) {
+            var ledger = m.ledger();
+            if (ledger != null && ledger.stocktakeRole() != null && m.field(ledger.resource()).target().equals(resource.id())) {
+                return new LedgerBook(app, definition, m);
+            }
+        }
+        return null;
     }
 
     static void checkOpening(DSLContext tx, UUID app, Definition definition, Module resource, UUID id,
@@ -49,6 +62,8 @@ final class LedgerBook {
                 if (previous != null && value.compareTo(new BigDecimal(previous.get(key))) != 0) {
                     require(tx.fetchOne("select 1 from nf_posting where app_id=? and module_id=? and resource_id=? limit 1",
                             app, m.id(), id) == null, "已有流水，不能改动期初量或年度");
+                    require(tx.fetchOne("select 1 from nf_stocktake where app_id=? and module_id=? and record_id=? limit 1",
+                            app, resource.id(), id) == null, "已有盘点，不能改动期初量");
                 }
             }
         }
@@ -63,13 +78,82 @@ final class LedgerBook {
                 .where(field(name("id"), UUID.class).eq(resourceId)).forUpdate().fetchSingle();
     }
 
+    private Map<UUID, BigDecimal> sharedBalances(DSLContext tx, List<UUID> ids) {
+        var id = field(name("id"), UUID.class);
+        var opening = field(name("f_" + ledger.opening()), BigDecimal.class);
+        var balances = tx.select(id, opening).from(Records.tableFor(app, resource)).where(id.in(ids))
+                .orderBy(id).forShare().fetchMap(id, opening);
+        var key = field(name("resource_id"), UUID.class);
+        var movement = field("case when source={0} then -amount when destination={0} then amount else 0 end", BigDecimal.class, val(pool));
+        for (var row : tx.select(key, sum(movement)).from(table(name("nf_posting")))
+                .where(field(name("app_id"), UUID.class).eq(app)).and(field(name("module_id"), String.class).eq(module.id()))
+                .and(key.in(ids)).groupBy(key).fetch()) {
+            balances.merge(row.value1(), row.value2(), BigDecimal::add);
+        }
+        if (ledger.stocktakeRole() != null) {
+            var record = field(name("record_id"), UUID.class);
+            var delta = field(name("delta"), BigDecimal.class);
+            for (var row : tx.select(record, sum(delta)).from(table(name("nf_stocktake")))
+                    .where(field(name("app_id"), UUID.class).eq(app)).and(field(name("module_id"), String.class).eq(resource.id()))
+                    .and(record.in(ids)).and(delta.isNotNull()).groupBy(record).fetch()) {
+                balances.merge(row.value1(), row.value2(), BigDecimal::add);
+            }
+        }
+        return balances;
+    }
+
     private BigDecimal available(DSLContext tx, Record locked) {
-        var initial = locked.get("f_" + ledger.opening(), BigDecimal.class);
-        var delta = tx.fetchOne("""
-                select coalesce(sum(case when source=? then -amount when destination=? then amount else 0 end),0)
-                from nf_posting where app_id=? and module_id=? and resource_id=?
-                """, pool, pool, app, module.id(), locked.get("id")).get(0, BigDecimal.class);
-        return initial.add(delta);
+        var id = locked.get("id", UUID.class);
+        return sharedBalances(tx, List.of(id)).get(id);
+    }
+
+    private Map<UUID, Record> openCounts(DSLContext tx, List<UUID> ids) {
+        var record = field(name("record_id"), UUID.class);
+        return tx.select().from(table(name("nf_stocktake")).as("s"))
+                .where(field(name("app_id"), UUID.class).eq(app)).and(field(name("module_id"), String.class).eq(resource.id()))
+                .and(record.in(ids)).and("s.closes is null and not exists (select 1 from nf_stocktake c where " +
+                        "(c.app_id,c.module_id,c.record_id,c.closes)=(s.app_id,s.module_id,s.record_id,s.revision))")
+                .fetchMap(record);
+    }
+
+    Map<UUID, Stock> stock(DSLContext tx, List<Records.Row> rows, Platform.User user) {
+        var ids = rows.stream().map(Records.Row::id).toList();
+        var balances = sharedBalances(tx, ids);
+        var open = openCounts(tx, ids);
+        var result = new HashMap<UUID, Stock>();
+        for (var id : ids) {
+            var count = open.get(id);
+            result.put(id, new Stock(ledger.unit(), decimal(balances.get(id)), user.allows(ledger.stocktakeRole()),
+                    count == null ? null : count.get("occurred_at", java.time.OffsetDateTime.class).toString(),
+                    count == null ? null : decimal(count.get("book", BigDecimal.class))));
+        }
+        return result;
+    }
+
+    String count(DSLContext tx, Platform.User user, Record locked, Records.Command cmd) {
+        if (!user.allows(ledger.stocktakeRole())) throw new ResponseStatusException(FORBIDDEN, "没有盘点权限");
+        var id = cmd.id();
+        var open = openCounts(tx, List.of(id)).get(id);
+        var balance = available(tx, locked);
+        if (cmd.operation() == Records.Operation.OPEN_COUNT) {
+            require(open == null, "已有进行中的盘点");
+            tx.execute("insert into nf_stocktake(app_id,module_id,record_id,revision,book) values(?,?,?,?,?)",
+                    app, resource.id(), id, cmd.revision() + 1, balance);
+            return "开始盘点 · 截止账面 " + decimal(balance) + " " + ledger.unit();
+        }
+        require(open != null, "没有进行中的盘点");
+        BigDecimal delta = null;
+        String operation = "取消盘点";
+        if (cmd.operation() == Records.Operation.POST_COUNT) {
+            require(cmd.amount() != null && cmd.amount().matches("\\d{1,18}(\\.\\d{1,6})?"), "实盘量须为非负数，最多 6 位小数");
+            var actual = new BigDecimal(cmd.amount());
+            delta = actual.subtract(open.get("book", BigDecimal.class));
+            require(balance.add(delta).signum() >= 0, "盘点差异会使当前余额为负，请核对截止后的流水");
+            operation = "盘点入账 · 实盘 " + decimal(actual) + " · 差异 " + decimal(delta) + " " + ledger.unit();
+        }
+        tx.execute("insert into nf_stocktake(app_id,module_id,record_id,revision,closes,delta) values(?,?,?,?,?,?)",
+                app, resource.id(), id, cmd.revision() + 1, open.get("revision"), delta);
+        return operation;
     }
 
     private BigDecimal local(DSLContext tx, UUID id, String account) {
@@ -158,26 +242,18 @@ final class LedgerBook {
 
     Map<UUID, Position> load(DSLContext tx, List<Records.Row> rows, boolean admin) {
         var ids = rows.stream().map(this::resourceId).distinct().toList();
-        var shared = new HashMap<UUID, BigDecimal>();
-        var id = field(name("id"), UUID.class);
-        var opening = field(name("f_" + ledger.opening()), BigDecimal.class);
-        for (var record : tx.select(id, opening).from(Records.tableFor(app, resource)).where(id.in(ids)).forShare().fetch()) {
-            shared.put(record.get(id), record.get(opening));
-        }
+        var shared = sharedBalances(tx, ids);
         var local = new HashMap<UUID, Map<String, BigDecimal>>();
         var active = new HashMap<UUID, java.util.Deque<Integer>>();
         for (var p : tx.select().from(table(name("nf_posting"))).where(field(name("app_id"), UUID.class).eq(app))
                 .and(field(name("module_id"), String.class).eq(module.id()))
                 .and(field(name("resource_id"), UUID.class).in(ids)).orderBy(field(name("revision"))).fetch()) {
-            var resourceId = p.get("resource_id", UUID.class);
             var recordId = p.get("record_id", UUID.class);
             var values = local.computeIfAbsent(recordId, unused -> new HashMap<>());
             var amount = p.get("amount", BigDecimal.class);
             String from = p.get("source", String.class), to = p.get("destination", String.class);
-            if (pool.equals(from)) shared.merge(resourceId, amount.negate(), BigDecimal::add);
-            else values.merge(from, amount.negate(), BigDecimal::add);
-            if (pool.equals(to)) shared.merge(resourceId, amount, BigDecimal::add);
-            else values.merge(to, amount, BigDecimal::add);
+            if (!pool.equals(from)) values.merge(from, amount.negate(), BigDecimal::add);
+            if (!pool.equals(to)) values.merge(to, amount, BigDecimal::add);
             var stack = active.computeIfAbsent(recordId, unused -> new java.util.ArrayDeque<>());
             if (p.get("reverses") == null) stack.push(p.get("revision", Integer.class));
             else stack.pop();

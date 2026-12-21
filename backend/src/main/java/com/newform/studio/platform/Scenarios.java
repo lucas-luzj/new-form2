@@ -138,7 +138,8 @@ final class Scenarios {
                             if (!remap(module, expected.values(), ids).equals(actual.values()) || !expected.details().equals(actual.details()))
                                 differences.add(label + "字段值或明细变化");
                             if (!expected.actions().equals(actual.actions())) differences.add(label + "可用动作 " + expected.actions() + " → " + actual.actions());
-                            if (!Objects.equals(expected.position(), actual.position()) || !Objects.equals(expected.allocation(), actual.allocation()))
+                            if (!Objects.equals(expected.position(), actual.position()) || !Objects.equals(expected.allocation(), actual.allocation())
+                                    || !Objects.equals(expected.stock(), actual.stock()))
                                 differences.add(label + "余额或分配结果变化");
                             if (!Objects.equals(expected.pending(), actual.pending()) || !Objects.equals(expected.holder(), actual.holder()))
                                 differences.add(label + "审批或领取情况变化");

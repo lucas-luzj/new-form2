@@ -209,6 +209,12 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await click('关闭')
   for (const name of ['客户跟进', '费用申请', '物品借还']) {
     await page.getByRole('button', { name: new RegExp(name) }).click()
+    if (name === '物品借还') {
+      await page.getByRole('button', { name: /^借用登记/ }).click()
+      await click('分账')
+      await page.getByLabel('启用共享账户盘点').check()
+      await page.getByLabel('盘点岗位').fill('仓管')
+    }
     if (name === '客户跟进') {
       await click('待办与领取')
       await click('关闭后续领取的自动回收')
@@ -287,6 +293,8 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
       await page.getByLabel('物品名称').fill('测量仪')
       await page.getByRole('textbox', { name: '期初数量' }).fill('10')
       await click('保存记录')
+      await click('开始盘点')
+      await expect(page.getByText(/盘点中.*账面 10 件/)).toBeVisible()
       await click('借用登记')
       await click('新建借用登记')
       await page.getByLabel('物品').selectOption({ index: 1 })
@@ -308,6 +316,13 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
       await click('历史')
       await expect(page.getByRole('dialog')).toContainText('已转购 → 在外 · 1 件')
       await click('关闭')
+      await click('物品台账')
+      await click('登记实盘')
+      await page.getByLabel('实盘量').fill('9')
+      await click('确认办理')
+      await expect(page.getByText('共享余额：6 件')).toBeVisible()
+      await click('借用登记')
+      await expect(page.getByText('可用（共享）：6')).toBeVisible()
     }
     await click('应用中心')
   }

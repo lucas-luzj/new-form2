@@ -461,7 +461,13 @@ async function save(publish: boolean, migrate = false) {
               <option v-for="f in resource?.fields.filter(f=>f.type==='NUMBER' && f.required && !f.visibleRole && f.id!==mod.ledger?.opening)" :key="f.id" :value="f.id">{{ f.label }}</option>
             </select></label>
           </template>
-          <p v-else class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
+          <template v-else>
+            <p class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
+            <label class="check"><input type="checkbox" :checked="mod.ledger.stocktakeRole!=null"
+              @change="mod.ledger.stocktakeRole=mod.ledger.stocktakeRole==null?'':null">启用共享账户盘点</label>
+            <label v-if="mod.ledger.stocktakeRole!=null">盘点岗位<input v-model.trim="mod.ledger.stocktakeRole" placeholder="留空仅管理员，* 表示全部" maxlength="40"></label>
+            <p v-if="mod.ledger.stocktakeRole!=null" class="full">从资源台账开始盘点，锁定截止时的共享余额。登记实盘量后只追加差异，不覆盖期间的业务。发布后可调整岗位，不能移除盘点。</p>
+          </template>
         </div>
       </template>
       <template v-else-if="tab==='跨单分配'">

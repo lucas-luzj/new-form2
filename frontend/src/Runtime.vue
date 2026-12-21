@@ -39,7 +39,7 @@ const busy = ref(false)
 const error = ref('')
 const form = ref<HTMLDialogElement>()
 const transfer = ref<HTMLDialogElement>()
-const partial = ref<{ row: Row; action?: string; source: string; amount: string }>()
+const partial = ref<{ row: Row; action?: string; source: string; amount: string; counting?: boolean }>()
 const assigned = ref(false)
 const timeline = ref<HTMLDialogElement>()
 const history = ref<HistoryItem[]>([])
@@ -130,7 +130,13 @@ function act(row: Row, action: string) {
     transfer.value?.showModal()
   } else execute(row, action)
 }
-const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池' }
+const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池',
+  OPEN_COUNT: '开始盘点', POST_COUNT: '盘点入账', CANCEL_COUNT: '取消盘点' }
+function count(row: Row) {
+  error.value = ''
+  partial.value = { row, source: '', amount: '', counting: true }
+  transfer.value?.showModal()
+}
 function approve(row: Row) {
   if (!row.pending?.partial || !mod.value.ledger) return execute(row,undefined,'APPROVE')
   error.value = ''
@@ -141,7 +147,8 @@ function approve(row: Row) {
 let lastRequest: { key: string; id: string } | undefined
 async function execute(row?: Row, action?: string, special?: keyof typeof operations, amount?: string) {
   const label = special ? operations[special] : action
-  if (busy.value || (label && !confirm(`确认执行「${label}」${amount ? ` ${amount} ${mod.value.ledger?.unit}` : ''}？`))) return
+  const unit = row?.stock?.unit ?? mod.value.ledger?.unit
+  if (busy.value || (label && !confirm(`确认执行「${label}」${amount ? ` ${amount} ${unit}` : ''}？`))) return
   busy.value = true
   error.value = ''
   try {
@@ -247,6 +254,10 @@ async function showHistory(row: Row) {
           <td data-label="状态"><span class="badge">{{ row.state }}</span>
             <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}</p>
             <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}` : '共享池' }}</p>
+            <template v-if="row.stock">
+              <p>共享余额：{{ row.stock.available }} {{ row.stock.unit }}</p>
+              <p v-if="row.stock.cutoff">盘点中 · 截止 {{ row.stock.cutoff }} · 账面 {{ row.stock.book }} {{ row.stock.unit }}</p>
+            </template>
           </td>
           <td><div class="tabs">
             <button v-if="canWrite && !row.pending && (!row.holder || row.holder.mine || user.admin) && row.state===mod.states[0]" class="link" @click="edit(row)"><EditPen />修改</button>
@@ -260,6 +271,13 @@ async function showHistory(row: Row) {
             <button v-if="row.pending?.withdrawable" @click="execute(row,undefined,'WITHDRAW')">撤回申请</button>
             <button v-if="row.position?.reversible" @click="execute(row,undefined,'REVERSE')">冲销第 {{ row.position.reversible }} 版流水</button>
             <button v-if="row.allocation?.reversible" @click="execute(row,undefined,'REVERSE')">冲销分配</button>
+            <template v-if="row.stock?.allowed">
+              <button v-if="!row.stock.cutoff" @click="execute(row,undefined,'OPEN_COUNT')">开始盘点</button>
+              <template v-else>
+                <button @click="count(row)">登记实盘</button>
+                <button @click="execute(row,undefined,'CANCEL_COUNT')">取消盘点</button>
+              </template>
+            </template>
             <button class="link" @click="showHistory(row)"><Clock />历史</button>
           </div></td>
         </tr></tbody>
@@ -321,11 +339,17 @@ async function showHistory(row: Row) {
     </form>
   </dialog>
   <dialog ref="transfer" @cancel="busy && $event.preventDefault()" @close="error=''; partial=undefined">
-    <form v-if="partial" @submit.prevent="execute(partial.row,partial.action,partial.action ? undefined : 'APPROVE',partial.amount)">
-      <h2>{{ partial.action || '终审核准' }}</h2>
-      <p>{{ partial.source }}余额：{{ partial.row.position?.balances[partial.source] }} {{ mod.ledger?.unit }}</p>
-      <p v-if="!partial.action">{{ partial.row.pending?.agreed != null ? '请确认会签核准量，有异议请取消并退回。' : '核准量可为 0，不能超过申请量。审批完成后释放未核准部分。' }}</p>
-      <label>{{ partial.action ? '办理数量' : '核准量' }}<input v-model="partial.amount" :readonly="partial.row.pending?.agreed != null" required inputmode="decimal" maxlength="25"></label>
+    <form v-if="partial" @submit.prevent="execute(partial.row,partial.action,partial.counting ? 'POST_COUNT' : partial.action ? undefined : 'APPROVE',partial.amount)">
+      <template v-if="partial.counting && partial.row.stock">
+        <h2>登记截止时的实盘量</h2>
+        <p>截止 {{ partial.row.stock.cutoff }} · 账面 {{ partial.row.stock.book }} {{ partial.row.stock.unit }}。仅将实盘与截止账面的差额计入当前余额。</p>
+      </template>
+      <template v-else>
+        <h2>{{ partial.action || '终审核准' }}</h2>
+        <p>{{ partial.source }}余额：{{ partial.row.position?.balances[partial.source] }} {{ mod.ledger?.unit }}</p>
+        <p v-if="!partial.action">{{ partial.row.pending?.agreed != null ? '请确认会签核准量，有异议请取消并退回。' : '核准量可为 0，不能超过申请量。审批完成后释放未核准部分。' }}</p>
+      </template>
+      <label>{{ partial.counting ? '实盘量' : partial.action ? '办理数量' : '核准量' }}<input v-model="partial.amount" :readonly="partial.row.pending?.agreed != null" required inputmode="decimal" maxlength="25"></label>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
       <div class="actions"><button type="button" :disabled="busy" @click="transfer?.close()">取消</button><button :disabled="busy" class="primary">确认办理</button></div>
     </form>

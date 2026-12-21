@@ -180,9 +180,16 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     public record Reservation(String date, String year) {}
     public record Ledger(String resource, String opening, String quantity, String unit, List<String> accounts,
-                         Reservation reservation) {
+                         Reservation reservation, String stocktakeRole) {
+        public Ledger(String resource, String opening, String quantity, String unit, List<String> accounts,
+                      Reservation reservation) {
+            this(resource, opening, quantity, unit, accounts, reservation, null);
+        }
         public Ledger(String resource, String opening, String quantity, String unit, List<String> accounts) {
             this(resource, opening, quantity, unit, accounts, null);
+        }
+        Ledger withStocktake(String role) {
+            return new Ledger(resource, opening, quantity, unit, accounts, reservation, role);
         }
     }
     public record Side(String reference, String total, String match) {}
@@ -364,6 +371,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     && readRole.equals(target.readRole) && opening.type == Kind.NUMBER && opening.required
                     && opening.visibleRole.isEmpty(), "资源台账须有公开的必填数字期初量，两个模块须同查看岗位、同为全部记录或审批占用时同为本部门");
             require(actions.stream().anyMatch(a -> states.getFirst().equals(a.from)), "分账单据需要首次转出动作");
+            if (ledger.stocktakeRole != null) {
+                require(ledger.reservation == null && target.claim == null && target.actions.isEmpty()
+                                && validRole(ledger.stocktakeRole) && (ledger.stocktakeRole.isEmpty()
+                                || readRole.equals("*") || readRole.equals(ledger.stocktakeRole)),
+                        "盘点仅适用于无领取、无动作的普通资源台账，盘点岗位须可查看台账");
+            }
             var reservation = ledger.reservation;
             if (reservation != null) {
                 require(ledger.accounts.size() == 3 && actions.size() == 1 && actions.getFirst().approval != null,
@@ -612,7 +625,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     void checkUpgrade(Definition old, Conversion.Target conversion) {
         for (Module before : old.modules) {
             Module next = module(before.id);
-            require(java.util.Objects.equals(before.ledger, next.ledger), "已发布模块不能直接改动分账绑定、账户或单位");
+            require(before.ledger == null ? next.ledger == null : next.ledger != null
+                            && before.ledger.withStocktake(next.ledger.stocktakeRole).equals(next.ledger),
+                    "已发布模块不能直接改动分账绑定、账户或单位");
+            require(before.ledger == null || before.ledger.stocktakeRole == null || next.ledger.stocktakeRole != null,
+                    "已启用的盘点不可移除，可将盘点岗位留空以仅允许管理员办理");
             require(before.ledger == null || before.scope == next.scope, "已有分账不能直接改变记录可见范围");
             require(java.util.Objects.equals(before.allocation, next.allocation), "已发布模块不能直接改动分配双方、口径或单位");
             require(before.claim == null || next.claim != null, "已发布的领取规则不能直接移除");
