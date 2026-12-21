@@ -7,15 +7,24 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -244,6 +253,43 @@ class WorkspaceController {
     @PostMapping(value = "/apps/{app}/{module}", consumes = APPLICATION_JSON_VALUE)
     Records.Row execute(HttpSession session, @PathVariable UUID app, @PathVariable String module, @RequestBody Records.Command cmd) {
         return records.execute(current(session), app, module, cmd);
+    }
+
+    @PostMapping(value = "/apps/{app}/{module}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, headers = "X-NewForm-Upload=1")
+    Records.Row upload(HttpSession session, @PathVariable UUID app, @PathVariable String module,
+                       @RequestParam String command, @RequestParam MultiValueMap<String, MultipartFile> files) throws IOException {
+        var user = current(session);
+        Records.Command cmd;
+        try {
+            cmd = platform.mapper.readValue(command, Records.Command.class);
+        } catch (JacksonException e) {
+            throw new IllegalArgumentException("附件提交的记录格式无效", e);
+        }
+        require(!files.isEmpty(), "没有上传附件");
+        var uploads = new LinkedHashMap<String, List<Attachments.Upload>>();
+        for (var entry : files.entrySet()) {
+            require(entry.getKey().startsWith("file-"), "附件字段格式无效");
+            var group = new ArrayList<Attachments.Upload>();
+            for (var part : entry.getValue()) group.add(new Attachments.Upload(part.getOriginalFilename(), part.getBytes()));
+            uploads.put(entry.getKey().substring(5), group);
+        }
+        return records.execute(user, app, module, cmd, uploads);
+    }
+
+    @GetMapping("/apps/{app}/{module}/{id}/files/{field}/{file}")
+    ResponseEntity<byte[]> download(HttpSession session, @PathVariable UUID app, @PathVariable String module,
+                                    @PathVariable UUID id, @PathVariable String field, @PathVariable UUID file,
+                                    @RequestParam int release) {
+        var data = records.download(current(session), app, module, release, id, field, file);
+        return ResponseEntity.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .header("Content-Disposition", ContentDisposition.attachment().filename(data.name(), StandardCharsets.UTF_8).build().toString())
+                .header("X-Content-Type-Options", "nosniff").header("Cache-Control", "private, no-store")
+                .body(data.content());
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    ResponseEntity<?> tooLarge() {
+        return ResponseEntity.status(413).body(Map.of("message", "单个附件最多 5 MB，一次提交的附件最多 10 MB"));
     }
 
     @PostMapping(value = "/apps/{app}/{module}/batch", consumes = APPLICATION_JSON_VALUE)

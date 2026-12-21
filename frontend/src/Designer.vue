@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, downloadDefinition, explain, field, kinds, moduleOf, type Application, type Definition, type Field, type Version } from './platform'
+import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import Trial from './Trial.vue'
 
@@ -114,6 +114,7 @@ function changeType(f: Field) {
   f.columns = f.type === 'DETAIL' ? [field('项目', 'TEXT', true), field('金额', 'NUMBER', true)] : []
   f.total = f.columns[1]?.id ?? null
   f.formula = f.type === 'FORMULA' ? { left: '', op: 'MULTIPLY', right: '' } : null
+  f.file = f.type === 'FILE' ? { accept: ['PDF', 'PNG', 'JPEG', 'TXT'], maxSizeKB: 2048, multiple: false } : null
   if (f.formula) f.required = false
 }
 function renameState(i: number, value: string) {
@@ -213,6 +214,18 @@ async function save(publish: boolean, migrate = false) {
               <option v-for="m in app.definition.modules" :key="m.id" :value="m.id">{{ m.name }}</option>
             </select>
           </label>
+          <div v-if="f.file" class="full rule">
+            <div class="row-line">
+              <label v-for="(extensions,format) in formats" :key="format" class="check">
+                <input type="checkbox" v-model="f.file.accept" :value="format">{{ extensions }}
+              </label>
+            </div>
+            <div class="row-line">
+              <label>单个附件上限（KB）<input type="number" min="1" max="5120" v-model.number="f.file.maxSizeKB"></label>
+              <label class="check"><input type="checkbox" v-model="f.file.multiple">允许多文件（最多 5 个）</label>
+            </div>
+            <p>一次提交的附件合计不超过 10 MB。下载权限与本字段一致。</p>
+          </div>
           <div v-if="f.formula" class="full row-line">
             <label>左侧数值<select v-model="f.formula.left"><option v-for="o in operands" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
             <label>运算<select v-model="f.formula.op"><option v-for="(label,k) in arithmetic" :key="k" :value="k">{{ label }}</option></select></label>

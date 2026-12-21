@@ -1,6 +1,7 @@
-export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA'
+export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'FILE'
+export const formats = { PDF: '.pdf', PNG: '.png', JPEG: '.jpg,.jpeg', TXT: '.txt' }
 export const kinds: Record<Kind, string> = {
-  TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果',
+  TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果', FILE: '附件',
 }
 export const arithmetic = { ADD: '加', SUBTRACT: '减', MULTIPLY: '乘', DIVIDE: '除以' }
 export const operators = { EQ: '等于', NE: '不等于', GT: '大于', GE: '不小于', LT: '小于', LE: '不大于' }
@@ -8,6 +9,7 @@ export interface Field {
   id: string; label: string; type: Kind; required: boolean; options: string[]; target: string | null
   visibleRole: string; columns: Field[]; total: string | null
   formula?: { left: string; op: keyof typeof arithmetic; right: string } | null
+  file?: { accept: (keyof typeof formats)[]; maxSizeKB: number; multiple: boolean } | null
 }
 export interface Rule { field: string; op: keyof typeof operators; value: string }
 export interface Ledger {
@@ -46,6 +48,7 @@ export interface Row {
   id: string; revision: number; state: string; values: Record<string, string>; actions: string[]; details: Details
   position: { balances: Record<string, string>; reversible: number | null } | null
   allocation: { unit: string; remaining: string | null; reversible: number | null } | null
+  files: Record<string, { id: string; name: string; size: number }[]>
   pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean } | null
   holder: { login: string; mine: boolean; since: string } | null
 }
@@ -97,10 +100,11 @@ export function explain(module: Module, action: Action) {
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const multipart = body instanceof FormData
   const response = await fetch('/api/platform/' + path, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    headers: multipart ? { 'X-NewForm-Upload': '1' } : { 'Content-Type': 'application/json' },
+    body: multipart ? body : JSON.stringify(body),
   })
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('无法连接平台服务')
   const data = await response.json()

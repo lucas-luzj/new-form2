@@ -22,6 +22,7 @@ import java.util.UUID;
 
 import static com.newform.studio.platform.Definition.require;
 import static com.newform.studio.platform.Definition.Kind.DETAIL;
+import static com.newform.studio.platform.Definition.Kind.FILE;
 import static org.jooq.impl.DSL.*;
 import static org.springframework.http.HttpStatus.*;
 
@@ -43,7 +44,7 @@ class Records {
     }
     record Row(UUID id, int revision, String state, Map<String, String> values, List<String> actions,
                Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
-               Claims.Holder holder, AllocationBook.Status allocation) {}
+               Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files) {}
     record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
 
@@ -80,6 +81,7 @@ class Records {
                     .column(DEPT).column(REV).column(STATE).primaryKey(ID).execute();
         }
         for (Field f : module.fields()) {
+            if (f.type() == FILE) continue;
             if (before == null || before.fields().stream().noneMatch(old -> old.id().equals(f.id()))) {
                 if (f.type() == DETAIL) DetailLines.create(tx, app, module, f, table);
                 if (f.type() == DETAIL && f.total() == null) continue;
@@ -112,7 +114,7 @@ class Records {
     static Map<String, String> values(List<Field> fields, Record row) {
         Map<String, String> values = new LinkedHashMap<>();
         for (Field f : fields) {
-            if (f.type() == DETAIL && f.total() == null) continue;
+            if (f.type() == FILE || f.type() == DETAIL && f.total() == null) continue;
             Object value = row.get("f_" + f.id());
             if (value != null) {
                 values.put(f.id(), value instanceof BigDecimal n ? n.stripTrailingZeros().toPlainString() : value.toString());
@@ -124,7 +126,8 @@ class Records {
     private static Row projected(Module module, Record row) {
         var values = values(module.fields(), row);
         var actions = module.available(row.get(STATE), values).stream().map(Definition.Action::name).toList();
-        return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(), null, null, null, null);
+        return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(),
+                null, null, null, null, new LinkedHashMap<>());
     }
 
     private static List<Row> hydrate(DSLContext tx, UUID app, Definition definition, Module module, List<Row> rows, User user) {
@@ -149,10 +152,11 @@ class Records {
         var pending = Approvals.load(tx, app, module, rows, user);
         var holders = Claims.load(tx, app, module, rows, user);
         var allocations = AllocationBook.load(tx, app, definition, module, rows, user.admin());
+        Attachments.load(tx, app, module, rows);
         return rows.stream().map(r -> new Row(r.id, r.revision, r.state, r.values,
                 pending.containsKey(r.id) || holders.containsKey(r.id) && !holders.get(r.id).mine() && !user.admin()
                         ? List.of() : r.actions, r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id),
-                allocations.get(r.id))).toList();
+                allocations.get(r.id), r.files)).toList();
     }
 
     List<Todo> inbox(User user) {
@@ -205,6 +209,25 @@ class Records {
         });
     }
 
+    Attachments.Upload download(User user, UUID app, String key, int release, UUID id, String fieldId, UUID fileId) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var module = definition.module(key).project(user, definition);
+            var visible = scope(user, module);
+            if (module.fields().stream().noneMatch(f -> f.id().equals(fieldId) && f.type() == FILE)
+                    || tx.selectOne().from(tableFor(app, module)).where(visible.and(ID.eq(id))).forShare().fetchOne() == null) {
+                throw new ResponseStatusException(NOT_FOUND, "附件不存在或不可见");
+            }
+            var file = tx.fetchOne("""
+                    select filename,content from nf_attachment where id=? and app_id=? and module_id=? and record_id=?
+                    and field_id=? and replaced_at_revision is null
+                    """, fileId, app, key, id, fieldId);
+            if (file == null) throw new ResponseStatusException(NOT_FOUND, "附件不存在或不可见");
+            return new Attachments.Upload(file.get(0, String.class), file.get(1, byte[].class));
+        });
+    }
+
     List<Event> history(User user, UUID app, String key, int release, UUID id) {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
@@ -241,7 +264,7 @@ class Records {
                 require(cmd != null && cmd.operation == Operation.CREATE && cmd.details.isEmpty() && ids.add(cmd.requestId),
                         "批量操作仅支持请求号唯一的普通新建记录");
                 try {
-                    result.add(c.dsl().transactionResult(command(user, app, key, cmd)));
+                    result.add(c.dsl().transactionResult(command(user, app, key, cmd, Map.of())));
                 } catch (IllegalArgumentException e) {
                     throw new IllegalArgumentException("第 " + (result.size() + 1) + " 行：" + e.getMessage(), e);
                 }
@@ -251,13 +274,18 @@ class Records {
     }
 
     Row execute(User user, UUID app, String key, Command cmd) {
-        return platform.db.transactionResult(command(user, app, key, cmd));
+        return execute(user, app, key, cmd, Map.of());
     }
 
-    private TransactionalCallable<Row> command(User user, UUID app, String key, Command cmd) {
-        require(cmd.requestId != null && cmd.operation != null && cmd.values != null, "请求号、操作和数据不能为空");
+    Row execute(User user, UUID app, String key, Command cmd, Map<String, List<Attachments.Upload>> uploads) {
+        return platform.db.transactionResult(command(user, app, key, cmd, uploads));
+    }
+
+    private TransactionalCallable<Row> command(User user, UUID app, String key, Command cmd,
+                                                Map<String, List<Attachments.Upload>> uploads) {
+        require(cmd != null && cmd.requestId != null && cmd.operation != null && cmd.values != null, "请求号、操作和数据不能为空");
         boolean writing = cmd.operation == Operation.CREATE || cmd.operation == Operation.UPDATE;
-        require(writing || cmd.values.isEmpty() && cmd.details.isEmpty(), "办理时不能同时修改字段");
+        require(writing || cmd.values.isEmpty() && cmd.details.isEmpty() && uploads.isEmpty(), "办理时不能同时修改字段");
         require((cmd.operation == Operation.ACTION) == (cmd.action != null) && (cmd.operation == Operation.ACTION || cmd.amount == null)
                 && (cmd.operation == Operation.REVERSE) == (cmd.reverses != null), "办理参数与操作不匹配");
         return c -> {
@@ -271,7 +299,8 @@ class Records {
                 throw new ResponseStatusException(FORBIDDEN, "没有填报权限");
             }
             if (cmd.operation == Operation.REVERSE) user.requireAdmin();
-            var payload = platform.mapper.writeValueAsString(cmd);
+            var metadata = Attachments.validate(projected, uploads);
+            var payload = platform.mapper.writeValueAsString(metadata.isEmpty() ? cmd : Map.of("command", cmd, "files", metadata));
             var context = platform.mapper.writeValueAsString(user);
             tx.fetch("select pg_advisory_xact_lock(?)", cmd.requestId.getLeastSignificantBits());
             var prior = tx.fetchOne("""
@@ -365,7 +394,7 @@ class Records {
                         require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
                         continue;
                     }
-                    if (f.type() == DETAIL || f.formula() != null) continue;
+                    if (f.type() == DETAIL || f.type() == FILE || f.formula() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
                     Object value = f.parse(cmd.values.get(f.id()));
                     if (value instanceof UUID target) {
@@ -388,6 +417,7 @@ class Records {
             if (cmd.operation == Operation.CREATE) tx.insertInto(table).set(changes).execute();
             else tx.update(table).set(changes).where(ID.eq(id)).execute();
             if (writing) {
+                Attachments.replace(tx, app, projected, id, cmd, uploads, metadata);
                 for (var f : projected.fields()) {
                     if (f.type() != DETAIL) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.details.containsKey(f.id())) continue;

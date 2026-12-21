@@ -23,7 +23,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         if (decisions == null) decisions = List.of();
     }
 
-    public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA }
+    public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA, FILE }
+    public enum Format { PDF, PNG, JPEG, TXT }
+    public record FilePolicy(List<Format> accept, int maxSizeKB, boolean multiple) {}
     public enum Scope { OWN, DEPARTMENT, ALL }
     public enum Operator { EQ, NE, GT, GE, LT, LE }
     public enum Arithmetic { ADD, SUBTRACT, MULTIPLY, DIVIDE }
@@ -49,7 +51,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     public record Field(String id, String label, Kind type, boolean required, List<String> options, String target,
-                        String visibleRole, List<Field> columns, String total, Formula formula) {
+                        String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file) {
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                     String visibleRole, List<Field> columns, String total, Formula formula) {
+            this(id, label, type, required, options, target, visibleRole, columns, total, formula, null);
+        }
         public Field(String id, String label, Kind type, boolean required, List<String> options, String target) {
             this(id, label, type, required, options, target, "", List.of(), null);
         }
@@ -79,7 +85,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 checkId(column.id);
                 require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE)
                         && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.target == null
-                        && column.total == null && column.formula == null && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
+                        && column.total == null && column.formula == null && column.file == null
+                        && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
             }
             require(total == null || columns.stream().anyMatch(c -> c.id.equals(total) && c.type == Kind.NUMBER),
                     label + "：合计必须引用数字列");
@@ -211,8 +218,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         private void validateRule(Rule rule) {
             if (rule == null) return;
             Field f = field(rule.field);
-            require(rule.op != null && f.type != Kind.REFERENCE && (f.type != Kind.DETAIL || f.total != null)
-                            && f.parse(rule.value) != null, name + "：条件值不能为空或使用关联字段");
+            require(rule.op != null && f.type != Kind.REFERENCE && f.type != Kind.FILE && (f.type != Kind.DETAIL || f.total != null)
+                            && f.parse(rule.value) != null, name + "：条件值不能为空或使用关联、附件字段");
             require(f.type == Kind.NUMBER || f.type == Kind.DATE || f.type == Kind.DETAIL || f.type == Kind.FORMULA ||
                     rule.op == Operator.EQ || rule.op == Operator.NE, name + "：非数字和日期只支持等于或不等于");
         }
@@ -327,6 +334,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 require(field.type != null, "请选择字段类型");
                 require(validRole(field.visibleRole), "字段岗位格式不正确");
                 field.validateDetail();
+                require((field.type == Kind.FILE) == (field.file != null), field.label + "：附件须配置文件限制");
+                if (field.file != null) {
+                    unique(field.file.accept, Format::name, 1, Format.values().length, "附件格式");
+                    require(field.file.maxSizeKB > 0 && field.file.maxSizeKB <= 5120, "单个附件大小须在 1 至 5120 KB 之间");
+                }
                 require((field.type == Kind.FORMULA) == (field.formula != null), field.label + "：计算字段需要公式");
                 if (field.formula != null) {
                     var formula = field.formula;
@@ -445,8 +457,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         && updated.options.containsAll(field.options) && field.required == updated.required,
                         field.label + "：不支持改类型、改关联、删除选项或修改必填约束");
                 require(field.columns.equals(updated.columns) && java.util.Objects.equals(field.total, updated.total)
-                                && java.util.Objects.equals(field.formula, updated.formula),
-                        field.label + "：修改已发布明细结构、合计或公式需要专门迁移");
+                                && java.util.Objects.equals(field.formula, updated.formula) && java.util.Objects.equals(field.file, updated.file),
+                        field.label + "：修改已发布明细结构、合计、公式或附件限制需要专门迁移");
             }
             for (Field field : next.fields) {
                 require(!field.required && field.type != Kind.FORMULA || before.fields.stream().anyMatch(f -> f.id.equals(field.id)),

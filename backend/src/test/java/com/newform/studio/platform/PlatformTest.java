@@ -109,6 +109,7 @@ class PlatformTest {
                 assertThatThrownBy(() -> runtime.execute(worker, secondApp, "job", create(inputs)))
                         .isInstanceOf(IllegalArgumentException.class);
                 verifyDetailsAndVisibility(store, runtime, admin, worker);
+                verifyAttachments(store, runtime, admin, worker, other);
                 verifyPostings(store, runtime, admin, worker);
                 verifyAllocations(store, runtime, admin, worker, other);
                 verifyApprovals(store, runtime, admin, worker, other);
@@ -159,6 +160,52 @@ class PlatformTest {
         var updated = runtime.list(admin, id, "sheet", 1).getFirst();
         assertThat(updated.values()).containsEntry("phone", "仅会计可见").containsEntry("lines", "0");
         assertThat(updated.actions()).isEmpty();
+    }
+
+    private void verifyAttachments(Platform store, Records runtime, Platform.User admin,
+                                   Platform.User worker, Platform.User other) {
+        var file = new Field("report", "检验报告", Kind.FILE, true, List.of(), null, worker.role(),
+                List.of(), null, null, new FilePolicy(List.of(Format.TXT, Format.PDF), 1, true));
+        var module = new Module("inspection", "检查", List.of(
+                new Field("name", "名称", Kind.TEXT, true, List.of(), null), file),
+                List.of("登记"), List.of(), "*", "*", Scope.DEPARTMENT);
+        var app = store.save(admin, new Save(null, 0, new Definition(1, "检查记录", List.of(module))), true).id();
+        var cmd = create(Map.of("name", "一号机"));
+        var text = new Attachments.Upload("说明.txt", "检查合格".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var files = Map.of("report", List.of(text, new Attachments.Upload("副本.txt", text.content())));
+        assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), cmd)).hasMessageContaining("必须上传");
+        for (var invalid : List.of(new Attachments.Upload("错误.pdf", text.content()),
+                new Attachments.Upload("空.txt", new byte[0]), new Attachments.Upload("过大.txt", new byte[1025]),
+                new Attachments.Upload("..\\目录.txt", text.content()))) {
+            assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), cmd, Map.of("report", List.of(invalid))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(runtime.list(worker, app, module.id(), 1)).isEmpty();
+        var row = runtime.execute(worker, app, module.id(), cmd, files);
+        assertThat(runtime.execute(worker, app, module.id(), cmd, files)).isEqualTo(row);
+        assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), cmd, Map.of("report", List.of(text))))
+                .hasMessageContaining("请求号");
+        assertThat(row.files().get("report")).extracting(Attachments.FileInfo::name).containsExactly("说明.txt", "副本.txt");
+        var id = row.files().get("report").getFirst().id();
+        assertThat(runtime.download(worker, app, module.id(), 1, row.id(), "report", id).content()).isEqualTo(text.content());
+        var hidden = new Platform.User(worker.id(), worker.login(), worker.department(), "主管", false);
+        assertThat(runtime.list(hidden, app, module.id(), 1).getFirst().files()).isEmpty();
+        var outside = new Platform.User(other.id(), other.login(), other.department(), worker.role(), false);
+        for (var denied : List.of(hidden, outside)) {
+            assertThatThrownBy(() -> runtime.download(denied, app, module.id(), 1, row.id(), "report", id))
+                    .isInstanceOf(ResponseStatusException.class);
+        }
+        var update = new Command(UUID.randomUUID(), 1, Operation.UPDATE, row.id(), 1, Map.of("name", "设备一"), null);
+        assertThat(runtime.execute(hidden, app, module.id(), update).files()).isEmpty();
+        assertThat(runtime.list(worker, app, module.id(), 1).getFirst().files()).isEqualTo(row.files());
+        var replace = new Command(UUID.randomUUID(), 1, Operation.UPDATE, row.id(), 2, Map.of(), null);
+        var changed = runtime.execute(worker, app, module.id(), replace, Map.of("report", List.of(text)));
+        assertThat(changed.files().get("report")).hasSize(1);
+        assertThatThrownBy(() -> runtime.download(worker, app, module.id(), 1, row.id(), "report", id))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 3, Map.of("report", ""), null))).hasMessageContaining("必须上传");
+        assertThat(runtime.list(worker, app, module.id(), 1)).containsExactly(changed);
     }
 
     private Command act(Records.Row row, String action, String amount) {

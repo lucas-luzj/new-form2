@@ -10,7 +10,7 @@ const values = ref<Record<string, string>>({})
 const result = ref<{ published: string[]; draft: string[] }>()
 const error = ref('')
 const busy = ref(false)
-const fields = computed(() => props.module.fields.filter(f => !f.target && !f.formula && (f.type!=='DETAIL' || f.total)))
+const fields = computed(() => props.module.fields.filter(f => !f.target && !f.formula && f.type !== 'FILE' && (f.type!=='DETAIL' || f.total)))
 function open() {
   if (!props.module.states.includes(state.value)) state.value = props.module.states[0]
   result.value = undefined

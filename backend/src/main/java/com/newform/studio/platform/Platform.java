@@ -190,7 +190,8 @@ class Platform {
             var values = new LinkedHashMap<String, String>();
             var lines = new ArrayList<String>();
             for (var field : module.fields()) {
-                if (field.target() != null || field.formula() != null || field.type() == Definition.Kind.DETAIL && field.total() == null) continue;
+                if (field.target() != null || field.formula() != null || field.type() == Definition.Kind.FILE
+                        || field.type() == Definition.Kind.DETAIL && field.total() == null) continue;
                 var input = trial.values.get(field.id());
                 if (field.parse(input) != null) values.put(field.id(), input);
             }

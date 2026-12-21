@@ -2,7 +2,7 @@
 import { computed, ref, onMounted } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
-import { api, can, explain, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
+import { api, can, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
 const props = defineProps<{ app: Application; user: User; focus?: Todo }>()
 defineEmits<{ close: [] }>()
@@ -24,8 +24,10 @@ const history = ref<HistoryItem[]>([])
 const editing = ref<Row>()
 const values = ref<Record<string, string>>({})
 const details = ref<Details>({})
+const uploads = ref<Record<string, File[]>>({})
+const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
-const regular = computed(() => mod.value.fields.filter(f => f.type !== 'DETAIL' && f.type !== 'FORMULA'))
+const regular = computed(() => mod.value.fields.filter(f => f.type !== 'DETAIL' && f.type !== 'FORMULA' && f.type !== 'FILE'))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
 const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
@@ -42,6 +44,7 @@ function caption(id: string, row: Row) {
 }
 function display(f: Field, row: Row) {
   const raw = row.values[f.id]
+  if (f.file) return row.files[f.id]?.map(file => file.name).join('、') ?? ''
   if (f.type === 'DETAIL') return `${row.details[f.id].length} 行${f.total ? ` · 合计 ${raw}` : ''}`
   if (f.type !== 'REFERENCE' || !raw || !f.target) return raw ?? ''
   const linked = related.value[f.target]?.find(r => r.id === raw)
@@ -67,6 +70,8 @@ async function refresh() {
 onMounted(refresh)
 
 function edit(row?: Row) {
+  form.value?.querySelectorAll<HTMLInputElement>('input[type=file]').forEach(input => input.value = '')
+  uploads.value = {}
   editing.value = row
   values.value = { ...row?.values }
   for (const f of mod.value.fields) if (f.formula) delete values.value[f.id]
@@ -77,6 +82,21 @@ function edit(row?: Row) {
   }
   error.value = ''
   form.value?.showModal()
+}
+function chooseFiles(f: Field, input: HTMLInputElement) {
+  lastRequest = undefined
+  delete values.value[f.id]
+  delete uploads.value[f.id]
+  error.value = ''
+  const files = Array.from(input.files ?? [])
+  if (!f.file || !files.length) return
+  const limit = f.file.maxSizeKB * 1024
+  if (files.length > 5 || files.some(file => !file.size || file.size > limit)) {
+    error.value = `${f.label}：文件为空、超过 ${f.file.maxSizeKB} KB 或数量超过 5 个`
+    input.value = ''
+    return
+  }
+  uploads.value[f.id] = files
 }
 function act(row: Row, action: string) {
   const move = mod.value.actions.find(a => a.name === action)?.move
@@ -101,7 +121,20 @@ async function execute(row?: Row, action?: string, special?: keyof typeof operat
     }
     const key = mod.value.id + JSON.stringify(command)
     if (lastRequest?.key !== key) lastRequest = { key, id: crypto.randomUUID() }
-    await api<Row>(path(mod.value.id), { ...command, requestId: lastRequest.id })
+    const request = { ...command, requestId: lastRequest.id }
+    if (!label && Object.keys(uploads.value).length) {
+      const data = new FormData()
+      data.append('command', JSON.stringify(request))
+      let total = 0
+      for (const [id, files] of Object.entries(uploads.value)) {
+        for (const file of files) {
+          total += file.size
+          data.append(`file-${id}`, file)
+        }
+      }
+      if (total > 10 * 1024 * 1024) throw new Error('一次提交的附件不能超过 10 MB')
+      await api<Row>(path(mod.value.id), data)
+    } else await api<Row>(path(mod.value.id), request)
     lastRequest = undefined
     form.value?.close()
     transfer.value?.close()
@@ -161,6 +194,12 @@ async function showHistory(row: Row) {
               <summary>{{ display(f,row) }}</summary>
               <p v-for="(line,n) in row.details[f.id]" :key="n">{{ f.columns.map(c=>`${c.label}：${line[c.id] || '—'}`).join(' · ') }}</p>
             </details>
+            <template v-else-if="f.file && row.files[f.id]?.length">
+              <div v-for="file in row.files[f.id]" :key="file.id">
+                <a :href="`/api/platform/${path(mod.id)}/${row.id}/files/${f.id}/${file.id}?release=${app.active}`"
+                  :download="file.name">{{ file.name }}</a> <small>{{ Math.ceil(file.size/1024) }} KB</small>
+              </div>
+            </template>
             <template v-else>{{ display(f,row) || '—' }}</template>
           </td>
           <td v-if="mod.ledger && row.position" :data-label="`余额（${mod.ledger.unit}）`">
@@ -193,7 +232,7 @@ async function showHistory(row: Row) {
       <p v-for="a in mod.actions" :key="a.name">{{ explain(mod,a) }}</p>
     </details>
   </fieldset>
-  <dialog ref="form" :class="{wide:lines.length}" @cancel="busy && $event.preventDefault()" @close="error=''">
+  <dialog ref="form" :class="{wide:lines.length}" @cancel="busy && $event.preventDefault()" @close="error=''; uploads={}">
     <form @submit.prevent="execute(editing)">
       <h2>{{ editing ? '修改' : '新建' }}{{ mod.name }}</h2>
       <fieldset :disabled="busy" class="grid">
@@ -209,6 +248,18 @@ async function showHistory(row: Row) {
           </select>
           <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
         </label>
+        <section v-for="f in fileFields" :key="f.id" class="full">
+          <label>{{ f.label }}{{ f.required ? ' *' : '' }}
+            <input type="file" :multiple="f.file?.multiple" :accept="f.file?.accept.map(k=>formats[k]).join(',')"
+              :required="f.required && !editing?.files[f.id]?.length" @change="chooseFiles(f,$event.target as HTMLInputElement)">
+          </label>
+          <small>每个文件最多 {{ f.file?.maxSizeKB }} KB，选择新文件将替换原附件。</small>
+          <div v-if="editing?.files[f.id]?.length && !uploads[f.id]">
+            {{ display(f, editing) }}
+            <label class="check" v-if="!f.required"><input type="checkbox" :checked="values[f.id]===''"
+              @change="($event.target as HTMLInputElement).checked ? values[f.id]='' : delete values[f.id]">清空附件</label>
+          </div>
+        </section>
         <section class="full" v-for="f in lines" :key="f.id">
           <h3>{{ f.label }}{{ f.required ? ' *' : '' }}</h3>
           <div class="row-line" v-for="(line,n) in details[f.id]" :key="n">

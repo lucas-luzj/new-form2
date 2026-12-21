@@ -4,7 +4,7 @@ import { operators, type Field, type Rule } from './platform'
 
 const props = defineProps<{ fields: Field[] }>()
 const rule = defineModel<Rule | null>({ required: true })
-const eligible = computed(() => props.fields.filter(f => f.type !== 'REFERENCE' && (f.type !== 'DETAIL' || f.total)))
+const eligible = computed(() => props.fields.filter(f => f.type !== 'REFERENCE' && f.type !== 'FILE' && (f.type !== 'DETAIL' || f.total)))
 </script>
 
 <template>
