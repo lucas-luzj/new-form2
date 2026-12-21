@@ -12,7 +12,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 public record Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions,
-                         List<Report> reports) {
+                         List<Report> reports, String releaseReviewer) {
     public record Decision(String question, String answer, String module, String evidence) {
         public Decision(String question, String answer) {
             this(question, answer, null, null);
@@ -32,10 +32,16 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         this(bdl, name, modules, source, decisions, List.of());
     }
 
+    public Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions,
+                      List<Report> reports) {
+        this(bdl, name, modules, source, decisions, reports, "");
+    }
+
     public Definition {
         if (source == null) source = "";
         if (decisions == null) decisions = List.of();
         if (reports == null) reports = List.of();
+        if (releaseReviewer == null) releaseReviewer = "";
     }
 
     public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA, FILE, DECISION, STATE }
@@ -638,6 +644,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     void validate() {
         require(bdl == 1, "仅支持 BDL 1");
         checkLabel(name);
+        if (!releaseReviewer.isEmpty()) checkLabel(releaseReviewer);
         require(source.length() <= 4000 && decisions.size() <= 40, "原始需求最多 4000 字，待确认项最多 40 条");
         for (var d : decisions) {
             require(d != null && d.question != null && !d.question.isBlank() && d.question.length() <= 300

@@ -4,6 +4,7 @@ defineProps<{ report: ReleaseReview }>()
 </script>
 
 <template>
+  <p v-if="report.signoff">复核人：{{ report.signer }} · {{ report.signoff.decidedAt?.slice(0,19) }} · 同意：{{ report.signoff.note }}</p>
   <p>审阅时在途审批 {{ report.waiting }} 笔，原审批路线不变，办理时仍检查当前权限。</p>
   <h3>变更摘要</h3>
   <ul v-if="report.changes.length">

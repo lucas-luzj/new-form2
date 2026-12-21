@@ -13,8 +13,12 @@ import static com.newform.studio.platform.Definition.require;
 
 final class ReleaseReview {
     record Case(String title, int steps, List<String> differences) {}
-    record Report(UUID id, int active, int waiting, List<String> changes, List<Case> cases) {}
+    record Report(UUID id, int active, int waiting, List<String> changes, List<Case> cases, String signer, Signoff signoff) {}
     record Approval(UUID id, String reason, boolean acceptDifferences) {}
+    record Request(String reason) {}
+    record Signoff(String reason, Boolean approved, String note, String decidedAt) {}
+    record Assignment(String application, String author, String reason, String expires, Report report) {}
+    record Verdict(Boolean approved, String note) {}
 
     private final Platform platform;
     private final Scenarios scenarios;
@@ -55,24 +59,88 @@ final class ReleaseReview {
                 cases.add(new Case(row.get(0, String.class), scenario.steps().size(), scenarios.differences(user, definition, scenario)));
             }
         }
-        var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases);
+        String signer = previous != null && !previous.releaseReviewer().isEmpty()
+                ? previous.releaseReviewer() : definition.releaseReviewer();
+        for (var login : List.of(signer, definition.releaseReviewer()).stream().distinct().toList()) {
+            if (!login.isEmpty()) require(platform.db.fetchOne(
+                    "select id from nf_user where login=? and id<>?", login, user.id()) != null,
+                    "发布复核人须为其他已存在的成员，请核对账号：" + login);
+        }
+        var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases, signer, null);
         platform.db.execute("insert into nf_release_review(id,reviewer,candidate,report) values(?,?,?::jsonb,?::jsonb)",
                 report.id, user.id(), platform.mapper.writeValueAsString(candidate), platform.mapper.writeValueAsString(report));
         return report;
     }
 
+    private static String reason(String input) {
+        require(input != null && !input.isBlank() && input.length() <= 500, "请填写发布原因，最多 500 字");
+        return input.strip();
+    }
+
+    Signoff request(User user, UUID id, Request request) {
+        user.requireAdmin();
+        var reason = reason(request.reason);
+        int count = platform.db.execute("""
+                update nf_release_review r set signer=u.id, request_reason=? from nf_user u
+                where r.id=? and r.reviewer=? and r.signer is null and r.expires_at>clock_timestamp()
+                  and u.login=r.report->>'signer' and u.id<>r.reviewer
+                """, reason, id, user.id());
+        require(count == 1, "无法发起复核，请检查复核人、审阅有效期和提交状态");
+        return new Signoff(reason, null, null, null);
+    }
+
+    List<Assignment> assignments(User user) {
+        return platform.db.fetch("""
+                select r.candidate->'definition'->>'name',u.login,r.request_reason,r.expires_at::text,r.report
+                from nf_release_review r join nf_user u on u.id=r.reviewer
+                where r.signer=? and r.approved is null and r.expires_at>clock_timestamp() order by r.expires_at
+                """, user.id()).map(r -> new Assignment(r.get(0, String.class), r.get(1, String.class),
+                r.get(2, String.class), r.get(3, String.class), platform.mapper.readValue(r.get(4).toString(), Report.class)));
+    }
+
+    void decide(User user, UUID id, Verdict verdict) {
+        require(verdict.approved != null && verdict.note != null && !verdict.note.isBlank() && verdict.note.length() <= 500,
+                "请选择复核结果并填写复核意见，最多 500 字");
+        int count = platform.db.execute("""
+                update nf_release_review set approved=?,signoff_note=?,decided_at=clock_timestamp()
+                where id=? and signer=? and reviewer<>? and approved is null and expires_at>clock_timestamp()
+                """, verdict.approved, verdict.note.strip(), id, user.id(), user.id());
+        require(count == 1, "复核已过期、已处理或不属于当前成员");
+    }
+
+    Signoff status(User user, UUID id) {
+        user.requireAdmin();
+        var row = platform.db.fetchOne("""
+                select request_reason,approved,signoff_note,decided_at::text from nf_release_review
+                where id=? and reviewer=? and signer is not null and expires_at>clock_timestamp()
+                """, id, user.id());
+        require(row != null, "未发起复核或审阅已失效，请重新审阅");
+        return row.into(Signoff.class);
+    }
+
+    void cancel(User user, UUID id) {
+        user.requireAdmin();
+        platform.db.execute("delete from nf_release_review where id=? and reviewer=?", id, user.id());
+    }
+
     Platform.App approve(User user, Approval approval) {
         user.requireAdmin();
-        require(approval.reason != null && !approval.reason.isBlank() && approval.reason.length() <= 500, "请填写发布原因，最多 500 字");
+        var reason = reason(approval.reason);
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
             var row = tx.fetchOne("""
                     delete from nf_release_review where id=? and reviewer=? and expires_at>clock_timestamp()
-                    returning candidate,report
+                    returning candidate,report,request_reason,approved,signoff_note,decided_at::text
                     """, approval.id, user.id());
             require(row != null, "审阅已过期、已使用或不属于当前用户，请重新审阅");
             var input = platform.mapper.readValue(row.get(0).toString(), Platform.Save.class);
             var report = platform.mapper.readValue(row.get(1).toString(), Report.class);
+            if (report.signer != null && !report.signer.isEmpty()) {
+                require(Boolean.TRUE.equals(row.get(3, Boolean.class)), "未取得指定成员的复核同意");
+                require(reason.equals(row.get(2, String.class)), "发布原因与复核时不一致，请重新审阅");
+                var signature = new Signoff(reason, true, row.get(4, String.class), row.get(5, String.class));
+                report = new Report(report.id, report.active, report.waiting, report.changes, report.cases, report.signer, signature);
+            }
             require(approval.acceptDifferences || report.cases.stream().allMatch(test -> test.differences.isEmpty()),
                     "存在回放差异，请确认后再发布");
             if (input.id() != null) {
@@ -85,7 +153,7 @@ final class ReleaseReview {
                 require(counts.get(0, int.class) == report.cases.size() && counts.get(1, int.class) == report.waiting,
                         "审阅后案例或在途数量已变化，请重新审阅");
             }
-            return new Platform(tx, platform.mapper).save(user, input, true, approval.reason.strip(), report);
+            return new Platform(tx, platform.mapper).save(user, input, true, reason, report);
         });
     }
 
@@ -135,6 +203,11 @@ final class ReleaseReview {
 
     private static List<String> changes(Definition previous, Definition next) {
         var changes = new ArrayList<String>();
+        String oldReviewer = previous == null ? "" : previous.releaseReviewer();
+        if (!oldReviewer.equals(next.releaseReviewer())) {
+            changes.add("发布复核人：" + (oldReviewer.isEmpty() ? "未设置" : oldReviewer) + " → "
+                    + (next.releaseReviewer().isEmpty() ? "取消复核" : next.releaseReviewer()));
+        }
         if (previous != null) {
             if (!previous.name().equals(next.name())) changes.add("应用改名：" + previous.name() + " → " + next.name());
             if (!previous.source().equals(next.source())) changes.add("需求原文有变化");

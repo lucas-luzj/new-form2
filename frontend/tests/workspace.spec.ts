@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test'
 
 test.use({ channel: 'msedge' })
 
-test('从空白搭建设备维修，运行并从应用中心重新打开', async ({ page }) => {
+test('从空白搭建设备维修，运行并从应用中心重新打开', async ({ page, browser }) => {
   const url = 'http://127.0.0.1:18081'
   test.skip(process.env.NEWFORM_E2E !== 'isolated', '仅在独立空数据库上执行')
   const session = await page.request.get(`${url}/api/platform/session`)
@@ -240,7 +240,8 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
     await click('添加成员')
     await expect(page.getByText(`${login} · 总部 · 主管`)).toBeVisible()
   }
-  await addSupervisor('原主管', randomUUID())
+  const reviewerPassword = randomUUID()
+  await addSupervisor('原主管', reviewerPassword)
   await click('关闭')
   for (const name of ['客户跟进', '费用申请', '物品借还']) {
     await page.getByRole('button', { name: new RegExp(name) }).click()
@@ -524,6 +525,7 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await expect(page.getByText(/E050/)).toBeVisible()
   await page.getByLabel('确认结论').first().fill('整批归还后直接回库')
   await page.getByLabel('确认结论').last().fill('禁止转购')
+  await page.getByLabel('发布复核人账号').fill('原主管')
   for (const [kind, name] of [['POOL', '抢单池'], ['APPROVAL', '用印'],
     ['RESERVATION', '算力申请'], ['ALLOCATION', '工期匹配']]) {
     await click('从模式添加')
@@ -549,7 +551,25 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await click('审阅发布')
   await expect(page.getByRole('dialog').getByText(/绑定业务模式 v1/)).toHaveCount(5)
   await expect(page.getByRole('dialog')).toContainText('仪器领用 · 是否允许转购？ → 禁止转购（依据：「仪器库按台借出」）')
-  await approve()
+  await page.getByLabel('发布原因').fill('开放研发协作')
+  await click('发送复核')
+  await expect(page.getByRole('button', { name: '确认发布并运行' })).toBeDisabled()
+  await expect(page.getByText(/等待复核。请对方/)).toBeVisible()
+  const reviewer = await browser.newPage()
+  await reviewer.goto(url)
+  await reviewer.getByRole('button', { name: '登录' }).click()
+  await reviewer.getByLabel('账号').fill('原主管')
+  await reviewer.getByLabel('密码').fill(reviewerPassword)
+  await reviewer.getByRole('button', { name: '确认', exact: true }).click()
+  await reviewer.locator('summary').filter({ hasText: '研发协作' }).click()
+  await expect(reviewer.getByText('发布原因：开放研发协作')).toBeVisible()
+  await reviewer.getByLabel('复核意见').fill('已核对仪器归还规则')
+  await reviewer.getByRole('button', { name: '同意发布' }).click()
+  await expect(reviewer.getByLabel('复核意见')).toHaveCount(0)
+  await reviewer.close()
+  await click('刷新复核结果')
+  await expect(page.getByText('已同意：已核对仪器归还规则')).toBeVisible()
+  await click('确认发布并运行')
   await click('仪器库')
   await click('新建仪器库')
   await page.getByLabel('名称').fill('示波器')

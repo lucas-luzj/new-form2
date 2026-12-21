@@ -73,6 +73,7 @@ export interface Decision {
 export interface Definition {
   bdl: 1; name: string; modules: Module[]
   source?: string; decisions?: Decision[]
+  releaseReviewer?: string
   reports?: Report[]
 }
 export const measures = { COUNT: '记录数', SUM: '合计', AVG: '平均值', MIN: '最小值', MAX: '最大值', DISTINCT: '去重计数' }
@@ -88,7 +89,9 @@ export interface Application { id: string | null; revision: number; active: numb
 export interface ReleaseReview {
   id: string; active: number; waiting: number; changes: string[]
   cases: { title: string; steps: number; differences: string[] }[]
+  signer?: string | null; signoff?: Signoff | null
 }
+export interface Signoff { reason: string; approved: boolean | null; note: string | null; decidedAt: string | null }
 export interface Version {
   version: number; publisher: string; publishedAt: string; waiting: number; definition: Definition
   reason: string | null; review: ReleaseReview | null

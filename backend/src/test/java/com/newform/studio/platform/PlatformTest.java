@@ -251,10 +251,53 @@ class PlatformTest {
                 verifyLinkedReminders(store, runtime, admin, worker);
                 verifyReports(store, runtime, admin, worker, other);
                 verifyFrozenReports(store, runtime, admin, worker, other);
+                verifyReleaseSignoffs(reviews, store, admin, worker, other);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
             }
         }
+    }
+
+    private void verifyReleaseSignoffs(ReleaseReview reviews, Platform store, Platform.User admin,
+                                       Platform.User worker, Platform.User other) {
+        var base = repair("签批", Kind.TEXT);
+        java.util.function.Function<String, Definition> policy = login ->
+                new Definition(1, base.name(), base.modules(), "", List.of(), List.of(), login);
+        assertThatThrownBy(() -> reviews.prepare(admin, new Save(null, 0, policy.apply(admin.login()))))
+                .hasMessageContaining("其他已存在的成员");
+        var report = reviews.prepare(admin, new Save(null, 0, policy.apply(worker.login())));
+        var request = new ReleaseReview.Request("开放设备管理");
+        var approve = new ReleaseReview.Approval(report.id(), request.reason(), false);
+        assertThat(reviews.assignments(worker)).isEmpty();
+        assertThatThrownBy(() -> reviews.approve(admin, approve)).hasMessageContaining("复核同意");
+        reviews.request(admin, report.id(), request);
+        assertThat(reviews.assignments(worker)).extracting(ReleaseReview.Assignment::report).containsExactly(report);
+        assertThat(reviews.assignments(other)).isEmpty();
+        var agree = new ReleaseReview.Verdict(true, "已核对岗位");
+        for (var invalid : List.of(admin, other)) {
+            assertThatThrownBy(() -> reviews.decide(invalid, report.id(), agree)).hasMessageContaining("不属于");
+        }
+        reviews.decide(worker, report.id(), agree);
+        var signature = reviews.status(admin, report.id());
+        assertThat(signature.approved()).isTrue();
+        assertThat(signature.note()).isEqualTo(agree.note());
+        assertThatThrownBy(() -> reviews.decide(worker, report.id(), agree)).hasMessageContaining("已处理");
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(report.id(), "不同原因", false)))
+                .hasMessageContaining("发布原因与复核时不一致");
+        var app = reviews.approve(admin, approve);
+        assertThat(store.versions(admin, app.id()).getFirst().review().signoff()).isEqualTo(signature);
+        assertThat(app.definition().project(other).releaseReviewer()).isEmpty();
+        var remove = reviews.prepare(admin, new Save(app.id(), app.revision(), base));
+        assertThat(remove.signer()).isEqualTo(worker.login());
+        reviews.request(admin, remove.id(), request);
+        reviews.decide(worker, remove.id(), new ReleaseReview.Verdict(false, "不能取消"));
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(remove.id(), request.reason(), false)))
+                .hasMessageContaining("复核同意");
+        var change = reviews.prepare(admin, new Save(app.id(), app.revision(), policy.apply(other.login())));
+        reviews.request(admin, change.id(), request);
+        assertThat(reviews.assignments(worker)).hasSize(1);
+        reviews.cancel(admin, change.id());
+        assertThat(reviews.assignments(worker)).isEmpty();
     }
 
     private void verifyLinkedReminders(Platform store, Records runtime, Platform.User admin, Platform.User worker) {

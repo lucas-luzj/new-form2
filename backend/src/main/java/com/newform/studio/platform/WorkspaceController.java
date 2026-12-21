@@ -203,6 +203,35 @@ class WorkspaceController {
         return reviews.prepare(current(session), candidate);
     }
 
+    @PostMapping(value = "/release-reviews/{id}/signoff", consumes = APPLICATION_JSON_VALUE)
+    ReleaseReview.Signoff requestSignoff(HttpSession session, @PathVariable UUID id, @RequestBody ReleaseReview.Request request) {
+        return reviews.request(current(session), id, request);
+    }
+
+    @GetMapping("/release-reviews/{id}/signoff")
+    ReleaseReview.Signoff signoff(HttpSession session, @PathVariable UUID id) {
+        return reviews.status(current(session), id);
+    }
+
+    @PostMapping(value = "/release-reviews/{id}/cancel", consumes = APPLICATION_JSON_VALUE)
+    Map<String, Boolean> cancelReview(HttpSession session, @PathVariable UUID id) {
+        reviews.cancel(current(session), id);
+        return Map.of("closed", true);
+    }
+
+    @GetMapping("/release-signoffs")
+    List<ReleaseReview.Assignment> signoffs(HttpSession session) {
+        return reviews.assignments(current(session));
+    }
+
+    @PostMapping(value = "/release-signoffs/{id}", consumes = APPLICATION_JSON_VALUE)
+    List<ReleaseReview.Assignment> decideSignoff(HttpSession session, @PathVariable UUID id,
+                                                @RequestBody ReleaseReview.Verdict verdict) {
+        var user = current(session);
+        reviews.decide(user, id, verdict);
+        return reviews.assignments(user);
+    }
+
     @PostMapping(value = "/releases", consumes = APPLICATION_JSON_VALUE)
     Platform.App approve(HttpSession session, @RequestBody ReleaseReview.Approval approval) {
         return reviews.approve(current(session), approval);
@@ -260,7 +289,8 @@ class WorkspaceController {
             var definition = platform.mapper.treeToValue(draft, Definition.class);
             require(definition != null, "缺少定义");
             definition.validate();
-            require(definition.source().isEmpty() && definition.decisions().stream().allMatch(d -> d.answer().isEmpty()),
+            require(definition.source().isEmpty() && definition.releaseReviewer().isEmpty()
+                            && definition.decisions().stream().allMatch(d -> d.answer().isEmpty()),
                     "模型不能代替用户确认制度或提供原文");
             require(definition.modules().stream().allMatch(m -> m.readRole().isEmpty() && m.writeRole().isEmpty()
                             && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null

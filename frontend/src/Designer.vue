@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Version } from './platform'
+import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Signoff, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -68,6 +68,7 @@ const versions = ref<Version[]>([])
 const snapshots = ref<HTMLDialogElement>()
 const releaseDialog = ref<HTMLDialogElement>()
 const candidate = ref<ReleaseReview>()
+const signoff = ref<Signoff>()
 const reason = ref('')
 const acceptDifferences = ref(false)
 const hasDifferences = computed(() => candidate.value?.cases.some(item => item.differences.length))
@@ -268,6 +269,7 @@ async function save(publish: boolean, migrate = false) {
     const conversion = migrate ? { review: review.value?.id, replacements: replacements.value } : undefined
     if (publish) {
       candidate.value = await api<ReleaseReview>('release-reviews', { id, revision, definition, conversion })
+      signoff.value = undefined
       reason.value = releaseError.value = message.value = ''
       acceptDifferences.value = false
       releaseDialog.value?.showModal()
@@ -285,6 +287,27 @@ async function save(publish: boolean, migrate = false) {
   } finally {
     busy.value = false
   }
+}
+async function updateSignoff() {
+  if (!candidate.value?.signer || busy.value) return
+  busy.value = true
+  releaseError.value = ''
+  try {
+    const result = await api<Signoff>(`release-reviews/${candidate.value.id}/signoff`,
+      signoff.value ? undefined : { reason: reason.value })
+    signoff.value = result
+    reason.value = result.reason
+  } catch (e) { releaseError.value = (e as Error).message }
+  finally { busy.value = false }
+}
+async function cancelReview() {
+  if (!candidate.value || busy.value) return
+  busy.value = true
+  try {
+    await api(`release-reviews/${candidate.value.id}/cancel`, {})
+    releaseDialog.value?.close()
+  } catch (e) { releaseError.value = (e as Error).message }
+  finally { busy.value = false }
 }
 async function publishCandidate() {
   if (!candidate.value || busy.value) return
@@ -480,6 +503,8 @@ async function publishCandidate() {
       </template>
       <template v-else-if="tab==='需求与确认'">
         <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
+        <label>发布复核人账号（可选）<input v-model.trim="app.definition.releaseReviewer" maxlength="40" placeholder="留空由管理员自行审阅"></label>
+        <p>指定其他成员后，须取得其同意才能发布。改人或取消须由原复核人同意。复核人能看到变更摘要、确认依据和案例差异，不自动获得业务权限。</p>
         <label>原始需求<textarea v-model="app.definition.source" maxlength="4000" rows="5"></textarea></label>
         <div v-if="signedIn" class="actions">
           <button :disabled="!app.definition.source?.trim()" @click="suggestPattern">AI 推荐业务模式</button>
@@ -681,19 +706,28 @@ async function publishCandidate() {
       </fieldset>
     </template>
   </dialog>
-  <dialog ref="releaseDialog" class="wide" @cancel="busy && $event.preventDefault()">
+  <dialog ref="releaseDialog" class="wide" @cancel.prevent="cancelReview">
     <template v-if="candidate">
       <h2>{{ app.definition.name }} · {{ candidate.active ? `v${candidate.active} → ` : '首次发布 ' }}v{{ candidate.active + 1 }}</h2>
       <ReleaseReport :report="candidate" />
       <p v-if="migration?.open" class="notice">确认后将按上一步的处理结论转换历史数据并发布。</p>
       <fieldset :disabled="busy">
         <label v-if="hasDifferences" class="row-line"><input type="checkbox" v-model="acceptDifferences">我已核对并接受以上回放差异</label>
-        <label>发布原因<input v-model="reason" maxlength="500" placeholder="说明业务变化及接受差异的原因"></label>
+        <label>发布原因<input v-model="reason" :readonly="!!signoff" maxlength="500" placeholder="说明业务变化及接受差异的原因"></label>
+        <section v-if="candidate.signer" class="notice">
+          <b>本次复核人：{{ candidate.signer }}</b>
+          <p v-if="!signoff">发送后，该账号可在应用中心查看以上报告和发布原因。请核对接收人，发送后保留此窗口。</p>
+          <p v-else-if="signoff.approved===null">等待复核。请对方在另一浏览器登录并打开应用中心的“发布复核”。</p>
+          <p v-else>{{ signoff.approved ? '已同意' : '已退回' }}：{{ signoff.note }}</p>
+          <button v-if="!signoff || signoff.approved===null" :disabled="!reason.trim()" @click="updateSignoff">
+            {{ signoff ? '刷新复核结果' : '发送复核' }}
+          </button>
+        </section>
         <p>审阅结果 30 分钟内有效。确认后，已授权人员将使用新版本。</p>
         <p v-if="releaseError" role="alert" class="error">{{ releaseError }}</p>
         <div class="actions">
-          <button @click="releaseDialog?.close()">返回修改</button>
-          <button class="primary" :disabled="!reason.trim() || (hasDifferences && !acceptDifferences)" @click="publishCandidate">确认发布并运行</button>
+          <button @click="cancelReview">{{ signoff ? '取消本次审阅并返回' : '返回修改' }}</button>
+          <button class="primary" :disabled="!reason.trim() || (!!candidate.signer && !signoff?.approved) || (hasDifferences && !acceptDifferences)" @click="publishCandidate">确认发布并运行</button>
         </div>
       </fieldset>
     </template>
