@@ -1,6 +1,6 @@
 # NewForm · 业务语言驱动的零代码应用平台
 
-[设计基线](docs/README.md) · [平台能力与边界](docs/05-platform.md) · [完整开发与验收计划](docs/04-development-plan.md)
+[设计基线](docs/README.md) · [平台能力与边界](docs/05-platform.md) · [完整开发与验收计划](docs/04-development-plan.md) · [开发交接](docs/06-agent-handoff.md)
 
 从空白定义业务资料、计算、办理规则和岗位，发布后就能填报、查询和协作。设计器维护一份 BDL 定义，服务端根据发布快照创建 PostgreSQL 业务表、校验每次操作并记录历史。不需要写 Java、SQL 或 JSON。三个示例只是可以修改的应用定义，不是内置业务程序。
 
