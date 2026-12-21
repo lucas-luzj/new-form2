@@ -79,7 +79,7 @@ function download() {
   <header>
     <div class="wrap bar">
       <div class="brand"><span class="logo"><i></i><i></i><i></i></span>NewForm</div>
-      <span class="breadcrumb"><ArrowRight /> 应用设计</span>
+      <span class="breadcrumb"><ArrowRight /> <a href="/">返回应用中心</a></span>
       <div class="actions">
         <input ref="fileInput" type="file" accept=".json" hidden
           @change="fileInput?.files?.[0] && loadDraft(fileInput.files[0])" />

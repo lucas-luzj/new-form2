@@ -1,0 +1,105 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { api, type Field, type Module, type Row } from './platform'
+
+const props = defineProps<{
+  module: Module; rows: Row[]; path: string; release: number; canCreate: boolean
+  display: (field: Field, row: Row) => string
+}>()
+const emit = defineEmits<{ filter: [state: string]; imported: [] }>()
+const report = ref<HTMLDialogElement>()
+const upload = ref<HTMLDialogElement>()
+const measure = ref('')
+const text = ref('')
+const error = ref('')
+const busy = ref(false)
+const numeric = computed(() => props.module.fields.filter(f => f.type==='NUMBER' || f.type==='FORMULA' || f.total))
+const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !['REFERENCE', 'FORMULA', 'DETAIL', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
+const canImport = computed(() => props.canCreate && writable.value.length && !props.module.fields.some(f => f.required && !writable.value.includes(f)))
+const groups = computed(() => props.module.states.map(state => {
+  const rows = props.rows.filter(row => row.state===state)
+  return { state, count: rows.length, total: sum(rows.map(r=>r.values[measure.value]).filter(v=>v!=null)) }
+}))
+
+function sum(values: string[]) {
+  if (!values.length) return '—'
+  let total = 0n
+  for (const value of values) {
+    const [whole, fraction = ''] = value.split('.')
+    total += BigInt(whole + fraction.padEnd(6,'0'))
+  }
+  const digits = (total < 0n ? -total : total).toString().padStart(7,'0')
+  return (total < 0n ? '-' : '') + `${digits.slice(0,-6)}.${digits.slice(-6)}`.replace(/\.?0+$/,'')
+}
+function csv() {
+  const fields = props.module.fields
+  const data = [fields.map(f=>f.label).concat('状态'), ...props.rows.map(row =>
+    fields.map(f=>props.display(f,row)).concat(row.state))]
+  const encoded = data.map(row=>row.map(value => {
+    const safe = /^\s*[=+\-@]/.test(value) ? "'" + value : value
+    return `"${safe.replaceAll('"','""')}"`
+  }).join(',')).join('\r\n')
+  const link = document.createElement('a')
+  link.download = `${props.module.name}.csv`
+  link.href = URL.createObjectURL(new Blob(['\uFEFF', encoded], { type: 'text/csv;charset=utf-8' }))
+  link.click()
+  URL.revokeObjectURL(link.href)
+}
+let ids: string[] = []
+watch(text, () => { ids = []; error.value = '' })
+async function submit() {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const [header, ...rows] = text.value.replace(/\r\n?/g,'\n').replace(/\n+$/,'').split('\n')
+    if (!rows.length || rows.length>100) throw new Error('请粘贴一行表头和 1 至 100 条数据。')
+    const columns = header.split('\t').map(label => {
+      const field = writable.value.find(f=>f.label===label.trim())
+      if (!field) throw new Error(`无法填报「${label}」，请检查表头。`)
+      return field.id
+    })
+    if (new Set(columns).size!==columns.length) throw new Error('表头不能重复。')
+    const commands = rows.map((line,i) => {
+      const cells = line.split('\t')
+      if (cells.length!==columns.length) throw new Error(`第 ${i+1} 行列数与表头不符。`)
+      const values = Object.fromEntries(columns.map((id,j)=>[id,cells[j]]))
+      return { requestId: ids[i] ??= crypto.randomUUID(), release: props.release, operation: 'CREATE', revision: 0, values }
+    })
+    await api(`${props.path}/batch`, commands)
+    upload.value?.close()
+    text.value = ''
+    emit('imported')
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally { busy.value = false }
+}
+</script>
+
+<template>
+  <button @click="measure=numeric[0]?.id || ''; report?.showModal()">汇总分析</button>
+  <button :disabled="!rows.length" @click="csv">导出列表</button>
+  <button v-if="canImport" @click="upload?.showModal()">批量新建</button>
+  <dialog ref="report">
+    <h2>{{ module.name }} · 当前筛选范围</h2>
+    <label v-if="numeric.length">汇总字段<select v-model="measure" aria-label="汇总字段">
+      <option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option>
+    </select></label>
+    <p>选择状态查看对应记录。没有数值时显示“—”。</p>
+    <div v-for="group in groups" :key="group.state" class="row-line">
+      <button class="link" @click="emit('filter',group.state); report?.close()">{{ group.state }}</button>
+      <span>{{ group.count }} 条</span><b v-if="measure">合计 {{ group.total }}</b>
+    </div>
+    <button @click="report?.close()">关闭</button>
+  </dialog>
+  <dialog ref="upload" class="wide" @cancel="busy && $event.preventDefault()">
+    <h2>批量新建{{ module.name }}</h2>
+    <p>从表格复制，首行为字段名，列用制表符分隔，单元格不要换行。每次最多 100 条，任一行失败均不写入。</p>
+    <p>可填列：{{ writable.map(f=>f.label).join('、') }}</p>
+    <label>表格数据<textarea v-model="text" :disabled="busy" rows="8"></textarea></label>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <div class="actions">
+      <button :disabled="busy" @click="upload?.close()">取消</button>
+      <button class="primary" :disabled="busy || !text" @click="submit">确认导入</button>
+    </div>
+  </dialog>
+</template>

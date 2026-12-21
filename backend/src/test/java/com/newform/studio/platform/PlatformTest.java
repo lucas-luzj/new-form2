@@ -1,0 +1,1292 @@
+package com.newform.studio.platform;
+
+import com.newform.studio.platform.Definition.*;
+import com.newform.studio.platform.Definition.Module;
+import com.newform.studio.platform.Platform.Account;
+import com.newform.studio.platform.Platform.Save;
+import com.newform.studio.platform.Records.Command;
+import com.newform.studio.platform.Records.Operation;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
+
+import java.sql.DriverManager;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+
+import static org.assertj.core.api.Assertions.*;
+
+class PlatformTest {
+    private Definition repair(String label, Kind type) {
+        var equipment = new Module("equipment", "设备", List.of(
+                new Field("title", label, type, true, List.of(), null)),
+                List.of("在用"), List.of(), "*", "维修员", Scope.DEPARTMENT);
+        var job = new Module("job", "工单", List.of(
+                new Field("fault", "故障", Kind.TEXT, true, List.of(), null),
+                new Field("device", "设备", Kind.REFERENCE, true, List.of(), "equipment"),
+                new Field("cost", "费用", Kind.NUMBER, true, List.of(), null)),
+                List.of("待处理", "维修中"), List.of(new Action("接单", "待处理", "维修中", "维修员",
+                new Rule("cost", Operator.GT, "0"))), "*", "维修员", Scope.OWN);
+        return new Definition(1, "设备维修", List.of(equipment, job));
+    }
+
+    private Command create(Map<String, String> input) {
+        return new Command(UUID.randomUUID(), 1, Operation.CREATE, null, 0, input, null);
+    }
+
+    @Test
+    void patternSuggestionsAreGroundedAndCannotSpecifyAccessOrAnswers() {
+        var mapper = new JsonMapper();
+        var source = "仪器库按台出借，归还时清点。";
+        var response = mapper.readValue("""
+                {"kind":"CUSTODY","name":"仪器领用","resource":"仪器库","unit":"台",
+                 "evidence":"仪器库按台出借","questions":["允许分批归还吗？"]}
+                """, ObjectNode.class);
+        var suggestion = PatternSuggestion.read(mapper, response, source);
+        assertThat(suggestion.questions()).containsExactly("允许分批归还吗？");
+        for (var field : List.of("role", "readRole", "answer", "actions", "supply", "evidence", "resource", "unit")) {
+            var invalid = response.deepCopy().put(field, "未提供");
+            assertThatThrownBy(() -> PatternSuggestion.read(mapper, invalid, source))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var answered = mapper.readTree("""
+                {"kind":"POOL","name":"仪器","evidence":"仪器库","questions":[{"question":"岗位？","answer":"任何人"}]}
+                """);
+        assertThatThrownBy(() -> PatternSuggestion.read(mapper, answered, source)).hasMessageContaining("待确认项");
+    }
+
+    @Test
+    void evidenceRequiresMatchingSourceAndExistingModuleAndStaysOutOfRuntime() {
+        var draft = repair("维修对象", Kind.TEXT);
+        var linked = new Decision("何时接单？", "费用为正", "job", "费用大于零才接单");
+        var source = "维修工单，费用大于零才接单。";
+        var definition = new Definition(1, draft.name(), draft.modules(), source, List.of(linked));
+        definition.validate();
+        var member = new Platform.User(UUID.randomUUID(), "维修", "一部", "维修员", false);
+        assertThat(definition.project(member).decisions()).isEmpty();
+        assertThat(definition.project(member).source()).isEmpty();
+        assertThatThrownBy(() -> new Definition(1, draft.name(), draft.modules(), "其他说明", List.of(linked)).validate())
+                .hasMessageContaining("需求依据");
+        assertThatThrownBy(() -> new Definition(1, draft.name(), List.of(draft.module("equipment")), source,
+                List.of(linked)).validate()).hasMessageContaining("模块");
+    }
+
+    @Test
+    void publishedPatternsCannotBeUnboundOrBypassedByOrdinaryActions() {
+        var source = approval("5000").modules().getFirst();
+        var pattern = new BusinessPattern(BusinessPattern.Kind.APPROVAL, 1, false, false);
+        java.util.function.Function<List<Action>, Definition> bind = actions -> new Definition(1, "审批",
+                List.of(new Module(source.id(), source.name(), source.fields(), source.states(), actions,
+                        "*", "*", Scope.ALL, null, null, null, null, List.of(), pattern)));
+        var published = bind.apply(source.actions());
+        published.validate();
+        var revised = bind.apply(approval("10000").modules().getFirst().actions());
+        revised.validate();
+        revised.checkUpgrade(published);
+        assertThatThrownBy(() -> approval("10000").checkUpgrade(published)).hasMessageContaining("业务模式");
+        assertThatThrownBy(() -> published.checkUpgrade(approval("5000"))).hasMessageContaining("业务模式");
+        var direct = new Action("绕过", "草稿", "已批准", "*", null);
+        assertThatThrownBy(() -> bind.apply(List.of(source.actions().getFirst(), direct)).validate())
+                .hasMessageContaining("审批模式");
+        var conditional = new Action("提交", "草稿", "审批中", "*", null, null,
+                new Approval("已批准", List.of(new Step("主管", false, new Rule("cost", Operator.GT, "0")))));
+        assertThatThrownBy(() -> bind.apply(List.of(conditional)).validate()).hasMessageContaining("无条件审批节点");
+        assertThatThrownBy(() -> new BusinessPattern(BusinessPattern.Kind.POOL, 2, false, false).validate(source))
+                .hasMessageContaining("版本");
+    }
+
+    @Test
+    void patternsRequireTheirUnderlyingRuntimeCapabilities() {
+        var base = approval("5000").modules().getFirst();
+        for (var kind : List.of(BusinessPattern.Kind.RESERVATION, BusinessPattern.Kind.ALLOCATION, BusinessPattern.Kind.POOL)) {
+            var unbound = new Module(base.id(), base.name(), base.fields(), base.states(), base.actions(),
+                    "*", "*", Scope.ALL, null, null, null, null, List.of(), new BusinessPattern(kind, 1, false, false));
+            assertThatThrownBy(() -> new Definition(1, "无绑定", List.of(unbound)).validate())
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("模式");
+        }
+        var everyone = new Module("tasks", "任务池", base.fields(), List.of("可领取"), List.of(),
+                "*", "*", Scope.DEPARTMENT, null, null, new Claim("*", 5), null, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.POOL, 1, false, false));
+        assertThatThrownBy(() -> new Definition(1, "共享任务", List.of(everyone)).validate())
+                .hasMessageContaining("明确的领取岗位");
+    }
+
+    @Test
+    void layoutsRespectFieldAccessAndNeverHideRequiredFields() {
+        var fields = List.of(new Field("title", "标题", Kind.TEXT, true, List.of(), null),
+                new Field("memo", "备注", Kind.TEXT, false, List.of(), null),
+                new Field("cost", "费用", Kind.NUMBER, false, List.of(), null, "会计", List.of(), null));
+        var order = List.of("cost", "memo", "title");
+        var role = new Layout(View.DESKTOP, "主管", order, List.of("cost", "memo"));
+        var general = new Layout(View.DESKTOP, "*", order, List.of());
+        var mobile = new Layout(View.CARD, "会计", order, List.of("memo"));
+        java.util.function.Function<List<Layout>, Definition> app = layouts -> new Definition(1, "测试",
+                List.of(new Module("job", "工单", fields, List.of("登记"), List.of(), "*", "*", Scope.ALL,
+                        null, null, null, null, layouts)));
+        var definition = app.apply(List.of(role, general, mobile));
+        definition.validate();
+        var supervisor = new Platform.User(UUID.randomUUID(), "小王", "一部", "主管", false);
+        var seen = definition.project(supervisor).module("job");
+        assertThat(seen.fields()).extracting(Field::id).containsExactly("title", "memo");
+        assertThat(seen.layouts()).containsExactly(new Layout(View.DESKTOP, "主管", List.of("memo", "title"), List.of("memo")));
+        var accountant = new Platform.User(UUID.randomUUID(), "小林", "一部", "会计", false);
+        assertThat(definition.project(accountant).module("job").layouts()).containsExactly(general, mobile);
+        assertThatThrownBy(() -> app.apply(List.of(role, role)).validate()).hasMessageContaining("重复配置");
+        assertThatThrownBy(() -> app.apply(List.of(new Layout(View.CARD, "*", order, List.of("title")))).validate())
+                .hasMessageContaining("必填");
+        assertThatThrownBy(() -> app.apply(List.of(new Layout(View.CARD, "*", List.of("unknown"), List.of()))).validate())
+                .hasMessageContaining("字段不存在");
+    }
+
+    @Test
+    void rejectsBrokenBindingsAndUnreachableStates() {
+        var job = repair("设备名", Kind.TEXT).module("job");
+        assertThatThrownBy(() -> new Definition(1, "维修", List.of(job)).validate())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("模块");
+        var unreachable = new Module("one", "资料", job.fields().subList(0, 1),
+                job.states(), List.of(), "", "", Scope.OWN);
+        assertThatThrownBy(() -> new Definition(1, "维修", List.of(unreachable)).validate())
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("到达");
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "NEWFORM_TEST_URL", matches = "jdbc:postgresql:.*")
+    void fourthAppRunsWithRealTablesVersioningAndPermissions() throws Exception {
+        String url = System.getenv("NEWFORM_TEST_URL");
+        String user = System.getenv("NEWFORM_DB_USER");
+        String password = System.getenv("NEWFORM_DB_PASSWORD");
+        String schema = "test_" + UUID.randomUUID().toString().replace("-", "");
+        try (var db = DriverManager.getConnection(url, user, password); var sql = db.createStatement()) {
+            sql.execute("create schema " + schema);
+            try {
+                String scoped = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
+                var store = new Platform(scoped, user, password, new JsonMapper());
+                var runtime = new Records(store);
+                String pass = UUID.randomUUID().toString();
+                var admin = store.account(new Account("管理员", pass, "总部", "平台"), true);
+                var worker = store.account(new Account("员工", pass, "一部", "维修员"), false);
+                var other = store.account(new Account("乙", pass, "二部", "普通"), false);
+                assertThat(store.login("员工", pass)).isEqualTo(worker);
+                assertThat(store.users(admin)).hasSize(3);
+                var draft = new Save(null, 0, repair("名称", Kind.TEXT));
+                assertThatThrownBy(() -> store.save(worker, draft, true)).isInstanceOf(ResponseStatusException.class);
+                var reviews = new ReleaseReview(store, new Scenarios(store, new Rehearsals(store)));
+                assertThatThrownBy(() -> reviews.prepare(worker, draft)).isInstanceOf(ResponseStatusException.class);
+                var candidate = reviews.prepare(admin, draft);
+                assertThat(store.apps(admin, true)).isEmpty();
+                var publish = new ReleaseReview.Approval(candidate.id(), "首次开放设备维修", false);
+                assertThatThrownBy(() -> reviews.approve(worker, publish)).isInstanceOf(ResponseStatusException.class);
+                assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(candidate.id(), " ", false)))
+                        .hasMessageContaining("发布原因");
+                var id = reviews.approve(admin, publish).id();
+                assertThatThrownBy(() -> reviews.approve(admin, publish)).hasMessageContaining("已使用");
+                var archived = store.versions(admin, id).getFirst();
+                assertThat(archived.review()).isEqualTo(candidate);
+                assertThat(archived.reason()).isEqualTo(publish.reason());
+                var expired = reviews.prepare(admin, draft);
+                store.db.execute("update nf_release_review set expires_at=current_timestamp where id=?", expired.id());
+                assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(expired.id(), "过期", false)))
+                        .hasMessageContaining("已过期");
+                assertThat(store.apps(worker, false)).hasSize(1);
+                var insert = create(Map.of("title", "一号机"));
+                var item = runtime.execute(worker, id, "equipment", insert);
+                assertThat(runtime.execute(worker, id, "equipment", insert)).isEqualTo(item);
+                assertThat(runtime.list(other, id, "equipment", 1)).isEmpty();
+                assertThatThrownBy(() -> runtime.execute(other, id, "equipment", insert)).isInstanceOf(ResponseStatusException.class);
+                assertThatThrownBy(() -> runtime.execute(worker, id, "job", create(Map.of("cost", "10"))))
+                        .isInstanceOf(IllegalArgumentException.class);
+                var inputs = Map.of("fault", "停机", "cost", "0", "device", item.id().toString());
+                var job = runtime.execute(worker, id, "job", create(inputs));
+                assertThat(job.actions()).isEmpty();
+                var denied = new Command(UUID.randomUUID(), 1, Operation.ACTION, job.id(), 1, Map.of(), "接单");
+                assertThatThrownBy(() -> runtime.execute(worker, id, "job", denied)).isInstanceOf(ResponseStatusException.class);
+                var edit = new Command(UUID.randomUUID(), 1, Operation.UPDATE, job.id(), 1,
+                        Map.of("fault", "停机", "cost", "15.50", "device", item.id().toString()), null);
+                assertThat(runtime.execute(worker, id, "job", edit).actions()).containsExactly("接单");
+                var move = new Command(UUID.randomUUID(), 1, Operation.ACTION, job.id(), 2, Map.of(), "接单");
+                try (var pool = Executors.newFixedThreadPool(2)) {
+                    var first = pool.submit(() -> runtime.execute(worker, id, "job", move));
+                    var second = pool.submit(() -> runtime.execute(worker, id, "job", move));
+                    assertThat(first.get().state()).isEqualTo("维修中");
+                    assertThat(second.get()).isEqualTo(first.get());
+                }
+                assertThat(runtime.history(worker, id, "job", 1, job.id())).hasSize(3);
+                assertThatThrownBy(() -> runtime.history(other, id, "job", 1, job.id())).isInstanceOf(ResponseStatusException.class);
+                var stale = reviews.prepare(admin, new Save(id, 1, repair("旧草稿", Kind.TEXT)));
+                store.save(admin, new Save(id, 1, repair("新名称", Kind.TEXT)), false);
+                assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(stale.id(), "改名", false)))
+                        .hasMessageContaining("草稿已变化");
+                assertThat(store.apps(admin, false).getFirst().definition().module("equipment").field("title").label()).isEqualTo("名称");
+                assertThatThrownBy(() -> store.save(admin, new Save(id, 2, repair("新名称", Kind.NUMBER)), true))
+                        .isInstanceOf(IllegalArgumentException.class);
+                store.save(admin, new Save(id, 2, repair("新名称", Kind.TEXT)), true);
+                assertThatThrownBy(() -> runtime.list(worker, id, "job", 1)).isInstanceOf(ResponseStatusException.class);
+                var reopened = new Platform(scoped, user, password, new JsonMapper());
+                assertThat(new Records(reopened).list(worker, id, "equipment", 2)).containsExactly(item);
+                var secondApp = store.save(admin, draft, true).id();
+                assertThat(runtime.list(worker, secondApp, "equipment", 1)).isEmpty();
+                assertThatThrownBy(() -> runtime.execute(worker, secondApp, "job", create(inputs)))
+                        .isInstanceOf(IllegalArgumentException.class);
+                verifyDetailsAndVisibility(store, runtime, admin, worker);
+                verifyAttachments(store, runtime, admin, worker, other);
+                verifyPostings(store, runtime, admin, worker);
+                verifyAllocations(store, runtime, admin, worker, other);
+                verifyApprovals(store, runtime, admin, worker, other);
+                verifyReservations(store, runtime, admin, worker);
+                verifyAssignments(store, runtime, admin, worker, other);
+                verifyRecycle(store, runtime, admin, worker);
+                verifyNotifications(store, admin, worker, other);
+                verifyRehearsal(store, admin, worker, id);
+                verifyCalculationsAndBatch(store, runtime, admin, worker);
+                verifyDecisions(store, runtime, admin, worker);
+                verifyConversion(store, runtime, admin, worker);
+                verifyDimensionsAndDeadlines(store, runtime, admin, worker, other);
+                verifyLinkedReminders(store, runtime, admin, worker);
+                verifyReports(store, runtime, admin, worker, other);
+                verifyFrozenReports(store, runtime, admin, worker, other);
+                verifyReleaseSignoffs(reviews, store, admin, worker, other);
+            } finally {
+                sql.execute("drop schema " + schema + " cascade");
+            }
+        }
+    }
+
+    private void verifyReleaseSignoffs(ReleaseReview reviews, Platform store, Platform.User admin,
+                                       Platform.User worker, Platform.User other) {
+        var base = repair("签批", Kind.TEXT);
+        java.util.function.Function<String, Definition> policy = login ->
+                new Definition(1, base.name(), base.modules(), "", List.of(), List.of(), login);
+        assertThatThrownBy(() -> reviews.prepare(admin, new Save(null, 0, policy.apply(admin.login()))))
+                .hasMessageContaining("其他已存在的成员");
+        var report = reviews.prepare(admin, new Save(null, 0, policy.apply(worker.login())));
+        var request = new ReleaseReview.Request("开放设备管理");
+        var approve = new ReleaseReview.Approval(report.id(), request.reason(), false);
+        assertThat(reviews.assignments(worker)).isEmpty();
+        assertThatThrownBy(() -> reviews.approve(admin, approve)).hasMessageContaining("复核同意");
+        reviews.request(admin, report.id(), request);
+        assertThat(reviews.assignments(worker)).extracting(ReleaseReview.Assignment::report).containsExactly(report);
+        assertThat(reviews.assignments(other)).isEmpty();
+        var agree = new ReleaseReview.Verdict(true, "已核对岗位");
+        for (var invalid : List.of(admin, other)) {
+            assertThatThrownBy(() -> reviews.decide(invalid, report.id(), agree)).hasMessageContaining("不属于");
+        }
+        reviews.decide(worker, report.id(), agree);
+        var signature = reviews.status(admin, report.id());
+        assertThat(signature.approved()).isTrue();
+        assertThat(signature.note()).isEqualTo(agree.note());
+        assertThatThrownBy(() -> reviews.decide(worker, report.id(), agree)).hasMessageContaining("已处理");
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(report.id(), "不同原因", false)))
+                .hasMessageContaining("发布原因与复核时不一致");
+        var app = reviews.approve(admin, approve);
+        assertThat(store.versions(admin, app.id()).getFirst().review().signoff()).isEqualTo(signature);
+        assertThat(app.definition().project(other).releaseReviewer()).isEmpty();
+        var remove = reviews.prepare(admin, new Save(app.id(), app.revision(), base));
+        assertThat(remove.signer()).isEqualTo(worker.login());
+        reviews.request(admin, remove.id(), request);
+        reviews.decide(worker, remove.id(), new ReleaseReview.Verdict(false, "不能取消"));
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(remove.id(), request.reason(), false)))
+                .hasMessageContaining("复核同意");
+        var change = reviews.prepare(admin, new Save(app.id(), app.revision(), policy.apply(other.login())));
+        reviews.request(admin, change.id(), request);
+        assertThat(reviews.assignments(worker)).hasSize(1);
+        reviews.cancel(admin, change.id());
+        assertThat(reviews.assignments(worker)).isEmpty();
+    }
+
+    private void verifyLinkedReminders(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var visit = new Module("visit", "拜访", List.of(new Field("topic", "主题", Kind.TEXT, true, List.of(), null)),
+                List.of("有效", "已作废"), List.of(new Action("作废", "有效", "已作废", "*", null),
+                new Action("恢复", "已作废", "有效", "*", null)), "*", "*", Scope.DEPARTMENT);
+        var fields = List.of(new Field("visit", "来源", Kind.REFERENCE, true, List.of(), "visit"),
+                new Field("day", "约定日期", Kind.DATE, true, List.of(), null));
+        var source = new Origin("visit", "有效");
+        java.util.function.Function<Reminder, Definition> rules = reminder -> new Definition(1, "承诺跟踪", List.of(visit,
+                new Module("promise", "承诺", fields, List.of("待办"), List.of(), "*", "*", Scope.OWN, null, reminder, null)));
+        assertThatThrownBy(() -> rules.apply(new Reminder("day", "待办", null, new Origin("visit", "不存在"))).validate())
+                .hasMessageContaining("待办来源");
+        var id = store.save(admin, new Save(null, 0, rules.apply(new Reminder("day", "待办", null, source))), true).id();
+        var parent = runtime.execute(worker, id, "visit", create(Map.of("topic", "演示")));
+        var promise = runtime.execute(worker, id, "promise", create(Map.of("visit", parent.id().toString(), "day", "2027-03-05")));
+        runtime.execute(worker, id, "promise", new Command(UUID.randomUUID(), 1, Operation.UPDATE, promise.id(), 1,
+                Map.of("day", "2027-03-09"), null));
+        var due = LocalDate.of(2027, 3, 9);
+        assertThat(runtime.inbox(worker)).filteredOn(t -> t.app().equals(id)).extracting(Records.Todo::due).containsExactly(due);
+        var switched = new Platform.User(worker.id(), worker.login(), "二部", worker.role(), false);
+        assertThat(runtime.inbox(switched)).noneMatch(t -> t.app().equals(id));
+        var canceled = runtime.execute(worker, id, "visit", act(parent, "作废", null));
+        assertThat(runtime.inbox(worker)).noneMatch(t -> t.app().equals(id));
+        runtime.execute(worker, id, "visit", act(canceled, "恢复", null));
+        var calendar = new WorkCalendar(2027, 2027, Set.of(1,2,3,4,5), Set.of(), Set.of(), 1);
+        store.save(admin, new Save(id, 1, rules.apply(new Reminder("day", "待办", calendar, source))), true);
+        assertThat(runtime.inbox(worker)).filteredOn(t -> t.app().equals(id)).extracting(Records.Todo::due).containsExactly(due.plusDays(1));
+        assertThat(runtime.history(worker, id, "promise", 2, promise.id())).extracting(Records.Event::due)
+                .containsExactly(LocalDate.of(2027, 3, 5), due);
+    }
+
+    private void verifyReports(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var region = new Field("area", "地区", Kind.TEXT, false, List.of(), null);
+        var day = new Field("day", "业务日期", Kind.DATE, false, List.of(), null);
+        var sales = new Module("sales", "销售", List.of(region, day, new Field("income", "收入", Kind.NUMBER, true, List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.DEPARTMENT);
+        var budget = new Module("budget", "目标", List.of(region, day,
+                new Field("target", "目标金额", Kind.NUMBER, false, List.of(), null, worker.role(), List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var actual = new Report.Metric("实际", "sales", Report.Measure.SUM, "income", "area", "day", "登记", "元");
+        var target = new Report.Metric("目标", "budget", Report.Measure.SUM, "target", "area", "day", null, "元");
+        var report = new Report("regional", "分区业绩", "地区", true, List.of(actual, target), "完成率");
+        var totals = new Report("totals", "总体", null, false, List.of(
+                new Report.Metric("总数", "sales", Report.Measure.COUNT, null, null, null, null, "条"),
+                new Report.Metric("地区数", "sales", Report.Measure.DISTINCT, "area", null, null, null, "个"),
+                new Report.Metric("平均", "sales", Report.Measure.AVG, "income", null, null, null, "元")), null);
+        var hidden = new Report("targets", "内部目标", "地区", true, List.of(target), null);
+        var definition = new Definition(1, "业绩分析", List.of(sales, budget), "", List.of(), List.of(report, totals, hidden));
+        var app = store.save(admin, new Save(null, 0, definition), true).id();
+        for (var amount : List.of("20.1", "30.2")) {
+            runtime.execute(worker, app, "sales", create(Map.of("area","A","day","2026-12-05","income",amount)));
+        }
+        runtime.execute(other, app, "sales", create(Map.of("area","A","day","2026-12-01","income","123")));
+        runtime.execute(worker, app, "sales", create(Map.of("area","B","day","2026-12-02","income","0")));
+        runtime.execute(worker, app, "sales", create(Map.of("income","4")));
+        runtime.execute(worker, app, "budget", create(Map.of("area","A","day","2026-12-01","target","100")));
+        runtime.execute(worker, app, "budget", create(Map.of("area","B","day","2026-12-01","target","0")));
+        runtime.execute(worker, app, "budget", create(Map.of("area","A","day","2027-01-01","target","12")));
+        assertThat(runtime.report(worker, app, "regional", 1)).containsExactly(
+                new Report.Row(new Report.Group("2026-12","A"), List.of("50.3","100","50.30%")),
+                new Report.Row(new Report.Group("2026-12","B"), List.of("0","0","无法计算")),
+                new Report.Row(new Report.Group("2027-01","A"), List.of("无数据","12","无数据")),
+                new Report.Row(new Report.Group(null,null), List.of("4","无数据","无数据")));
+        assertThat(runtime.report(other, app, "regional", 1)).containsExactly(
+                new Report.Row(new Report.Group("2026-12","A"), List.of("123","无权查看","无权查看")));
+        assertThat(runtime.report(worker, app, "totals", 1).getFirst().cells()).containsExactly("4","2","13.575");
+        assertThatThrownBy(() -> runtime.report(other, app, "targets", 1)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.report(worker, app, "regional", 2)).isInstanceOf(ResponseStatusException.class);
+    }
+
+    private Field capture(String id, Kind kind, String source, String role) {
+        return new Field(id, id, kind, false, List.of(), null, role, List.of(), null, null, null, null, new Snapshot("赢单", source));
+    }
+
+    private void verifyFrozenReports(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var fields = List.of(new Field("day", "业务日期", Kind.DATE, false, List.of(), null),
+                new Field("owner", "负责人", Kind.TEXT, true, List.of(), null),
+                new Field("amount", "金额", Kind.NUMBER, true, List.of(), null, worker.role(), List.of(), null),
+                capture("won", Kind.DATE, "day", ""), capture("rep", Kind.TEXT, "owner", ""),
+                capture("income", Kind.NUMBER, "amount", worker.role()), capture("department", Kind.TEXT, "$department", ""),
+                capture("operator", Kind.TEXT, "$actor", ""));
+        var sales = new Module("sales", "订单", fields, List.of("洽谈", "已成交"), List.of(
+                new Action("赢单", "洽谈", "已成交", worker.role(), null),
+                new Action("重新洽谈", "已成交", "洽谈", "*", null)), "*", "*", Scope.ALL);
+        var actual = new Report.Metric("首次成交", "sales", Report.Measure.SUM, "income", "rep", "won", null, "元");
+        var report = new Report("wins", "按人统计", "人员", true, List.of(actual), null);
+        var definition = new Definition(1, "业绩归属", List.of(sales), "", List.of(), List.of(report));
+        var app = store.save(admin, new Save(null, 0, definition), true).id();
+        var row = runtime.execute(worker, app, "sales", create(Map.of("owner", "甲", "amount", "3600")));
+        assertThatThrownBy(() -> runtime.execute(worker, app, "sales", act(row, "赢单", null))).hasMessageContaining("来源为空");
+        assertThat(runtime.report(worker, app, "wins", 1)).isEmpty();
+        var ready = runtime.execute(worker, app, "sales", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 1, Map.of("day", "2027-03-01"), null));
+        var won = runtime.execute(worker, app, "sales", act(ready, "赢单", null));
+        assertThat(won.values()).containsEntry("department", worker.department()).containsEntry("operator", worker.login());
+        var reopened = runtime.execute(worker, app, "sales", act(won, "重新洽谈", null));
+        assertThatThrownBy(() -> runtime.execute(worker, app, "sales", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), reopened.revision(), Map.of("income", "0"), null))).hasMessageContaining("动作快照");
+        var changed = runtime.execute(worker, app, "sales", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), reopened.revision(), Map.of("day", "2027-04-01", "owner", "乙", "amount", "4000"), null));
+        runtime.execute(admin, app, "sales", act(changed, "赢单", null));
+        var extra = runtime.execute(worker, app, "sales", create(Map.of("owner", "甲", "day", "2027-03-05", "amount", "680")));
+        runtime.execute(worker, app, "sales", act(extra, "赢单", null));
+        runtime.execute(worker, app, "sales", create(Map.of("owner", "甲", "day", "2027-03-05", "amount", "100")));
+        assertThat(runtime.report(worker, app, "wins", 1)).containsExactly(
+                new Report.Row(new Report.Group("2027-03", "甲"), List.of("4280")));
+        assertThat(runtime.list(other, app, "sales", 1)).allSatisfy(r -> assertThat(r.values()).doesNotContainKeys("income", "amount"));
+        assertThatThrownBy(() -> runtime.report(other, app, "wins", 1)).isInstanceOf(ResponseStatusException.class);
+        var mixed = new Report.Metric("混用", "sales", Report.Measure.SUM, "income", "owner", "won", null, "元");
+        assertThatThrownBy(() -> mixed.validate(definition, report)).hasMessageContaining("同一动作");
+        var invalid = new Module("sales", "订单", List.of(sales.field("amount"), capture("leak", Kind.NUMBER, "amount", "")),
+                sales.states(), sales.actions(), "*", "*", Scope.ALL);
+        assertThatThrownBy(() -> new Definition(1, "错误归属", List.of(invalid)).validate()).hasMessageContaining("可见范围");
+    }
+
+    private void verifyDimensionsAndDeadlines(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var friday = LocalDate.of(2027, 3, 5);
+        var calendar = new WorkCalendar(2027, 2027, Set.of(1,2,3,4,5), Set.of(friday.plusDays(3)), Set.of(friday.plusDays(1)), 2);
+        var date = new Field("day", "起算日", Kind.DATE, true, List.of(), null);
+        var base = new Module("job", "订单", List.of(date), List.of("有效"), List.of(), "*", "*", Scope.ALL);
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "交付", List.of(base))), true).id();
+        var old = runtime.execute(worker, id, "job", create(Map.of("day", friday.toString())));
+        var ship = new Field("ship", "发货", Kind.STATE, false, List.of("待发", "已发"), null);
+        var bill = new Field("bill", "开票", Kind.STATE, false, List.of("待开", "已开"), null, worker.role(), List.of(), null);
+        var send = new Transition("ship", "待发", "已发");
+        var issue = new Transition("bill", "待开", "已开");
+        var module = new Module("job", "订单", List.of(date, ship, bill), base.states(), List.of(
+                new Action("发货", "有效", "有效", "*", null, null, null, List.of(send), true),
+                new Action("开票", "有效", "有效", "*", null, null, null, List.of(issue)),
+                new Action("一并办理", "有效", "有效", "*", null, null, null, List.of(send, issue))),
+                "*", "*", Scope.ALL, null, new Reminder("day", "有效", calendar), null);
+        var definition = new Definition(1, "交付", List.of(module));
+        store.save(admin, new Save(id, 1, definition), true);
+        var visible = runtime.list(other, id, "job", 2).getFirst();
+        assertThat(visible.values()).containsEntry("ship", "待发").doesNotContainKey("bill");
+        assertThat(visible.actions()).containsExactly("发货");
+        assertThat(runtime.inbox(worker)).filteredOn(t -> t.app().equals(id)).extracting(Records.Todo::due)
+                .containsExactly(friday.plusDays(4));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                old.id(), 1, Map.of("day", "2027-12-31"), null))).hasMessageContaining("未维护");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                old.id(), 1, Map.of("ship", "已发"), null))).hasMessageContaining("受控状态");
+        assertThatThrownBy(() -> runtime.propose(worker, id, "job", new Records.Suggestion(2, old.id(), 1, "开票")))
+                .isInstanceOf(ResponseStatusException.class);
+        var intent = new Records.Suggestion(2, old.id(), 1, "发货");
+        var proposal = runtime.propose(other, id, "job", intent);
+        assertThat(proposal.record().values()).doesNotContainKey("bill");
+        assertThatThrownBy(() -> runtime.confirm(worker, id, "job", proposal.id())).isInstanceOf(ResponseStatusException.class);
+        var expired = runtime.propose(other, id, "job", intent);
+        store.db.execute("update nf_proposal set expires_at=current_timestamp where id=?", expired.id());
+        assertThatThrownBy(() -> runtime.confirm(other, id, "job", expired.id())).hasMessageContaining("过期");
+        var stale = runtime.propose(other, id, "job", intent);
+        var sent = runtime.confirm(other, id, "job", proposal.id());
+        assertThat(runtime.confirm(other, id, "job", proposal.id())).isEqualTo(sent);
+        assertThatThrownBy(() -> runtime.confirm(other, id, "job", stale.id())).hasMessageContaining("记录已变化");
+        assertThat(runtime.history(other, id, "job", 2, old.id())).hasSize(2);
+        assertThat(sent.state()).isEqualTo("有效");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION,
+                old.id(), 2, Map.of(), "一并办理"))).isInstanceOf(ResponseStatusException.class);
+        var updated = runtime.list(worker, id, "job", 2).getFirst();
+        assertThat(updated.values()).containsEntry("bill", "待开").containsEntry("ship", "已发");
+        assertThat(updated.actions()).containsExactly("开票");
+        var second = runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.CREATE, null, 0,
+                Map.of("day", friday.toString()), null));
+        var both = runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION, second.id(), 1, Map.of(), "一并办理"));
+        assertThat(both.values()).containsEntry("bill", "已开").containsEntry("ship", "已发");
+        assertThat(both.actions()).isEmpty();
+    }
+
+    private void verifyDetailsAndVisibility(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var detail = new Field("lines", "项目", Kind.DETAIL, true, List.of(), null, "",
+                List.of(new Field("cost", "金额", Kind.NUMBER, true, List.of(), null)), "cost");
+        var secret = new Field("phone", "联系电话", Kind.TEXT, false, List.of(), null, "会计", List.of(), null);
+        var module = new Module("sheet", "维修清单", List.of(detail, secret), List.of("草稿", "生效"),
+                List.of(new Action("确认", "草稿", "生效", "*", new Rule("lines", Operator.GT, "0.2"))),
+                "*", "*", Scope.ALL);
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "维修清单", List.of(module))), true).id();
+        var command = new Command(UUID.randomUUID(), 1, Operation.CREATE, null, 0, Map.of("phone", "仅会计可见"),
+                null, Map.of("lines", List.of(Map.of("cost", "0.1"), Map.of("cost", "0.2"))));
+        var row = runtime.execute(admin, id, "sheet", command);
+        assertThat(row.values().get("lines")).isEqualTo("0.3");
+        assertThat(row.actions()).containsExactly("确认");
+        assertThat(runtime.list(worker, id, "sheet", 1).getFirst().values()).doesNotContainKey("phone");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "sheet", command)).isInstanceOf(IllegalArgumentException.class);
+        var invalid = new Command(UUID.randomUUID(), 1, Operation.UPDATE, row.id(), 1, Map.of(), null,
+                Map.of("lines", List.of(Map.of("cost", "10"), Map.of("cost", "错误值"))));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "sheet", invalid)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(runtime.list(admin, id, "sheet", 1)).containsExactly(row);
+        for (var lines : List.of(List.<Map<String, String>>of(), List.of(Map.of("cost", "1.0000001")),
+                List.of(Map.of("cost", "")), java.util.Collections.nCopies(101, Map.of("cost", "1")))) {
+            var bad = new Command(UUID.randomUUID(), 1, Operation.UPDATE, row.id(), 1, Map.of(), null, Map.of("lines", lines));
+            assertThatThrownBy(() -> runtime.execute(worker, id, "sheet", bad)).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> runtime.execute(worker, id, "sheet", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 1, Map.of("lines", "30"), null))).isInstanceOf(IllegalArgumentException.class);
+        var preserved = runtime.execute(worker, id, "sheet", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 1, Map.of(), null));
+        assertThat(preserved.details()).isEqualTo(row.details());
+        assertThat(preserved.values()).containsOnly(entry("lines", "0.3"));
+        runtime.execute(worker, id, "sheet", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 2, Map.of(), null, Map.of("lines", List.of(Map.of("cost", "0")))));
+        var updated = runtime.list(admin, id, "sheet", 1).getFirst();
+        assertThat(updated.values()).containsEntry("phone", "仅会计可见").containsEntry("lines", "0");
+        assertThat(updated.actions()).isEmpty();
+    }
+
+    private void verifyAttachments(Platform store, Records runtime, Platform.User admin,
+                                   Platform.User worker, Platform.User other) {
+        var file = new Field("report", "检验报告", Kind.FILE, true, List.of(), null, worker.role(),
+                List.of(), null, null, new FilePolicy(List.of(Format.TXT, Format.PDF), 1, true));
+        var module = new Module("inspection", "检查", List.of(
+                new Field("name", "名称", Kind.TEXT, true, List.of(), null), file),
+                List.of("登记"), List.of(), "*", "*", Scope.DEPARTMENT);
+        var app = store.save(admin, new Save(null, 0, new Definition(1, "检查记录", List.of(module))), true).id();
+        var cmd = create(Map.of("name", "一号机"));
+        var text = new Attachments.Upload("说明.txt", "检查合格".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var files = Map.of("report", List.of(text, new Attachments.Upload("副本.txt", text.content())));
+        assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), cmd)).hasMessageContaining("必须上传");
+        for (var invalid : List.of(new Attachments.Upload("错误.pdf", text.content()),
+                new Attachments.Upload("空.txt", new byte[0]), new Attachments.Upload("过大.txt", new byte[1025]),
+                new Attachments.Upload("..\\目录.txt", text.content()))) {
+            assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), cmd, Map.of("report", List.of(invalid))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(runtime.list(worker, app, module.id(), 1)).isEmpty();
+        var row = runtime.execute(worker, app, module.id(), cmd, files);
+        assertThat(runtime.execute(worker, app, module.id(), cmd, files)).isEqualTo(row);
+        assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), cmd, Map.of("report", List.of(text))))
+                .hasMessageContaining("请求号");
+        assertThat(row.files().get("report")).extracting(Attachments.FileInfo::name).containsExactly("说明.txt", "副本.txt");
+        var id = row.files().get("report").getFirst().id();
+        assertThat(runtime.download(worker, app, module.id(), 1, row.id(), "report", id).content()).isEqualTo(text.content());
+        var hidden = new Platform.User(worker.id(), worker.login(), worker.department(), "主管", false);
+        assertThat(runtime.list(hidden, app, module.id(), 1).getFirst().files()).isEmpty();
+        var outside = new Platform.User(other.id(), other.login(), other.department(), worker.role(), false);
+        for (var denied : List.of(hidden, outside)) {
+            assertThatThrownBy(() -> runtime.download(denied, app, module.id(), 1, row.id(), "report", id))
+                    .isInstanceOf(ResponseStatusException.class);
+        }
+        var update = new Command(UUID.randomUUID(), 1, Operation.UPDATE, row.id(), 1, Map.of("name", "设备一"), null);
+        assertThat(runtime.execute(hidden, app, module.id(), update).files()).isEmpty();
+        assertThat(runtime.list(worker, app, module.id(), 1).getFirst().files()).isEqualTo(row.files());
+        var replace = new Command(UUID.randomUUID(), 1, Operation.UPDATE, row.id(), 2, Map.of(), null);
+        var changed = runtime.execute(worker, app, module.id(), replace, Map.of("report", List.of(text)));
+        assertThat(changed.files().get("report")).hasSize(1);
+        assertThatThrownBy(() -> runtime.download(worker, app, module.id(), 1, row.id(), "report", id))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.execute(worker, app, module.id(), new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 3, Map.of("report", ""), null))).hasMessageContaining("必须上传");
+        assertThat(runtime.list(worker, app, module.id(), 1)).containsExactly(changed);
+    }
+
+    private Command act(Records.Row row, String action, String amount) {
+        return new Command(UUID.randomUUID(), 1, Operation.ACTION, row.id(), row.revision(), Map.of(), action, Map.of(), amount, null);
+    }
+
+    private Command decide(Records.Row row, int release, Operation operation) {
+        return new Command(UUID.randomUUID(), release, operation, row.id(), row.revision(), Map.of(), null, Map.of(),
+                null, operation != Operation.REVERSE ? null
+                        : row.position() != null ? row.position().reversible() : row.allocation().reversible());
+    }
+
+    private void race(Callable<Records.Row> a, Callable<Records.Row> b, String message) throws Exception {
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            int successes = 0;
+            for (var future : pool.invokeAll(List.of(a, b))) {
+                try {
+                    future.get();
+                    successes++;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    assertThat(e.getCause()).isInstanceOfAny(IllegalArgumentException.class, ResponseStatusException.class)
+                            .hasMessageContaining(message);
+                }
+            }
+            assertThat(successes).isOne();
+        }
+    }
+
+    private void verifyPostings(Platform store, Records runtime, Platform.User admin, Platform.User worker) throws Exception {
+        var inventory = new Module("resource", "设备", List.of(new Field("initial", "期初量", Kind.NUMBER, true, List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var document = new Module("doc", "领用单", List.of(
+                new Field("item", "设备", Kind.REFERENCE, true, List.of(), "resource"),
+                new Field("count", "领用数", Kind.NUMBER, true, List.of(), null)), List.of("新建", "在用", "结清"),
+                List.of(new Action("领取", "新建", "在用", "*", null, new Move("可用", "在外", false), null),
+                        new Action("退还", "在用", "结清", "*", null, new Move("在外", "待检", true), null),
+                        new Action("买断", "在用", "结清", "*", null, new Move("在外", "已售", true), null)),
+                "*", "*", Scope.ALL, new Ledger("item", "initial", "count", "件", List.of("可用", "在外", "待检", "已售")),
+                null, null, null, List.of(), new BusinessPattern(BusinessPattern.Kind.CUSTODY, 1, true, true));
+        var bypass = new Module(document.id(), document.name(), document.fields(), document.states(),
+                List.of(document.actions().getFirst(), document.actions().getLast(),
+                        new Action("退还", "在用", "结清", "*", null, new Move("在外", "可用", true), null)),
+                "*", "*", Scope.ALL, document.ledger(), null, null, null, List.of(), document.pattern());
+        assertThatThrownBy(() -> new Definition(1, "共享资产", List.of(inventory, bypass)).validate())
+                .hasMessageContaining("不能重复或改道");
+        var tools = new Module("tools", "工具领用", document.fields(), document.states(),
+                List.of(document.actions().getFirst(),
+                        new Action("退还", "在用", "结清", "*", null, new Move("在外", "可用", false), null)),
+                "*", "*", Scope.ALL, new Ledger("item", "initial", "count", "台", List.of("可用", "在外")),
+                null, null, null, List.of(), new BusinessPattern(BusinessPattern.Kind.CUSTODY, 1, false, false));
+        var toolsId = store.save(admin, new Save(null, 0, new Definition(1, "工具管理", List.of(inventory, tools))), true).id();
+        var tool = runtime.execute(worker, toolsId, "resource", create(Map.of("initial", "2")));
+        var request = runtime.execute(worker, toolsId, "tools", create(Map.of("item", tool.id().toString(), "count", "2")));
+        var out = runtime.execute(worker, toolsId, "tools", act(request, "领取", null));
+        assertThatThrownBy(() -> runtime.execute(worker, toolsId, "tools", act(out, "买断", "1")))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.execute(worker, toolsId, "tools", act(out, "退还", "1")))
+                .hasMessageContaining("不能指定办理数量");
+        assertThat(runtime.execute(worker, toolsId, "tools", act(out, "退还", null)).position().balances())
+                .isEqualTo(Map.of("可用", "2", "在外", "0"));
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "共享资产", List.of(inventory, document))), true).id();
+        var item = runtime.execute(worker, id, "resource", create(Map.of("initial", "10")));
+        var form = runtime.execute(worker, id, "doc", create(Map.of("item", item.id().toString(), "count", "3")));
+        var issued = runtime.execute(worker, id, "doc", act(form, "领取", null));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "resource", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                item.id(), 1, Map.of("initial", "100"), null))).hasMessageContaining("期初");
+        var retry = act(issued, "退还", "1");
+        var returned = runtime.execute(worker, id, "doc", retry);
+        var bought = runtime.execute(worker, id, "doc", act(returned, "买断", "1"));
+        assertThat(bought.position().balances()).isEqualTo(Map.of("可用", "7", "在外", "1", "已售", "1", "待检", "1"));
+        assertThat(runtime.execute(worker, id, "doc", retry)).isEqualTo(returned);
+        for (String quantity : List.of("2", "-1", "0", "0.0000001")) {
+            assertThatThrownBy(() -> runtime.execute(worker, id, "doc", act(bought, "退还", quantity)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        race(() -> runtime.execute(worker, id, "doc", act(bought, "退还", "1")),
+                () -> runtime.execute(worker, id, "doc", act(bought, "买断", "1")), "记录已变化");
+        var settled = runtime.list(admin, id, "doc", 1).getFirst();
+        assertThat(settled.state()).isEqualTo("结清");
+        var reverse = decide(settled, 1, Operation.REVERSE);
+        assertThatThrownBy(() -> runtime.execute(worker, id, "doc", reverse)).isInstanceOf(ResponseStatusException.class);
+        var restored = runtime.execute(admin, id, "doc", reverse);
+        assertThat(restored.position().balances()).isEqualTo(bought.position().balances());
+        assertThat(restored.state()).isEqualTo("在用");
+        assertThatThrownBy(() -> runtime.execute(admin, id, "doc", new Command(UUID.randomUUID(), 1, Operation.REVERSE,
+                restored.id(), restored.revision(), Map.of(), null, Map.of(), null, reverse.reverses()))).hasMessageContaining("冲销");
+        assertThat(runtime.history(admin, id, "doc", 1, restored.id()).getLast().entry().reverses()).isEqualTo(settled.revision());
+        var inputs = Map.of("item", item.id().toString(), "count", "5");
+        var a = runtime.execute(worker, id, "doc", create(inputs));
+        var b = runtime.execute(worker, id, "doc", create(inputs));
+        race(() -> runtime.execute(worker, id, "doc", act(a, "领取", null)),
+                () -> runtime.execute(worker, id, "doc", act(b, "领取", null)), "余额");
+        assertThat(runtime.list(worker, id, "doc", 1)).allSatisfy(r -> assertThat(r.position().balances()).containsEntry("可用", "2"));
+        verifyStocktakes(store, runtime, admin, worker, inventory, document);
+    }
+
+    private Command postCount(Records.Row row, String amount) {
+        return new Command(UUID.randomUUID(), 1, Operation.POST_COUNT, row.id(), row.revision(),
+                Map.of(), null, Map.of(), amount, null);
+    }
+
+    private void verifyStocktakes(Platform store, Records runtime, Platform.User admin, Platform.User worker,
+                                  Module inventory, Module document) throws Exception {
+        var issues = new Module(document.id(), document.name(), document.fields(), document.states(), document.actions(),
+                "*", "*", Scope.ALL, document.ledger().withStocktake(""));
+        var definition = new Definition(1, "截止盘点", List.of(inventory, issues));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        for (boolean before : List.of(false, true)) {
+            var item = runtime.execute(worker, id, "resource", create(Map.of("initial", "100")));
+            var start = decide(item, 1, Operation.OPEN_COUNT);
+            assertThatThrownBy(() -> runtime.execute(worker, id, "resource", start)).isInstanceOf(ResponseStatusException.class);
+            var open = runtime.execute(admin, id, "resource", start);
+            assertThat(open.stock().book()).isEqualTo("100");
+            assertThat(open.stock().cutoff()).isNotNull();
+            assertThatThrownBy(() -> runtime.execute(admin, id, "resource", decide(open, 1, Operation.OPEN_COUNT)))
+                    .hasMessageContaining("进行中");
+            assertThatThrownBy(() -> runtime.execute(worker, id, "resource", new Command(UUID.randomUUID(), 1,
+                    Operation.UPDATE, item.id(), open.revision(), Map.of("initial", "101"), null))).hasMessageContaining("盘点");
+            var form = runtime.execute(worker, id, "doc", create(Map.of("item", item.id().toString(), "count", "10")));
+            var count = postCount(open, "98");
+            if (before) runtime.execute(admin, id, "resource", count);
+            var issued = runtime.execute(worker, id, "doc", act(form, "领取", null));
+            assertThat(issued.position().balances().get("可用")).isEqualTo(before ? "88" : "90");
+            if (!before) {
+                for (var invalid : List.of("-1", "0", "2.0000001")) {
+                    assertThatThrownBy(() -> runtime.execute(admin, id, "resource", postCount(open, invalid)))
+                            .isInstanceOf(IllegalArgumentException.class);
+                }
+                var done = runtime.execute(admin, id, "resource", count);
+                assertThat(done.stock().available()).isEqualTo("88");
+                assertThat(runtime.execute(admin, id, "resource", count)).isEqualTo(done);
+                assertThat(runtime.history(admin, id, "resource", 1, item.id())).hasSize(3).last()
+                        .satisfies(e -> assertThat(e.operation()).contains("差异 -2"));
+            }
+            var current = runtime.list(admin, id, "resource", 1).stream().filter(r -> r.id().equals(item.id())).findFirst().orElseThrow();
+            assertThat(current.stock().available()).isEqualTo("88");
+            assertThat(current.stock().cutoff()).isNull();
+            var again = runtime.execute(admin, id, "resource", decide(current, 1, Operation.OPEN_COUNT));
+            var cancel = runtime.execute(admin, id, "resource", decide(again, 1, Operation.CANCEL_COUNT));
+            assertThat(cancel.stock().available()).isEqualTo("88");
+            var retry = runtime.execute(admin, id, "resource", decide(cancel, 1, Operation.OPEN_COUNT));
+            race(() -> runtime.execute(admin, id, "resource", postCount(retry, "90")),
+                    () -> runtime.execute(admin, id, "resource", postCount(retry, "90")), "记录已变化");
+            assertThat(runtime.list(worker, id, "doc", 1)).filteredOn(r -> r.id().equals(form.id()))
+                    .extracting(r -> r.position().balances().get("可用")).containsExactly("90");
+        }
+    }
+
+    private void verifyAllocations(Platform store, Records runtime, Platform.User admin,
+                                   Platform.User worker, Platform.User other) throws Exception {
+        var fields = List.of(new Field("party", "往来方", Kind.TEXT, true, List.of(), null),
+                new Field("value", "金额", Kind.NUMBER, true, List.of(), null));
+        var demand = new Module("due", "应收", fields, List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var supply = new Module("paid", "到账", fields, List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var rule = new Allocation(new Side("invoice", "value", "party"), new Side("payment", "value", "party"), "amount", "元");
+        var voucher = new Module("link", "核销", List.of(
+                new Field("invoice", "应收单", Kind.REFERENCE, true, List.of(), "due"),
+                new Field("payment", "到账单", Kind.REFERENCE, true, List.of(), "paid"),
+                new Field("amount", "核销金额", Kind.NUMBER, true, List.of(), null)),
+                List.of("草稿", "已核销"), List.of(new Action("确认", "草稿", "已核销", worker.role(), null)),
+                "*", "*", Scope.ALL, null, null, null, rule, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.ALLOCATION, 1, false, false));
+        var definition = new Definition(1, "到账核销", List.of(demand, supply, voucher));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        var invoice = runtime.execute(worker, id, "due", create(Map.of("party", "甲", "value", "180")));
+        var payment = runtime.execute(worker, id, "paid", create(Map.of("party", "甲", "value", "100")));
+        var another = runtime.execute(worker, id, "due", create(Map.of("party", "甲", "value", "30")));
+        var wrong = runtime.execute(worker, id, "due", create(Map.of("party", "乙", "value", "100")));
+        var link = runtime.execute(worker, id, "link", allocate(invoice, payment, "100"));
+        var post = act(link, "确认", null);
+        assertThatThrownBy(() -> runtime.execute(other, id, "link", post)).isInstanceOf(ResponseStatusException.class);
+        var mismatch = runtime.execute(worker, id, "link", allocate(wrong, payment, "50"));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(mismatch, "确认", null))).hasMessageContaining("匹配");
+        var over = runtime.execute(worker, id, "link", allocate(another, payment, "30.000001"));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(over, "确认", null))).hasMessageContaining("应收剩余");
+        var posted = runtime.execute(worker, id, "link", post);
+        assertThat(runtime.execute(worker, id, "link", post)).isEqualTo(posted);
+        assertThat(posted.allocation().reversible()).isNull();
+        assertThat(remaining(runtime, worker, id, "due", invoice)).isEqualTo("80");
+        assertThat(remaining(runtime, worker, id, "paid", payment)).isEqualTo("0");
+        assertThat(runtime.list(worker, id, "paid", 1).getFirst().allocation().progress()).isEqualTo("全部分配");
+        var duplicate = runtime.execute(worker, id, "link", allocate(another, payment, "1"));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(duplicate, "确认", null))).hasMessageContaining("到账剩余");
+        assertThat(runtime.history(worker, id, "link", 1, duplicate.id())).hasSize(1);
+        for (var changes : List.of(Map.of("party", "乙"), Map.of("value", "50"))) {
+            assertThatThrownBy(() -> runtime.execute(worker, id, "paid", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                    payment.id(), 1, changes, null))).hasMessageContaining("已有分配");
+        }
+        var active = runtime.list(admin, id, "link", 1).stream().filter(r -> r.id().equals(link.id())).findFirst().orElseThrow();
+        var undo = decide(active, 1, Operation.REVERSE);
+        assertThatThrownBy(() -> runtime.execute(worker, id, "link", undo)).isInstanceOf(ResponseStatusException.class);
+        var restored = runtime.execute(admin, id, "link", undo);
+        assertThat(restored.state()).isEqualTo("草稿");
+        assertThat(runtime.execute(admin, id, "link", undo)).isEqualTo(restored);
+        assertThat(runtime.history(admin, id, "link", 1, link.id()).getLast().entry().reverses()).isEqualTo(posted.revision());
+        assertThat(remaining(runtime, worker, id, "due", invoice)).isEqualTo("180");
+        assertThat(remaining(runtime, worker, id, "paid", payment)).isEqualTo("100");
+        assertThat(runtime.list(worker, id, "paid", 1).getFirst().allocation().progress()).isEqualTo("未分配");
+        assertThatThrownBy(() -> runtime.execute(admin, id, "link", new Command(UUID.randomUUID(), 1, Operation.REVERSE,
+                link.id(), restored.revision(), Map.of(), null, Map.of(), null, posted.revision()))).hasMessageContaining("冲销");
+        var second = runtime.execute(worker, id, "link", allocate(invoice, payment, "99.999999"));
+        race(() -> runtime.execute(worker, id, "link", act(duplicate, "确认", null)),
+                () -> runtime.execute(worker, id, "link", act(second, "确认", null)), "到账剩余");
+        var remaining = remaining(runtime, worker, id, "paid", payment);
+        assertThat(remaining).isIn("99", "0.000001");
+        var extra = runtime.execute(worker, id, "paid", create(Map.of("party", "甲", "value", "200")));
+        var extra2 = runtime.execute(worker, id, "paid", create(Map.of("party", "甲", "value", "200")));
+        var first = runtime.execute(worker, id, "link", allocate(another, extra, "20"));
+        var next = runtime.execute(worker, id, "link", allocate(another, extra2, "20"));
+        race(() -> runtime.execute(worker, id, "link", act(first, "确认", null)),
+                () -> runtime.execute(worker, id, "link", act(next, "确认", null)), "应收剩余");
+        assertThat(remaining(runtime, worker, id, "due", another)).isEqualTo(remaining.equals("99") ? "9" : "10");
+    }
+
+    private Command allocate(Records.Row invoice, Records.Row payment, String amount) {
+        return create(Map.of("invoice", invoice.id().toString(), "payment", payment.id().toString(), "amount", amount));
+    }
+
+    private String remaining(Records runtime, Platform.User user, UUID app, String key, Records.Row row) {
+        return runtime.list(user, app, key, 1).stream().filter(r -> r.id().equals(row.id()))
+                .findFirst().orElseThrow().allocation().remaining();
+    }
+
+    private Definition approval(String threshold) {
+        var flow = new Approval("已批准", List.of(new Step("主管", true, null),
+                new Step("维修员", false, new Rule("cost", Operator.GT, threshold))));
+        return new Definition(1, "采购", List.of(new Module("order", "采购单",
+                List.of(new Field("cost", "金额", Kind.NUMBER, true, List.of(), null)),
+                List.of("草稿", "审批中", "已批准"), List.of(new Action("送审", "草稿", "审批中", "*", null, null, flow)),
+                "*", "*", Scope.ALL)));
+    }
+
+    private void verifyApprovals(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var id = store.save(admin, new Save(null, 0, approval("5000")), true).id();
+        var bill = runtime.execute(other, id, "order", create(Map.of("cost", "6000")));
+        assertThatThrownBy(() -> runtime.execute(other, id, "order", act(bill, "送审", null))).hasMessageContaining("主管");
+        var first = store.account(new Account("负责人甲", UUID.randomUUID().toString(), "一部", "主管"), false);
+        var second = store.account(new Account("负责人乙", UUID.randomUUID().toString(), "二部", "主管"), false);
+        var sent = runtime.execute(other, id, "order", act(bill, "送审", null));
+        assertThat(sent.pending().withdrawable()).isTrue();
+        var draft = runtime.execute(other, id, "order", decide(sent, 1, Operation.WITHDRAW));
+        assertThat(draft.state()).isEqualTo("草稿");
+        var again = runtime.execute(other, id, "order", act(draft, "送审", null));
+        var one = runtime.execute(first, id, "order", decide(again, 1, Operation.APPROVE));
+        assertThat(one.pending().assigned()).isFalse();
+        assertThatThrownBy(() -> runtime.execute(first, id, "order", decide(one, 1, Operation.APPROVE)))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.execute(other, id, "order", decide(one, 1, Operation.WITHDRAW)))
+                .isInstanceOf(ResponseStatusException.class);
+        var two = runtime.execute(second, id, "order", decide(one, 1, Operation.APPROVE));
+        assertThat(two.pending().step()).isEqualTo(2);
+        var trial = new Platform.Trial(id, 1, approval("10000"), "order", "草稿", "普通", Map.of("cost", "6000"));
+        var comparison = store.compare(admin, trial);
+        assertThat(comparison.published()).containsExactly("送审：主管会签 → 维修员或签 → 已批准");
+        assertThat(comparison.draft()).containsExactly("送审：主管会签 → 已批准");
+        assertThatThrownBy(() -> store.compare(worker, trial)).isInstanceOf(ResponseStatusException.class);
+        var reviews = new ReleaseReview(store, new Scenarios(store, new Rehearsals(store)));
+        var change = reviews.prepare(admin, new Save(id, 1, approval("10000")));
+        assertThat(change.waiting()).isOne();
+        assertThat(change.changes()).anySatisfy(line -> assertThat(line).contains("金额大于5000", "金额大于10000"));
+        reviews.approve(admin, new ReleaseReview.Approval(change.id(), "调整终审金额", false));
+        var stale = reviews.prepare(admin, new Save(id, 2, approval("20000")));
+        assertThat(store.versions(admin, id).getLast().waiting()).isOne();
+        var waiting = runtime.list(worker, id, "order", 2).getFirst();
+        assertThat(waiting.pending().release()).isOne();
+        assertThat(waiting.pending().assigned()).isTrue();
+        assertThat(runtime.inbox(worker)).extracting(Records.Todo::record).containsExactly(waiting.id());
+        assertThat(runtime.inbox(other)).isEmpty();
+        var changed = new Platform.User(worker.id(), worker.login(), worker.department(), "其他岗位", false);
+        assertThatThrownBy(() -> runtime.execute(changed, id, "order", decide(waiting, 2, Operation.APPROVE)))
+                .isInstanceOf(ResponseStatusException.class);
+        var approved = runtime.execute(worker, id, "order", decide(waiting, 2, Operation.APPROVE));
+        assertThat(approved.state()).isEqualTo("已批准");
+        assertThat(approved.pending()).isNull();
+        assertThat(store.versions(admin, id).getLast().waiting()).isZero();
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(stale.id(), "再次调整", false)))
+                .hasMessageContaining("在途数量已变化");
+        assertThat(runtime.inbox(worker)).isEmpty();
+    }
+
+    private void verifyReservations(Platform store, Records runtime, Platform.User admin, Platform.User worker) throws Exception {
+        var budget = new Module("budget", "额度", List.of(
+                new Field("year", "年度", Kind.NUMBER, true, List.of(), null),
+                new Field("initial", "期初", Kind.NUMBER, true, List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.DEPARTMENT);
+        var flow = new Approval("已批准", List.of(new Step("审核员", false, null), new Step("出纳", false, null)));
+        var order = new Module("bill", "申请", List.of(
+                new Field("date", "发生日期", Kind.DATE, true, List.of(), null),
+                new Field("budget", "额度", Kind.REFERENCE, true, List.of(), "budget"),
+                new Field("cost", "费用", Kind.NUMBER, true, List.of(), null)),
+                List.of("草稿", "审批中", "已批准"), List.of(new Action("提交", "草稿", "审批中", "*", null, null, flow)),
+                "*", "*", Scope.DEPARTMENT, new Ledger("budget", "initial", "cost", "元",
+                List.of("可用", "冻结", "已用"), new Reservation("date", "year")), null, null, null, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.RESERVATION, 1, false, false));
+        var definition = new Definition(1, "额度审批", List.of(budget, order));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        var old = runtime.execute(worker, id, "budget", create(Map.of("year", "2026", "initial", "5000")));
+        var next = runtime.execute(worker, id, "budget", create(Map.of("year", "2027", "initial", "5000")));
+        var bad = runtime.execute(worker, id, "bill", create(Map.of("budget", next.id().toString(),
+                "cost", "3000", "date", "2026-12-28")));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "bill", act(bad, "提交", null))).hasMessageContaining("年度");
+        var input = Map.of("budget", old.id().toString(), "cost", "3000", "date", "2026-12-28");
+        var one = runtime.execute(worker, id, "bill", create(input));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "bill", act(one, "提交", null))).hasMessageContaining("审核员");
+        assertThat(store.db.fetchSingle("select count(*) from nf_posting where app_id=?", id).get(0, int.class)).isZero();
+        assertThat(store.db.fetchSingle("select count(*) from nf_outbox where app_id=?", id).get(0, int.class)).isZero();
+        var reviewer = store.account(new Account("审核甲", UUID.randomUUID().toString(), worker.department(), "审核员"), false);
+        var cashier = store.account(new Account("出纳乙", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
+        var two = runtime.execute(worker, id, "bill", create(input));
+        race(() -> runtime.execute(worker, id, "bill", act(one, "提交", null)),
+                () -> runtime.execute(worker, id, "bill", act(two, "提交", null)), "可用额度");
+        var rows = runtime.list(admin, id, "bill", 1);
+        var held = rows.stream().filter(r -> r.pending() != null).findFirst().orElseThrow();
+        assertThat(held.position().balances()).isEqualTo(Map.of("可用", "2000", "冻结", "3000", "已用", "0"));
+        assertThat(held.position().reversible()).isNull();
+        assertThat(rows.stream().filter(r -> r.id().equals(bad.id())).findFirst().orElseThrow()
+                .position().balances()).containsEntry("可用", "5000");
+        assertThatThrownBy(() -> runtime.execute(admin, id, "bill", new Command(UUID.randomUUID(), 1, Operation.REVERSE,
+                held.id(), held.revision(), Map.of(), null, Map.of(), null, held.revision()))).hasMessageContaining("单独冲销");
+        var withdrawn = runtime.execute(worker, id, "bill", decide(held, 1, Operation.WITHDRAW));
+        assertThat(withdrawn.position().balances()).containsEntry("可用", "5000").containsEntry("冻结", "0");
+        var resubmitted = runtime.execute(worker, id, "bill", act(withdrawn, "提交", null));
+        var reviewed = runtime.execute(reviewer, id, "bill", decide(resubmitted, 1, Operation.APPROVE));
+        assertThat(reviewed.position()).isEqualTo(held.position());
+        var rejected = runtime.execute(cashier, id, "bill", decide(reviewed, 1, Operation.REJECT));
+        assertThat(rejected.position()).isEqualTo(withdrawn.position());
+        var submitted = runtime.execute(worker, id, "bill", act(rejected, "提交", null));
+        var checked = runtime.execute(reviewer, id, "bill", decide(submitted, 1, Operation.APPROVE));
+        store.save(admin, new Save(id, 1, definition), true);
+        var finish = decide(checked, 2, Operation.APPROVE);
+        var approved = runtime.execute(cashier, id, "bill", finish);
+        assertThat(runtime.execute(cashier, id, "bill", finish)).isEqualTo(approved);
+        assertThat(approved.position().balances()).isEqualTo(Map.of("可用", "2000", "冻结", "0", "已用", "3000"));
+        assertThat(approved.state()).isEqualTo("已批准");
+        assertThat(runtime.history(worker, id, "bill", 2, approved.id()).getLast().entry().destination()).isEqualTo("已用");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "budget", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                old.id(), 1, Map.of("year", "2027"), null))).hasMessageContaining("年度");
+
+        var committee = new Approval("已批准", List.of(new Step("审核员", false, null), new Step("出纳", true, null)), true);
+        var bill = new Module("bill", "申请", order.fields(), order.states(),
+                List.of(new Action("提交", "草稿", "审批中", "*", null, null, committee)),
+                "*", "*", Scope.DEPARTMENT, order.ledger(), null, null, null, List.of(), order.pattern());
+        var partialId = store.save(admin, new Save(null, 0, new Definition(1, "限额核准", List.of(budget, bill))), true).id();
+        var second = store.account(new Account("出纳丙", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
+        var source = runtime.execute(worker, partialId, "budget", create(Map.of("year", "2026", "initial", "5000")));
+        var request = runtime.execute(worker, partialId, "bill", create(Map.of("budget", source.id().toString(),
+                "cost", "3000", "date", "2026-12-28")));
+        var frozen = runtime.execute(worker, partialId, "bill", act(request, "提交", null));
+        assertThatThrownBy(() -> runtime.execute(reviewer, partialId, "bill", approve(frozen, "1000"))).hasMessageContaining("终审");
+        var firstStep = runtime.execute(reviewer, partialId, "bill", decide(frozen, 1, Operation.APPROVE));
+        assertThat(firstStep.pending().partial()).isTrue();
+        for (String invalid : List.of("-1","3000.01","0.0000001")) {
+            assertThatThrownBy(() -> runtime.execute(cashier, partialId, "bill", approve(firstStep, invalid))).hasMessageContaining("核准量");
+        }
+        var voted = runtime.execute(cashier, partialId, "bill", approve(firstStep, "2000.5"));
+        assertThat(voted.pending().agreed()).isEqualTo("2000.5");
+        assertThat(voted.position().balances()).containsEntry("冻结", "3000");
+        assertThatThrownBy(() -> runtime.execute(second, partialId, "bill", approve(voted, "2000"))).hasMessageContaining("须一致");
+        var finalVote = approve(voted, "2000.50");
+        var paid = runtime.execute(second, partialId, "bill", finalVote);
+        assertThat(runtime.execute(second, partialId, "bill", finalVote)).isEqualTo(paid);
+        assertThat(paid.position().balances()).isEqualTo(Map.of("可用", "2999.5", "冻结", "0", "已用", "2000.5"));
+        assertThat(runtime.history(worker, partialId, "bill", 1, paid.id())).filteredOn(e -> e.revision() == paid.revision())
+                .extracting(Records.Event::entry).containsExactly(new LedgerBook.Entry("冻结","已用","2000.5",null),
+                        new LedgerBook.Entry("冻结","可用","999.5",null));
+        var small = runtime.execute(worker, partialId, "bill", create(Map.of("budget", source.id().toString(),
+                "cost", "100", "date", "2026-12-28")));
+        var smallHeld = runtime.execute(worker, partialId, "bill", act(small, "提交", null));
+        var smallStep = runtime.execute(reviewer, partialId, "bill", decide(smallHeld, 1, Operation.APPROVE));
+        var zero = runtime.execute(cashier, partialId, "bill", approve(smallStep, "0"));
+        store.save(admin, new Save(partialId, 1, definition), true);
+        var replacement = store.account(new Account("出纳丁", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
+        var outsider = store.account(new Account("异地出纳", UUID.randomUUID().toString(), "外地", "出纳"), false);
+        var choices = runtime.handoffChoices(admin, partialId, "bill", 2, zero.id());
+        assertThat(choices.assignees()).containsExactly(second.login());
+        assertThat(choices.replacements()).containsExactly(replacement.login());
+        assertThatThrownBy(() -> runtime.handoffChoices(worker, partialId, "bill", 2, zero.id()))
+                .isInstanceOf(ResponseStatusException.class);
+        java.util.function.Function<String, Command> handoff = target -> new Command(UUID.randomUUID(), 2, Operation.HANDOFF,
+                zero.id(), zero.revision(), Map.of(), null, Map.of(), null, null, null,
+                new Approvals.Handoff(second.login(), target, "审批人调岗"));
+        for (var invalid : List.of(cashier, worker, outsider, second)) {
+            assertThatThrownBy(() -> runtime.execute(admin, partialId, "bill", handoff.apply(invalid.login())))
+                    .hasMessageContaining("接收人");
+        }
+        var transfer = handoff.apply(replacement.login());
+        assertThatThrownBy(() -> runtime.execute(second, partialId, "bill", transfer)).isInstanceOf(ResponseStatusException.class);
+        var reassigned = runtime.execute(admin, partialId, "bill", transfer);
+        assertThat(runtime.execute(admin, partialId, "bill", transfer)).isEqualTo(reassigned);
+        assertThat(reassigned.pending().release()).isOne();
+        assertThat(reassigned.pending().agreed()).isEqualTo("0");
+        assertThat(reassigned.position()).isEqualTo(zero.position());
+        assertThat(runtime.history(admin, partialId, "bill", 2, zero.id()).getLast().handoff()).isEqualTo(transfer.handoff());
+        assertThat(runtime.history(worker, partialId, "bill", 2, zero.id()).getLast().handoff()).isNull();
+        assertThat(runtime.inbox(second)).noneMatch(t -> t.record().equals(zero.id()));
+        assertThat(runtime.inbox(replacement)).anyMatch(t -> t.record().equals(zero.id()));
+        var finishTransferred = new Command(UUID.randomUUID(), 2, Operation.APPROVE,
+                zero.id(), reassigned.revision(), Map.of(), null, Map.of(), "0", null);
+        assertThatThrownBy(() -> runtime.execute(second, partialId, "bill", finishTransferred))
+                .isInstanceOf(ResponseStatusException.class);
+        var released = runtime.execute(replacement, partialId, "bill", finishTransferred);
+        assertThat(released.position().balances()).isEqualTo(Map.of("可用", "2999.5", "冻结", "0", "已用", "0"));
+    }
+
+    private Command approve(Records.Row row, String amount) {
+        return new Command(UUID.randomUUID(), 1, Operation.APPROVE, row.id(), row.revision(), Map.of(), null, Map.of(), amount, null);
+    }
+
+    private void verifyAssignments(Platform store, Records runtime, Platform.User admin, Platform.User worker,
+                                   Platform.User other) throws Exception {
+        var pool = new Module("pool", "报修池", List.of(new Field("issue", "故障", Kind.TEXT, true, List.of(), null),
+                new Field("date", "期限", Kind.DATE, false, List.of(), null)), List.of("开放", "完成"),
+                List.of(new Action("关闭", "开放", "完成", "*", null)), "*", "*", Scope.DEPARTMENT, null,
+                new Reminder("date", "开放"), new Claim("维修员", 1), null, List.of(),
+                new BusinessPattern(BusinessPattern.Kind.POOL, 1, false, false));
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "任务", List.of(pool))), true).id();
+        var input = Map.of("issue", "异响", "date", "2027-03-05");
+        var first = runtime.execute(worker, id, "pool", create(input));
+        var second = runtime.execute(worker, id, "pool", create(Map.of("issue", "停机")));
+        var extra = new Platform.Identity(worker.department(), "调度员");
+        store.membership(admin, new Platform.Membership(other.id(), extra, false));
+        var dispatcher = store.as(other.id(), extra);
+        assertThat(runtime.list(other, id, "pool", 1)).isEmpty();
+        assertThat(runtime.list(dispatcher, id, "pool", 1)).hasSize(2);
+        assertThatThrownBy(() -> runtime.execute(dispatcher, id, "pool", decide(first, 1, Operation.CLAIM)))
+                .isInstanceOf(ResponseStatusException.class);
+        race(() -> runtime.execute(worker, id, "pool", decide(first, 1, Operation.CLAIM)),
+                () -> runtime.execute(worker, id, "pool", decide(second, 1, Operation.CLAIM)), "名额");
+        var held = runtime.list(dispatcher, id, "pool", 1).stream().filter(r -> r.holder() != null).findFirst().orElseThrow();
+        assertThat(held.actions()).isEmpty();
+        assertThatThrownBy(() -> runtime.execute(dispatcher, id, "pool", decide(held, 1, Operation.RELEASE)))
+                .isInstanceOf(ResponseStatusException.class);
+        runtime.execute(worker, id, "pool", decide(held, 1, Operation.RELEASE));
+        var editable = runtime.list(worker, id, "pool", 1).stream().filter(r -> r.id().equals(first.id())).findFirst().orElseThrow();
+        var moved = runtime.execute(worker, id, "pool", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                editable.id(), editable.revision(), Map.of("date", "2027-03-09"), null));
+        assertThat(runtime.inbox(worker)).containsExactly(new Records.Todo(id, "pool", moved.id(), "异响", java.time.LocalDate.parse("2027-03-09")));
+        runtime.execute(worker, id, "pool", act(moved, "关闭", null));
+        assertThat(runtime.inbox(worker)).isEmpty();
+        store.membership(admin, new Platform.Membership(other.id(), extra, true));
+        assertThatThrownBy(() -> store.as(other.id(), extra)).isInstanceOf(ResponseStatusException.class);
+    }
+
+    private void verifyCalculationsAndBatch(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var formula = new Field("average", "均价", Kind.FORMULA, false, List.of(), null, "", List.of(), null,
+                new Formula("price", Arithmetic.DIVIDE, "count"));
+        var module = new Module("quotes", "报价", List.of(
+                new Field("price", "总价", Kind.NUMBER, true, List.of(), null),
+                new Field("count", "数量", Kind.NUMBER, true, List.of(), null), formula),
+                List.of("草稿", "生效"), List.of(new Action("确认", "草稿", "生效", "*",
+                new Rule("average", Operator.GE, "0.333333"))), "*", "*", Scope.ALL);
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "询价", List.of(module))), true).id();
+        var one = create(Map.of("price", "1", "count", "3"));
+        var bad = create(Map.of("price", "100", "count", "0"));
+        assertThatThrownBy(() -> runtime.batch(worker, id, "quotes", List.of(one, bad))).hasMessageContaining("第 2 行");
+        assertThat(runtime.list(worker, id, "quotes", 1)).isEmpty();
+        var batch = List.of(one, create(Map.of("price", "1", "count", "6")));
+        var saved = runtime.batch(worker, id, "quotes", batch);
+        assertThat(runtime.batch(worker, id, "quotes", batch)).isEqualTo(saved);
+        assertThat(saved.getFirst().values()).containsEntry("average", "0.333333");
+        assertThat(saved.getFirst().actions()).containsExactly("确认");
+        assertThat(saved.getLast().values()).containsEntry("average", "0.166667");
+        assertThat(saved.getLast().actions()).isEmpty();
+        assertThatThrownBy(() -> runtime.execute(worker, id, "quotes",
+                create(Map.of("price", "1", "count", "6", "average", "3")))).hasMessageContaining("公式");
+    }
+
+    private Definition extension(String threshold, Hit hit) {
+        var rules = new DecisionTable(hit, List.of(
+                new Branch(List.of(new Rule("count", Operator.EQ, "1"), new Rule("days", Operator.GE, "1"),
+                        new Rule("days", Operator.LE, threshold)), "直接办理"),
+                new Branch(List.of(new Rule("days", Operator.GE, "1")), "主管审批")), "不允许");
+        var route = new Field("route", "办理方式", Kind.DECISION, false, List.of(), null, "", List.of(), null, null, null, rules);
+        var module = new Module("extension", "延期申请", List.of(
+                new Field("count", "次数", Kind.NUMBER, true, List.of(), null),
+                new Field("days", "天数", Kind.NUMBER, true, List.of(), null), route),
+                List.of("申请", "审批中", "已办理"), List.of(
+                new Action("直接延期", "申请", "已办理", "*", new Rule("route", Operator.EQ, "直接办理")),
+                new Action("送审", "申请", "审批中", "*", new Rule("route", Operator.EQ, "主管审批"),
+                        null, new Approval("已办理", List.of(new Step("主管", false, null))))),
+                "*", "*", Scope.ALL);
+        return new Definition(1, "延期规则", List.of(module));
+    }
+
+    private void verifyDecisions(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var original = extension("7", Hit.FIRST);
+        var id = store.save(admin, new Save(null, 0, original), true).id();
+        var input = Map.of("count", "1", "days", "4");
+        var item = runtime.execute(worker, id, "extension", create(input));
+        assertThat(item.actions()).containsExactly("直接延期");
+        for (var other : List.of(Map.of("count", "1", "days", "8"), Map.of("count", "2", "days", "1"))) {
+            assertThat(runtime.execute(worker, id, "extension", create(other)).actions()).containsExactly("送审");
+        }
+        assertThat(runtime.execute(worker, id, "extension", create(Map.of("count", "2", "days", "0"))).actions()).isEmpty();
+        assertThatThrownBy(() -> runtime.execute(worker, id, "extension",
+                create(Map.of("count", "2", "days", "8", "route", "直接办理")))).hasMessageContaining("判断结果");
+        var next = extension("3", Hit.FIRST);
+        var trial = store.compare(admin, new Platform.Trial(id, 1, next, "extension", "申请", worker.role(), input));
+        assertThat(trial.published()).contains("办理方式：直接办理");
+        assertThat(trial.draft()).contains("办理方式：主管审批");
+        store.save(admin, new Save(id, 1, next), true);
+        assertThatThrownBy(() -> runtime.execute(worker, id, "extension", new Command(UUID.randomUUID(), 2, Operation.ACTION,
+                item.id(), 1, Map.of(), "直接延期"))).hasMessageContaining("重新保存");
+        var revised = runtime.execute(worker, id, "extension", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                item.id(), 1, input, null));
+        assertThat(revised.actions()).containsExactly("送审");
+        var boundary = runtime.execute(worker, id, "extension", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                item.id(), 2, Map.of("days", "3"), null));
+        assertThat(boundary.actions()).containsExactly("直接延期");
+        var unique = store.save(admin, new Save(null, 0, extension("7", Hit.UNIQUE)), true).id();
+        assertThatThrownBy(() -> runtime.execute(worker, unique, "extension", create(input))).hasMessageContaining("同时命中");
+        assertThat(runtime.list(worker, unique, "extension", 1)).isEmpty();
+    }
+
+    private void verifyRecycle(Platform store, Records runtime, Platform.User admin, Platform.User worker) throws Exception {
+        var timer = new Recycle(7, 30, "service", "machine", "巡检");
+        var asset = new Module("asset", "资产", List.of(new Field("name", "名称", Kind.TEXT, true, List.of(), null)),
+                List.of("在用"), List.of(), "*", "*", Scope.ALL, null, null, new Claim("维修员", 5, timer));
+        var service = new Module("service", "维护", List.of(new Field("machine", "机器", Kind.REFERENCE, true, List.of(), "asset")),
+                List.of("待检", "完成"), List.of(new Action("巡检", "待检", "完成", "维修员", null),
+                        new Action("取消", "待检", "完成", "*", null)), "*", "*", Scope.ALL);
+        var definition = new Definition(1, "资产巡检", List.of(asset, service));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        var rehearsals = new Rehearsals(store);
+        var scenarios = new Scenarios(store, rehearsals);
+        var reviews = new ReleaseReview(store, scenarios);
+        var beforeRecording = reviews.prepare(admin, new Save(id, 1, definition));
+        var sim = rehearsals.start(admin, definition);
+        Scenarios.Summary recorded;
+        try {
+            var actor = sim.actor();
+            var app = sim.app().id();
+            var machine = rehearsals.run(admin, sim.id(), p -> {
+                var records = new Records(p);
+                var row = records.execute(actor, app, "asset", create(Map.of("name","模拟机器")));
+                return records.execute(actor, app, "asset", decide(row, 1, Operation.CLAIM));
+            });
+            var advance = new Rehearsals.Advance(sim.clock(), 24 * 8);
+            var after = rehearsals.advance(admin, sim.id(), actor.id(), advance);
+            assertThatThrownBy(() -> rehearsals.advance(admin, sim.id(), actor.id(), advance)).hasMessageContaining("模拟时间已变化");
+            rehearsals.run(admin, sim.id(), p -> {
+                var records = new Records(p);
+                var check = records.execute(actor, app, "service", create(Map.of("machine", machine.id().toString())));
+                return records.execute(actor, app, "service", act(check, "巡检", null));
+            });
+            var boundary = rehearsals.advance(admin, sim.id(), actor.id(), new Rehearsals.Advance(after.clock(), 24 * 30));
+            assertThat(boundary.recycled()).isZero();
+            assertThat(rehearsals.advance(admin, sim.id(), actor.id(), new Rehearsals.Advance(boundary.clock(), 1)).recycled()).isOne();
+            recorded = scenarios.save(admin, sim.id(), new Scenarios.Save(id, "重新计算回收期限"));
+            assertThat(recorded.steps()).isEqualTo(7);
+            assertThatThrownBy(() -> scenarios.save(admin, sim.id(), new Scenarios.Save(id, recorded.title()))).hasMessageContaining("同名案例");
+        } finally {
+            rehearsals.close(admin, sim.id());
+        }
+        assertThatThrownBy(() -> scenarios.list(worker, id)).isInstanceOf(ResponseStatusException.class);
+        assertThat(scenarios.list(admin, id)).containsExactly(recorded);
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(beforeRecording.id(), "漏录案例", false)))
+                .hasMessageContaining("案例或在途数量已变化");
+        assertThat(runtime.list(admin, id, "asset", 1)).isEmpty();
+        var item = runtime.execute(worker, id, "asset", create(Map.of("name", "压缩机")));
+        var held = runtime.execute(worker, id, "asset", decide(item, 1, Operation.CLAIM));
+        var start = java.time.OffsetDateTime.parse("2020-01-01T00:00:00Z");
+        store.db.execute("update nf_claim set claimed_at=?::timestamptz where app_id=?", start, id);
+        assertThat(Claims.recycle(store, start.plusDays(8))).isZero();
+        assertThat(Claims.recycle(store, start.plusDays(30))).isZero();
+        var ref = Map.of("machine", item.id().toString());
+        var cancelled = runtime.execute(worker, id, "service", create(ref));
+        runtime.execute(worker, id, "service", act(cancelled, "取消", null));
+        var unrelated = runtime.execute(admin, id, "service", create(ref));
+        runtime.execute(admin, id, "service", act(unrelated, "巡检", null));
+        assertThat(store.db.fetchSingle("select last_activity is null from nf_claim where app_id=?", id).get(0, boolean.class)).isTrue();
+        var check = runtime.execute(worker, id, "service", create(ref));
+        runtime.execute(worker, id, "service", act(check, "巡检", null));
+        assertThat(Claims.recycle(store)).isZero();
+        var disabled = new Module("asset", "资产", asset.fields(), asset.states(), asset.actions(),
+                "*", "*", Scope.ALL, null, null, new Claim("维修员", 5));
+        var comparison = scenarios.compare(admin, recorded.id(), new Scenarios.Compare(id, 1,
+                new Definition(1, "资产巡检", List.of(disabled, service))));
+        assertThat(comparison.published()).containsExactly("7 步与录制结果一致");
+        assertThat(comparison.draft()).anyMatch(line -> line.contains("自动回收 1 → 0"));
+        assertThat(store.db.fetchSingle("select count(*) from nf_rehearsal").get(0, int.class)).isZero();
+        var removed = new Module("service", "维护", service.fields(), service.states(),
+                List.of(service.actions().getLast()), "*", "*", Scope.ALL);
+        var invalid = new Definition(1, "资产巡检", List.of(disabled, removed));
+        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, invalid), true)).hasMessageContaining("不能删除");
+        var report = reviews.prepare(admin, new Save(id, 1, new Definition(1, "资产巡检", List.of(disabled, service))));
+        assertThat(report.cases().getFirst().differences()).isEqualTo(comparison.draft());
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(report.id(), "关闭回收", false)))
+                .hasMessageContaining("回放差异");
+        assertThat(store.versions(admin, id)).hasSize(1);
+        reviews.approve(admin, new ReleaseReview.Approval(report.id(), "后续领取不再自动回收", true));
+        assertThat(store.versions(admin, id).getFirst().review()).isEqualTo(report);
+        store.db.execute("update nf_claim set last_activity=?::timestamptz where app_id=?", start.plusDays(2), id);
+        assertThat(Claims.recycle(store, start.plusDays(32))).isZero();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var cutoff = start.plusDays(32).plusNanos(1000);
+            var first = pool.submit(() -> Claims.recycle(store, cutoff));
+            var second = pool.submit(() -> Claims.recycle(store, cutoff));
+            assertThat(first.get() + second.get()).isOne();
+        }
+        assertThat(Claims.recycle(store)).isZero();
+        var released = runtime.list(worker, id, "asset", 2).getFirst();
+        assertThat(released.revision()).isEqualTo(held.revision()+1);
+        assertThat(released.holder()).isNull();
+        var audit = runtime.history(worker, id, "asset", 2, item.id()).getLast();
+        assertThat(audit.login()).isEqualTo("系统");
+        assertThat(audit.release()).isEqualTo(2);
+        assertThat(audit.operation()).contains(worker.login(), "规则 v1");
+        runtime.execute(worker, id, "asset", decide(released, 2, Operation.CLAIM));
+        store.save(admin, new Save(id, 2, invalid), true);
+        assertThat(Claims.recycle(store, start.plusYears(100))).isZero();
+        var protectedAsset = new Module("asset", "资产", asset.fields(), asset.states(), asset.actions(),
+                "*", "*", Scope.ALL, null, null, new Claim("维修员", 5, new Recycle(7, 1, "service", "machine", "巡检")));
+        var secondId = store.save(admin, new Save(null, 0, new Definition(1, "保护期", List.of(protectedAsset, service))), true).id();
+        var another = runtime.execute(worker, secondId, "asset", create(Map.of("name", "发电机")));
+        runtime.execute(worker, secondId, "asset", decide(another, 1, Operation.CLAIM));
+        store.db.execute("update nf_claim set claimed_at=?::timestamptz where app_id=?", start, secondId);
+        assertThat(Claims.recycle(store, start.plusDays(7).minusNanos(1000))).isZero();
+        assertThat(Claims.recycle(store, start.plusDays(7))).isOne();
+    }
+
+    private void verifyNotifications(Platform store, Platform.User admin, Platform.User worker, Platform.User other) throws Exception {
+        var db = store.db;
+        assertThat(Notifications.unread(store, worker)).isEmpty();
+        int total = db.fetchSingle("select count(*) from nf_outbox").get(0, int.class);
+        var failed = db.fetchSingle("select id from nf_outbox where recipient=? and subject='申请已退回'", worker.id())
+                .get(0, UUID.class);
+        db.query("alter table nf_notice add constraint simulate_failure check (id <> {0})",
+                org.jooq.impl.DSL.inline(failed)).execute();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> Notifications.dispatch(db));
+            var second = pool.submit(() -> Notifications.dispatch(db));
+            assertThat(first.get() + second.get()).isEqualTo(total);
+        }
+        assertThat(Notifications.dispatch(db)).isZero();
+        assertThat(db.fetchSingle("select count(*) from nf_notice").get(0, int.class)).isEqualTo(total - 1);
+        var unread = Notifications.unread(store, worker);
+        assertThat(unread).extracting(Notifications.Notice::subject)
+                .contains("领取已自动回收", "收到审批任务 · 第 2 步", "申请已通过").doesNotContain("申请已退回");
+        var assignment = unread.stream().filter(n -> n.subject().contains("审批任务")).findFirst().orElseThrow();
+        var switched = new Platform.User(worker.id(), worker.login(), "二部", "其他", false);
+        assertThat(Notifications.unread(store, switched)).extracting(Notifications.Notice::subject)
+                .doesNotContain(assignment.subject(), "申请已通过");
+        assertThatThrownBy(() -> Notifications.read(store, other, assignment.id())).hasMessageContaining("不可见");
+        Notifications.read(store, worker, assignment.id());
+        assertThat(Notifications.unread(store, worker)).doesNotContain(assignment);
+        assertThat(Notifications.failures(db, admin)).isEmpty();
+        for (int i = 1; i < 5; i++) {
+            assertThat(db.fetchSingle("""
+                    select next_attempt > current_timestamp and attempts=? from nf_outbox where id=?
+                    """, i, failed).get(0, boolean.class)).isTrue();
+            db.execute("update nf_outbox set next_attempt=current_timestamp where id=?", failed);
+            assertThat(Notifications.dispatch(db)).isOne();
+        }
+        assertThat(Notifications.failures(db, admin)).singleElement().satisfies(f -> {
+            assertThat(f.id()).isEqualTo(failed);
+            assertThat(f.attempts()).isEqualTo(5);
+        });
+        assertThatThrownBy(() -> Notifications.retry(db, worker, failed)).isInstanceOf(ResponseStatusException.class);
+        db.execute("alter table nf_notice drop constraint simulate_failure");
+        Notifications.retry(db, admin, failed);
+        assertThat(Notifications.dispatch(db)).isOne();
+        assertThat(Notifications.failures(db, admin)).isEmpty();
+        assertThat(Notifications.unread(store, worker)).extracting(Notifications.Notice::id).containsOnlyOnce(failed);
+    }
+
+    private void verifyRehearsal(Platform store, Platform.User admin, Platform.User worker, UUID live) {
+        var rehearsals = new Rehearsals(store);
+        var count = store.apps(admin, false).size();
+        var messages = store.db.fetchSingle("select count(*) from nf_outbox").get(0, int.class);
+        assertThatThrownBy(() -> rehearsals.start(worker, approval("5000"))).isInstanceOf(ResponseStatusException.class);
+        var session = rehearsals.start(admin, approval("5000"));
+        var id = session.id();
+        try {
+            var manager = rehearsals.add(admin, id, new Rehearsals.Member("模拟主管", "模拟部门", "主管"));
+            assertThat(manager.members()).hasSize(2);
+            assertThatThrownBy(() -> rehearsals.as(worker, id, manager.actor().id())).isInstanceOf(ResponseStatusException.class);
+            assertThatThrownBy(() -> rehearsals.run(admin, id, p -> new Records(p).list(session.actor(), live, "job", 2)))
+                    .isInstanceOf(ResponseStatusException.class);
+            UUID app = session.app().id();
+            var submitted = rehearsals.run(admin, id, p -> {
+                var runtime = new Records(p);
+                var row = runtime.execute(session.actor(), app, "order", create(Map.of("cost", "4000")));
+                return runtime.execute(session.actor(), app, "order", act(row, "送审", null));
+            });
+            assertThat(rehearsals.as(admin, id, manager.actor().id()).messages()).isOne();
+            var done = rehearsals.run(admin, id, p -> new Records(p).execute(manager.actor(), app,
+                    "order", decide(submitted, 1, Operation.APPROVE)));
+            assertThat(done.state()).isEqualTo("已批准");
+            assertThat(store.apps(admin, false)).hasSize(count);
+            assertThat(store.db.fetchSingle("select count(*) from nf_outbox").get(0, int.class)).isEqualTo(messages);
+            assertThatThrownBy(() -> new Records(store).list(admin, app, "order", 1)).isInstanceOf(ResponseStatusException.class);
+            store.db.execute("update nf_rehearsal set expires_at=current_timestamp where id=?", id);
+            assertThatThrownBy(() -> rehearsals.as(admin, id, manager.actor().id())).isInstanceOf(ResponseStatusException.class);
+            rehearsals.expire();
+            assertThat(store.db.fetchSingle("select to_regnamespace(?) is null", "sim_" + id.toString().replace("-", ""))
+                    .get(0, boolean.class)).isTrue();
+        } finally {
+            rehearsals.close(admin, id);
+        }
+    }
+
+    private Definition quotes(Kind type) {
+        return new Definition(1, "商机", List.of(new Module("offer", "报价",
+                List.of(new Field("value", "预计金额", type, false, List.of(), null)), List.of("登记"),
+                List.of(), "*", "*", Scope.ALL)));
+    }
+
+    private void verifyConversion(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var original = quotes(Kind.TEXT);
+        var id = store.save(admin, new Save(null, 0, original), true).id();
+        store.db.query("""
+                insert into {0}(id,owner_id,department,revision,state,f_value)
+                select gen_random_uuid(),{1},'一部',1,'登记',
+                    case n when 1 then '约5万' when 2 then '面议' when 3 then null else n::text end
+                from generate_series(1,1000) n
+                """, Records.tableFor(id, original.module("offer")), org.jooq.impl.DSL.val(worker.id())).execute();
+        var candidate = new Save(id, 1, quotes(Kind.NUMBER));
+        assertThatThrownBy(() -> store.save(admin, candidate, true)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.review(worker, candidate)).isInstanceOf(ResponseStatusException.class);
+        var preview = store.review(admin, candidate);
+        assertThat(preview.converted()).isEqualTo(997);
+        assertThat(preview.empty()).isOne();
+        assertThat(preview.issues()).extracting(Conversion.Issue::original).containsExactlyInAnyOrder("约5万", "面议");
+        var consent = new Conversion.Consent(preview.id(), Map.of());
+        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, candidate.definition(), consent), true))
+                .hasMessageContaining("逐条");
+        var changed = preview.issues().getFirst().record();
+        runtime.execute(worker, id, "offer", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                changed, 1, Map.of("value", "200"), null));
+        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, candidate.definition(), consent), true))
+                .hasMessageContaining("重新预览");
+        var fresh = store.review(admin, candidate);
+        var fix = new Conversion.Consent(fresh.id(), Map.of(fresh.issues().getFirst().record(), "300.50"));
+        store.save(admin, new Save(id, 1, candidate.definition(), fix), true);
+        var rows = runtime.list(worker, id, "offer", 2);
+        assertThat(rows).hasSize(1000);
+        assertThat(rows.stream().filter(r -> r.values().isEmpty())).hasSize(1);
+        assertThat(rows).extracting(r -> r.values().get("value")).contains("300.5", "1000");
+    }
+}

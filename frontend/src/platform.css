@@ -1,0 +1,109 @@
+.platform { min-height: 100vh; padding-bottom: 45px; }
+.platform .bar { flex-wrap: wrap; }
+.platform .breadcrumb { padding-left: 18px; border-left: 1px solid var(--line); }
+.platform .heading, .platform .actions, .platform .tabs, .platform .filters, .platform .states, .platform .row-line {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+}
+.platform h1, .platform h2, .platform p, .platform button { overflow-wrap: anywhere; }
+.platform .heading h1 { margin-bottom: 4px; }
+.platform .heading p { font-size: 13px; }
+.platform .heading .ai { position: static; }
+.platform .bar select { width: auto; max-width: 220px; }
+.platform .examples { flex-wrap: wrap; }
+.platform .examples button { min-width: 90px; }
+.platform .link { padding: 6px 0; background: none; color: var(--green); border: 0; }
+.platform .link:hover { text-decoration: underline; background: none; }
+.platform .link svg { width: 16px; height: 16px; }
+.platform .hero {
+  width: 100%; color: white; padding: 38px 5%; text-align: left; justify-content: space-between;
+  border-radius: 20px; background: radial-gradient(ellipse at 86% 130%, #238879 0%, transparent 55%), #103e40;
+  border: 0; overflow: hidden; position: relative;
+}
+.platform button.hero:hover { background-color: #104c4b; background-image: radial-gradient(ellipse at 86% 130%, #238879 0%, transparent 55%); color: white; }
+.hero::after { content: ''; pointer-events: none; position: absolute; inset: 0; background: radial-gradient(#c9fff855 1px, transparent 1px) 0 0 / 16px 16px; mask-image: linear-gradient(90deg,transparent 40%,black); }
+.hero h2 { font-size: clamp(23px, 3vw, 32px); margin: 5px 0; }
+.hero p { color: #cfe6e4; font-size: 14px; }
+.hero span { color: #92e1cd; }
+.hero strong, .template span { display: flex; align-items: center; gap: 10px; }
+.hero strong { margin-top: 26px; }
+.flow { display: grid; gap: 9px; min-width: 235px; margin-right: 4%; position: relative; z-index: 1; }
+.flow span { background: #ffffff16; border: 1px solid #ffffff4d; backdrop-filter: blur(8px); color: #eefffa; padding: 10px 22px; border-radius: 10px; }
+.flow span:first-child { transform: translateX(-24px); }
+.flow span:last-child { transform: translateX(24px); background: #dcfff0; color: #115046; }
+.shelf { margin: 32px 0; }
+.shelf > p { margin-top: 4px; }
+.gallery { display: grid; gap: 17px; grid-template-columns: repeat(3,minmax(0,1fr)); margin-top: 17px; }
+.gallery article, .gallery .template { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; text-align: left; justify-content: flex-start; }
+.gallery article p, .gallery .template p { flex: 1; }
+.template b { font-size: 18px; }
+.template span { justify-content: space-between; width: 100%; color: var(--green); font-size: 13px; }
+.template > svg { width: 42px; height: 42px; padding: 10px; border-radius: 12px; color: #117c69; background: #dff5ee; }
+.template:nth-child(2) > svg { color: #515ab0; background: #ecedff; }
+.template:nth-child(3) > svg { color: #af620f; background: #fff1dc; }
+.platform footer a { color: var(--muted); font-size: 12px; }
+.platform .notice { margin: 16px 0; border: 1px solid #e4d1a5; background: #fff7e9; padding: 11px 16px; border-radius: 10px; color: #805104; }
+.builder { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 20px; align-items: start; }
+.builder .card { min-width: 0; }
+.side > button { width: 100%; border: 0; justify-content: space-between; margin-bottom: 5px; }
+.side > button small { white-space: nowrap; }
+.side .link { justify-content: flex-start; margin-top: 12px; }
+.platform button[aria-pressed=true] { background: #e0f3ee; color: #075e50; font-weight: 600; }
+.row-line > label { flex: 1; min-width: 100px; }
+.platform .row-line { justify-content: space-between; align-items: end; }
+.platform .field-row { display: grid; grid-template-columns: minmax(100px,2fr) minmax(110px,1fr) auto auto; gap: 12px; align-items: end; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.platform .field-row button { padding: 9px; }
+.platform .field-row .check { flex-direction: row; align-items: center; height: 38px; }
+.platform input[type=checkbox] { appearance: auto; accent-color: var(--green); margin: 0; width: 17px; height: 17px; }
+.platform select, .platform input:not([type=checkbox]):placeholder-shown, .platform .filters input { background-color: white; border: 1px solid #d3dede; }
+.platform .filters input { border-radius: 7px; padding: 7px 10px; }
+.platform .states { align-items: flex-start; margin: 20px 0; }
+.states label { max-width: 144px; }
+.states > button { margin-top: 24px; }
+.platform .rule { background: #f5f9f8; border: 1px solid var(--line); margin: 15px 0; padding: 16px; border-radius: 12px; }
+.rule .row-line, .design-panel > .link { margin-top: 14px; }
+.platform .grid, .platform .filters { margin: 18px 0; }
+.platform dialog { width: min(540px,94vw); max-width: 94vw; max-height: 90vh; }
+.platform dialog.wide { width: min(800px,94vw); }
+.platform dialog .row-line { margin-bottom: 10px; }
+.platform td details { padding-top: 0; min-width: 135px; }
+.platform dialog .grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.platform .filters select { max-width: 160px; }
+.platform .filters input { flex: 1; min-width: 100px; }
+.platform .filters dialog input[type=checkbox] { flex: none; min-width: 0; }
+.platform .row-line label.check { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.platform .runtime .rule form input { min-width: 0; }
+.platform .table-wrap { overflow-x: auto; }
+.platform table { table-layout: auto; }
+.platform th, .platform td { min-width: 110px; max-width: 360px; white-space: pre-wrap; }
+.platform th:last-child, .platform td:last-child { min-width: 235px; width: auto; }
+.platform td:last-child { font-weight: 400; }
+.platform .empty { text-align: center; color: var(--muted); padding: 42px 10px; }
+.platform details { padding-top: 18px; }
+.platform summary { cursor: pointer; color: var(--green); }
+.member-list { max-height: 240px; overflow: auto; }
+.platform .inbox { margin-top: 12px; max-height: 280px; overflow: auto; padding: 8px 16px; }
+.platform .inbox button { width: 100%; border: 0; justify-content: flex-start; align-items: center; text-align: left; }
+.platform .inbox small { margin-left: auto; }
+.platform .approval-step { margin: 12px 0; padding: 0 14px 8px; border-left: 3px solid #9bc8be; background: white; }
+@media(max-width: 850px) {
+  .builder, .gallery { grid-template-columns: minmax(0,1fr); }
+  .flow { display: none; }
+  .platform .hero { padding: 25px; }
+  .platform .heading .actions { margin-left: 0; }
+}
+@media(max-width: 570px) {
+  .platform .runtime button { min-height: 40px; }
+  .platform .runtime .rule form label { flex-basis: 100%; }
+  .platform .runtime thead { display: none; }
+  .platform .runtime table, .platform .runtime tbody, .platform .runtime tr, .platform .runtime td { display: block; }
+  .platform .runtime tr { border: 1px solid var(--line); padding: 12px; margin-top: 12px; border-radius: 10px; }
+  .platform .runtime td { min-width: 0; max-width: none; border: 0; padding: 5px 0; }
+  .platform .runtime td[data-label]::before { display: block; content: attr(data-label); font-size: 12px; color: var(--muted); }
+  .platform .runtime td:last-child { min-width: 0; padding-top: 12px; }
+  .platform .field-row { grid-template-columns: minmax(0,1fr) auto; }
+  .platform .field-row > label:not(.check) { grid-column: 1/-1; }
+  .platform dialog .grid { grid-template-columns: minmax(0,1fr); }
+  .platform .bar .actions { gap: 6px; }
+  .platform .bar .actions span { display: none; }
+  .platform .filters select { max-width: 105px; }
+}

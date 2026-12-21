@@ -1,0 +1,282 @@
+package com.newform.studio.platform;
+
+import com.newform.studio.platform.Definition.Action;
+import com.newform.studio.platform.Definition.Module;
+import com.newform.studio.platform.Platform.User;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import static com.newform.studio.platform.Definition.require;
+
+final class ReleaseReview {
+    record Case(String title, int steps, List<String> differences) {}
+    record Report(UUID id, int active, int waiting, List<String> changes, List<Case> cases, String signer, Signoff signoff) {}
+    record Approval(UUID id, String reason, boolean acceptDifferences) {}
+    record Request(String reason) {}
+    record Signoff(String reason, Boolean approved, String note, String decidedAt) {}
+    record Assignment(String application, String author, String reason, String expires, Report report) {}
+    record Verdict(Boolean approved, String note) {}
+
+    private final Platform platform;
+    private final Scenarios scenarios;
+
+    ReleaseReview(Platform platform, Scenarios scenarios) {
+        this.platform = platform;
+        this.scenarios = scenarios;
+    }
+
+    Report prepare(User user, Platform.Save candidate) {
+        user.requireAdmin();
+        var definition = candidate.definition();
+        require(definition != null, "缺少发布定义");
+        definition.validate();
+        definition.requireResolved();
+        int active = 0;
+        int waiting = 0;
+        Definition previous = null;
+        var cases = new ArrayList<Case>();
+        if (candidate.id() == null) {
+            require(candidate.revision() == 0 && candidate.conversion() == null, "新应用不能指定旧版本或迁移");
+        } else {
+            var current = platform.db.fetchOne("""
+                    select active, (select count(*) from nf_approval where app_id=a.id and outcome is null)
+                    from nf_app a where id=? and revision=?
+                    """, candidate.id(), candidate.revision());
+            require(current != null, "草稿已变化，请重新打开应用");
+            active = current.get(0, int.class);
+            waiting = current.get(1, int.class);
+            if (active > 0) {
+                previous = platform.release(platform.db, candidate.id(), active);
+                if (candidate.conversion() == null) definition.checkUpgrade(previous);
+                else Conversion.target(previous, definition);
+                Claims.checkBindings(platform.db, candidate.id(), definition);
+            } else require(candidate.conversion() == null, "未发布的应用不能迁移");
+            for (var row : platform.db.fetch("select title,scenario from nf_scenario where app_id=? order by recorded_at", candidate.id())) {
+                var scenario = platform.mapper.readValue(row.get(1).toString(), Scenarios.Scenario.class);
+                cases.add(new Case(row.get(0, String.class), scenario.steps().size(), scenarios.differences(user, definition, scenario)));
+            }
+        }
+        String signer = previous != null && !previous.releaseReviewer().isEmpty()
+                ? previous.releaseReviewer() : definition.releaseReviewer();
+        for (var login : List.of(signer, definition.releaseReviewer()).stream().distinct().toList()) {
+            if (!login.isEmpty()) require(platform.db.fetchOne(
+                    "select id from nf_user where login=? and id<>?", login, user.id()) != null,
+                    "发布复核人须为其他已存在的成员，请核对账号：" + login);
+        }
+        var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases, signer, null);
+        platform.db.execute("insert into nf_release_review(id,reviewer,candidate,report) values(?,?,?::jsonb,?::jsonb)",
+                report.id, user.id(), platform.mapper.writeValueAsString(candidate), platform.mapper.writeValueAsString(report));
+        return report;
+    }
+
+    private static String reason(String input) {
+        require(input != null && !input.isBlank() && input.length() <= 500, "请填写发布原因，最多 500 字");
+        return input.strip();
+    }
+
+    Signoff request(User user, UUID id, Request request) {
+        user.requireAdmin();
+        var reason = reason(request.reason);
+        int count = platform.db.execute("""
+                update nf_release_review r set signer=u.id, request_reason=? from nf_user u
+                where r.id=? and r.reviewer=? and r.signer is null and r.expires_at>clock_timestamp()
+                  and u.login=r.report->>'signer' and u.id<>r.reviewer
+                """, reason, id, user.id());
+        require(count == 1, "无法发起复核，请检查复核人、审阅有效期和提交状态");
+        return new Signoff(reason, null, null, null);
+    }
+
+    List<Assignment> assignments(User user) {
+        return platform.db.fetch("""
+                select r.candidate->'definition'->>'name',u.login,r.request_reason,r.expires_at::text,r.report
+                from nf_release_review r join nf_user u on u.id=r.reviewer
+                where r.signer=? and r.approved is null and r.expires_at>clock_timestamp() order by r.expires_at
+                """, user.id()).map(r -> new Assignment(r.get(0, String.class), r.get(1, String.class),
+                r.get(2, String.class), r.get(3, String.class), platform.mapper.readValue(r.get(4).toString(), Report.class)));
+    }
+
+    void decide(User user, UUID id, Verdict verdict) {
+        require(verdict.approved != null && verdict.note != null && !verdict.note.isBlank() && verdict.note.length() <= 500,
+                "请选择复核结果并填写复核意见，最多 500 字");
+        int count = platform.db.execute("""
+                update nf_release_review set approved=?,signoff_note=?,decided_at=clock_timestamp()
+                where id=? and signer=? and reviewer<>? and approved is null and expires_at>clock_timestamp()
+                """, verdict.approved, verdict.note.strip(), id, user.id(), user.id());
+        require(count == 1, "复核已过期、已处理或不属于当前成员");
+    }
+
+    Signoff status(User user, UUID id) {
+        user.requireAdmin();
+        var row = platform.db.fetchOne("""
+                select request_reason,approved,signoff_note,decided_at::text from nf_release_review
+                where id=? and reviewer=? and signer is not null and expires_at>clock_timestamp()
+                """, id, user.id());
+        require(row != null, "未发起复核或审阅已失效，请重新审阅");
+        return row.into(Signoff.class);
+    }
+
+    void cancel(User user, UUID id) {
+        user.requireAdmin();
+        platform.db.execute("delete from nf_release_review where id=? and reviewer=?", id, user.id());
+    }
+
+    Platform.App approve(User user, Approval approval) {
+        user.requireAdmin();
+        var reason = reason(approval.reason);
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var row = tx.fetchOne("""
+                    delete from nf_release_review where id=? and reviewer=? and expires_at>clock_timestamp()
+                    returning candidate,report,request_reason,approved,signoff_note,decided_at::text
+                    """, approval.id, user.id());
+            require(row != null, "审阅已过期、已使用或不属于当前用户，请重新审阅");
+            var input = platform.mapper.readValue(row.get(0).toString(), Platform.Save.class);
+            var report = platform.mapper.readValue(row.get(1).toString(), Report.class);
+            if (report.signer != null && !report.signer.isEmpty()) {
+                require(Boolean.TRUE.equals(row.get(3, Boolean.class)), "未取得指定成员的复核同意");
+                require(reason.equals(row.get(2, String.class)), "发布原因与复核时不一致，请重新审阅");
+                var signature = new Signoff(reason, true, row.get(4, String.class), row.get(5, String.class));
+                report = new Report(report.id, report.active, report.waiting, report.changes, report.cases, report.signer, signature);
+            }
+            require(approval.acceptDifferences || report.cases.stream().allMatch(test -> test.differences.isEmpty()),
+                    "存在回放差异，请确认后再发布");
+            if (input.id() != null) {
+                require(tx.fetchOne("select id from nf_app where id=? and active=? and revision=? for update",
+                        input.id(), report.active, input.revision()) != null, "审阅后草稿已变化，请重新打开应用");
+                var counts = tx.fetchSingle("""
+                        select (select count(*) from nf_scenario where app_id=?),
+                               (select count(*) from nf_approval where app_id=? and outcome is null)
+                        """, input.id(), input.id());
+                require(counts.get(0, int.class) == report.cases.size() && counts.get(1, int.class) == report.waiting,
+                        "审阅后案例或在途数量已变化，请重新审阅");
+            }
+            return new Platform(tx, platform.mapper).save(user, input, true, reason, report);
+        });
+    }
+
+    private static String role(String role) {
+        return role.isEmpty() ? "仅管理员" : role.equals("*") ? "全部成员" : role;
+    }
+
+    private static String access(Module m) {
+        String scope = switch (m.scope()) {
+            case OWN -> "本人";
+            case DEPARTMENT -> "本部门";
+            case ALL -> "全部记录";
+        };
+        return "查看：" + role(m.readRole()) + "，填报：" + role(m.writeRole()) + "，范围：" + scope;
+    }
+
+    private static String condition(Module m, Definition.Rule rule) {
+        return rule == null ? "" : "，" + m.field(rule.field()).label() + switch (rule.op()) {
+            case EQ -> "等于";
+            case NE -> "不等于";
+            case GT -> "大于";
+            case GE -> "不小于";
+            case LT -> "小于";
+            case LE -> "不大于";
+        } + rule.value();
+    }
+
+    private static String describe(Module m, Action action) {
+        String description = role(action.role()) + "：" + action.from() + " → " + action.to() + condition(m, action.when())
+                + (action.aiExposed() ? "，开放办理助手" : "");
+        var approval = action.approval();
+        if (approval != null) {
+            for (var step : approval.steps()) {
+                description += " → " + role(step.role()) + (step.all() ? "会签" : "或签") + condition(m, step.when());
+            }
+            description += " → " + approval.approved() + (approval.partial() ? "，允许部分核准" : "");
+        }
+        if (action.move() != null) {
+            var move = action.move();
+            description += "，" + move.from() + " → " + move.to() + (move.partial() ? "（可分批）" : "（全额）");
+        }
+        for (var t : action.transitions()) {
+            description += "，" + m.field(t.field()).label() + "：" + t.from() + " → " + t.to();
+        }
+        return description;
+    }
+
+    private static List<String> changes(Definition previous, Definition next) {
+        var changes = new ArrayList<String>();
+        String oldReviewer = previous == null ? "" : previous.releaseReviewer();
+        if (!oldReviewer.equals(next.releaseReviewer())) {
+            changes.add("发布复核人：" + (oldReviewer.isEmpty() ? "未设置" : oldReviewer) + " → "
+                    + (next.releaseReviewer().isEmpty() ? "取消复核" : next.releaseReviewer()));
+        }
+        if (previous != null) {
+            if (!previous.name().equals(next.name())) changes.add("应用改名：" + previous.name() + " → " + next.name());
+            if (!previous.source().equals(next.source())) changes.add("需求原文有变化");
+            for (var d : previous.decisions()) {
+                if (!next.decisions().contains(d)) changes.add("原确认已移除或修改：" + decision(previous, d));
+            }
+        }
+        for (var d : next.decisions()) {
+            if (previous == null || !previous.decisions().contains(d)) changes.add("确认结论：" + decision(next, d));
+        }
+        if (!next.reports().equals(previous == null ? List.of() : previous.reports())) changes.add("报表配置变化，现有 " + next.reports().size() + " 张");
+        for (var m : next.modules()) {
+            var old = previous == null ? null : previous.modules().stream().filter(x -> x.id().equals(m.id())).findFirst().orElse(null);
+            if (m.equals(old)) continue;
+            String prefix = m.name() + " · ";
+            if (old == null) changes.add(prefix + "新增模块，" + m.fields().size() + " 个字段");
+            else if (!m.name().equals(old.name())) changes.add(prefix + "原模块名：" + old.name());
+            if (old == null && m.pattern() != null) {
+                var pattern = m.pattern();
+                String title = switch (pattern.kind()) {
+                    case APPROVAL -> "逐级审批";
+                    case RESERVATION -> "额度审批";
+                    case POOL -> "共享领取";
+                    case ALLOCATION -> "跨单分配";
+                    case CUSTODY -> "借出归还，" + (pattern.inspection() ? "归还待检" : "直接回库")
+                            + (pattern.purchase() ? "，允许转购" : "，不允许转购");
+                };
+                changes.add(prefix + "绑定业务模式 v" + pattern.version() + "：" + title);
+            }
+            if (old == null || !access(m).equals(access(old))) changes.add(prefix + (old == null ? "" : access(old) + " → ") + access(m));
+            for (var f : m.fields()) {
+                var before = old == null ? null : old.fields().stream().filter(x -> x.id().equals(f.id())).findFirst().orElse(null);
+                String item = prefix + f.label() + "：";
+                if (before == null && old != null) changes.add(item + "新增字段");
+                if (before != null && !f.equals(before)) {
+                    if (!before.label().equals(f.label())) changes.add(item + "原名称为“" + before.label() + "”");
+                    if (before.type() != f.type()) changes.add(item + "文本转数字，需要迁移和对账");
+                    if (!Objects.equals(before.decision(), f.decision())) changes.add(item + "判断表规则有变化");
+                    if (!before.options().equals(f.options())) changes.add(item + "选项或维度状态有变化");
+                }
+                String from = before == null ? "" : before.visibleRole();
+                if (!from.equals(f.visibleRole())) changes.add(item + "可见岗位 " + (from.isEmpty() ? "继承" : role(from))
+                        + " → " + (f.visibleRole().isEmpty() ? "继承" : role(f.visibleRole())));
+                if (before == null && f.snapshot() != null) changes.add(item + "首次“" + f.snapshot().action() + "”时锁定");
+            }
+            if (old != null) {
+                for (var a : old.actions()) {
+                    if (m.actions().stream().noneMatch(x -> x.name().equals(a.name()))) changes.add(prefix + "移除动作：" + a.name());
+                }
+            }
+            for (var a : m.actions()) {
+                var before = old == null ? null : old.actions().stream().filter(x -> x.name().equals(a.name())).findFirst().orElse(null);
+                if (a.equals(before)) continue;
+                changes.add(prefix + a.name() + "：" + (before == null ? "新增 " : describe(old, before) + " 改为 ") + describe(m, a));
+            }
+            if (!Objects.equals(old == null ? null : old.reminder(), m.reminder())) changes.add(prefix + "待办口径变化，存量待办将按新规则显示");
+            if (!Objects.equals(old == null ? null : old.claim(), m.claim())) changes.add(prefix + "领取或回收规则变化，请核对岗位与期限");
+            if (!Objects.equals(old == null ? null : old.ledger(), m.ledger())) changes.add(prefix + "分账或盘点权限变化");
+            if (old == null && m.allocation() != null) changes.add(prefix + "新增跨单分配");
+            if (!m.layouts().equals(old == null ? List.of() : old.layouts())) {
+                changes.add(prefix + "列表布局变化，现有 " + m.layouts().size() + " 份，不改变字段授权");
+            }
+        }
+        return changes;
+    }
+
+    private static String decision(Definition definition, Definition.Decision item) {
+        return (item.module() == null ? "应用" : definition.module(item.module()).name()) + " · "
+                + item.question() + " → " + item.answer()
+                + (item.evidence() == null ? "" : "（依据：「" + item.evidence() + "」）");
+    }
+}
