@@ -1,8 +1,8 @@
-export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'FILE' | 'DECISION'
+export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'FILE' | 'DECISION' | 'STATE'
 export const formats = { PDF: '.pdf', PNG: '.png', JPEG: '.jpg,.jpeg', TXT: '.txt' }
 export const kinds: Record<Kind, string> = {
   TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果', FILE: '附件',
-  DECISION: '判断表结果',
+  DECISION: '判断表结果', STATE: '受控状态',
 }
 export const arithmetic = { ADD: '加', SUBTRACT: '减', MULTIPLY: '乘', DIVIDE: '除以' }
 export const operators = { EQ: '等于', NE: '不等于', GT: '大于', GE: '不小于', LT: '小于', LE: '不大于' }
@@ -23,10 +23,14 @@ export interface AllocationSide { reference: string; total: string; match: strin
 export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string }
 export interface Move { from: string; to: string; partial: boolean }
 export interface Step { role: string; all: boolean; when: Rule | null }
+export interface WorkCalendar {
+  firstYear: number; lastYear: number; weekdays: number[]; holidays: string[]; extraDays: string[]; offset: number
+}
 export interface Action {
   name: string; from: string; to: string; role: string
   when: Rule | null
   move?: Move | null
+  transitions?: { field: string; from: string; to: string }[]
   approval?: { approved: string; steps: Step[] } | null
 }
 export interface Module {
@@ -34,13 +38,23 @@ export interface Module {
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
   allocation?: Allocation | null
-  reminder?: { date: string; state: string } | null
+  reminder?: { date: string; state: string; calendar?: WorkCalendar | null } | null
   claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
 }
 export interface Definition {
   bdl: 1; name: string; modules: Module[]
   source?: string; decisions?: { question: string; answer: string }[]
+  reports?: Report[]
 }
+export const measures = { COUNT: '记录数', SUM: '合计', AVG: '平均值', MIN: '最小值', MAX: '最大值', DISTINCT: '去重计数' }
+export interface Metric {
+  name: string; module: string | null; measure: keyof typeof measures | null; value: string | null
+  group: string | null; date: string | null; state: string | null; unit: string | null
+}
+export interface Report {
+  id: string; name: string; dimension: string | null; monthly: boolean; metrics: Metric[]; ratio: string | null
+}
+export interface ReportGroup { key: string | null; month: string | null }
 export interface Application { id: string | null; revision: number; active: number; definition: Definition; blockedCreates?: string[] }
 export interface Version { version: number; publisher: string; publishedAt: string; waiting: number; definition: Definition }
 export interface User { id: string; login: string; department: string; role: string; admin: boolean }
@@ -67,7 +81,7 @@ export function field(label = '', type: Kind = 'TEXT', required = false, id = ke
 export function moduleOf(name = '', fields = [field('名称', 'TEXT', true)], id = key()): Module {
   return { name, id, fields, states: ['已登记'], actions: [], readRole: '', writeRole: '', scope: 'OWN' }
 }
-function key() {
+export function key() {
   return 'k' + crypto.randomUUID().replaceAll('-', '').slice(0, 16)
 }
 export function fresh(definition?: Definition): Application {
@@ -100,7 +114,8 @@ export function explain(module: Module, action: Action) {
       ? `同时从「${ledger.accounts[0]}」冻结申请量至「${ledger.accounts[1]}」，全部通过后转至「${ledger.accounts[2]}」，退回或撤回时释放。` : ''
     return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。${reservation}`
   }
-  return `${start}，转为「${action.to}」。`
+  const changes = action.transitions?.map(t => `${module.fields.find(f=>f.id===t.field)?.label || '未选择维度'}：${t.from} → ${t.to}`)
+  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}。`
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {

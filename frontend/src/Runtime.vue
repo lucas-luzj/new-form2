@@ -2,6 +2,8 @@
 import { computed, ref, onMounted } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
+import Reports from './Reports.vue'
+import type { Metric, ReportGroup } from './platform'
 import { api, can, condition, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
@@ -13,6 +15,24 @@ const rows = ref<Row[]>([])
 const related = ref<Record<string, Row[]>>({})
 const search = ref('')
 const status = ref('')
+const drill = ref<{ metric: Metric; group: ReportGroup }>()
+function matchesGroup(row: Row) {
+  if (!drill.value) return true
+  const { metric, group } = drill.value
+  return (!metric.state || metric.state===row.state)
+    && (!metric.group || (row.values[metric.group] ?? null)===group.key)
+    && (!metric.date || (row.values[metric.date]?.slice(0,7) ?? null)===group.month)
+}
+function openSource(metric: Metric, group: ReportGroup) {
+  const source = modules.find(m=>m.id===metric.module)
+  if (!source) return
+  mod.value = source
+  drill.value = { metric, group }
+  search.value = status.value = ''
+  assigned.value = false
+  focused.value = undefined
+  refresh()
+}
 const busy = ref(false)
 const error = ref('')
 const form = ref<HTMLDialogElement>()
@@ -27,7 +47,7 @@ const details = ref<Details>({})
 const uploads = ref<Record<string, File[]>>({})
 const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
-const regular = computed(() => mod.value.fields.filter(f => !['DETAIL','FORMULA','FILE','DECISION'].includes(f.type)))
+const regular = computed(() => mod.value.fields.filter(f => !['DETAIL','FORMULA','FILE','DECISION','STATE'].includes(f.type)))
 const decisions = computed(() => mod.value.fields.filter(f => f.decision))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
@@ -37,7 +57,7 @@ const prefix = props.sandbox ? `rehearsals/${props.sandbox}/${props.user.id}/` :
 const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
 const visible = computed(() => rows.value.filter(row =>
-  (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned) && (!status.value || row.state === status.value) && mod.value.fields.some(f =>
+  matchesGroup(row) && (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned) && (!status.value || row.state === status.value) && mod.value.fields.some(f =>
     display(f, row).toLowerCase().includes(search.value.trim().toLowerCase()))))
 
 function caption(id: string, row: Row) {
@@ -76,7 +96,7 @@ function edit(row?: Row) {
   uploads.value = {}
   editing.value = row
   values.value = { ...row?.values }
-  for (const f of mod.value.fields) if (f.formula || f.decision) delete values.value[f.id]
+  for (const f of mod.value.fields) if (f.formula || f.decision || f.type==='STATE') delete values.value[f.id]
   details.value = {}
   for (const f of lines.value) {
     delete values.value[f.id]
@@ -172,8 +192,12 @@ async function showHistory(row: Row) {
   </div>
   <fieldset :disabled="busy" class="card runtime">
     <div class="tabs">
-      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; search=''; status=''; assigned=false; focused=undefined; refresh()">{{ m.name }}</button>
+      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; search=''; status=''; assigned=false; focused=undefined; drill=undefined; refresh()">{{ m.name }}</button>
+      <Reports :app="app" :prefix="prefix" @drill="openSource" />
     </div>
+    <p v-if="drill" class="notice">报表来源：{{ drill.metric.name }} · {{ drill.group.month }} {{ drill.group.key }} {{ drill.metric.state }}
+      <button class="link" @click="drill=undefined">清除报表筛选</button>
+    </p>
     <div class="filters">
       <input v-model="search" placeholder="搜索记录" aria-label="搜索记录">
       <select v-model="status" aria-label="筛选状态">

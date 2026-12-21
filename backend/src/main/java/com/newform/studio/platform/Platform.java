@@ -198,9 +198,14 @@ class Platform {
                 if (field.target() != null || field.formula() != null || field.decision() != null || field.type() == Definition.Kind.FILE
                         || field.type() == Definition.Kind.DETAIL && field.total() == null) continue;
                 var input = trial.values.get(field.id());
+                if (field.type() == Definition.Kind.STATE && (input == null || input.isBlank())) input = field.options().getFirst();
                 if (field.parse(input) != null) values.put(field.id(), input);
             }
             module.compute(values);
+            var reminder = module.reminder();
+            if (reminder != null && reminder.state().equals(trial.state) && values.containsKey(reminder.date())) {
+                lines.add("待办截止：" + reminder.due(java.time.LocalDate.parse(values.get(reminder.date()))));
+            }
             for (var field : module.fields()) {
                 if ((field.formula() != null || field.decision() != null) && values.containsKey(field.id()))
                     lines.add(field.label() + "：" + values.get(field.id()));
@@ -209,6 +214,9 @@ class Platform {
             if (available.isEmpty()) lines.add("没有可用动作");
             for (var action : available) {
                 String effect = action.to();
+                for (var change : action.transitions()) {
+                    effect += "，" + module.field(change.field()).label() + "：" + change.from() + " → " + change.to();
+                }
                 if (action.approval() != null) {
                     var route = action.approval().steps().stream()
                             .filter(s -> s.when() == null || s.when().matches(module, values))

@@ -4,6 +4,8 @@ import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-p
 import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type Sandbox, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
+import CalendarEditor from './CalendarEditor.vue'
+import ReportEditor from './ReportEditor.vue'
 import Rehearsal from './Rehearsal.vue'
 import Trial from './Trial.vue'
 
@@ -12,6 +14,8 @@ const emit = defineEmits<{ close: []; saved: [app: Application, publish: boolean
 const app = ref<Application>(JSON.parse(JSON.stringify(props.initial)))
 const index = ref(0)
 const mod = computed(() => app.value.definition.modules[index.value])
+const dimensions = computed(() => mod.value.fields.filter(f => f.type === 'STATE'))
+const optionsOf = (id: string) => dimensions.value.find(f => f.id===id)?.options ?? []
 const tab = ref('字段')
 const message = ref('')
 const busy = ref(false)
@@ -129,11 +133,14 @@ function changeType(f: Field) {
   f.file = f.type === 'FILE' ? { accept: ['PDF', 'PNG', 'JPEG', 'TXT'], maxSizeKB: 2048, multiple: false } : null
   f.decision = f.type === 'DECISION'
     ? { hit: 'FIRST', fallback: '', rows: [{ conditions: [{field:'',op:'EQ',value:''}], result:'' }] } : null
-  if (f.formula || f.decision) f.required = false
+  if (f.formula || f.decision || f.type==='STATE') f.required = false
 }
 function renameState(i: number, value: string) {
   const old = mod.value.states[i]
   if (mod.value.reminder?.state === old) mod.value.reminder.state = value
+  for (const report of app.value.definition.reports ?? []) {
+    for (const metric of report.metrics) if (metric.module===mod.value.id && metric.state===old) metric.state = value
+  }
   for (const action of mod.value.actions) {
     if (action.from === old) action.from = value
     if (action.to === old) action.to = value
@@ -143,9 +150,9 @@ function renameState(i: number, value: string) {
 }
 function addAction() {
   const states = mod.value.states
-  if (states.length === 1) states.push('已完成')
+  if (states.length === 1 && (!dimensions.value.length || mod.value.ledger || mod.value.allocation)) states.push('已完成')
   const accounts = mod.value.ledger?.reservation ? null : mod.value.ledger?.accounts
-  mod.value.actions.push({ name: '', from: states[0], to: states[1], role: '', when: null,
+  mod.value.actions.push({ name: '', from: states[0], to: states[1] ?? states[0], role: '', when: null,
     move: accounts ? { from: accounts[0], to: accounts[1], partial: false } : null })
 }
 async function reviewConversion() {
@@ -212,7 +219,7 @@ async function save(publish: boolean, migrate = false) {
         <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />移除模块</button>
       </div>
       <div class="examples">
-        <button v-for="v in ['字段','状态与动作','岗位权限','待办与领取','分账','跨单分配','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
+        <button v-for="v in ['字段','状态与动作','岗位权限','待办与领取','分账','跨单分配','报表','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
       </div>
       <template v-if="tab === '字段'">
         <p>每个字段都是表单中的一项，也会显示为列表的一列。</p>
@@ -221,9 +228,9 @@ async function save(publish: boolean, migrate = false) {
           <label>类型<select v-model="f.type" @change="changeType(f)">
             <option v-for="(label,type) in kinds" :key="type" :value="type">{{ label }}</option>
           </select></label>
-          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision)" v-model="f.required">必填</label>
+          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision || f.type==='STATE')" v-model="f.required">必填</label>
           <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="mod.fields.splice(i,1)"><Delete /></button>
-          <label v-if="f.type === 'CHOICE'" class="full">选项，用逗号隔开
+          <label v-if="f.type === 'CHOICE' || f.type === 'STATE'" class="full">{{ f.type==='STATE' ? '维度状态，用逗号隔开，首项为初始值。请在「状态与动作」中配置流转。' : '选项，用逗号隔开' }}
             <input :value="f.options.join('，')" @change="f.options=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
           </label>
           <label v-if="f.type === 'REFERENCE'" class="full">关联到
@@ -284,6 +291,17 @@ async function save(publish: boolean, migrate = false) {
             <label>转为<select v-model="a.to"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
           </div>
           <RuleEditor v-model="a.when" :fields="mod.fields" />
+          <div v-for="(t,n) in a.transitions" :key="n" class="row-line">
+            <label>状态维度<select v-model="t.field" @change="t.from=optionsOf(t.field)[0]; t.to=optionsOf(t.field)[1]">
+              <option v-for="d in dimensions" :key="d.id" :value="d.id">{{ d.label }}</option>
+            </select></label>
+            <label>维度起点<select v-model="t.from"><option v-for="s in optionsOf(t.field)" :key="s">{{ s }}</option></select></label>
+            <label>维度终点<select v-model="t.to"><option v-for="s in optionsOf(t.field)" :key="s">{{ s }}</option></select></label>
+            <button class="link" @click="a.transitions?.splice(n,1)">移除维度变更</button>
+          </div>
+          <button v-if="dimensions.length && !mod.ledger && !mod.allocation && !a.approval" class="link"
+            :disabled="a.transitions?.length===dimensions.length"
+            @click="(a.transitions ??= []).push({field:dimensions[0].id,from:dimensions[0].options[0],to:dimensions[0].options[1]})">+ 变更受控状态</button>
           <div v-if="a.move && mod.ledger" class="row-line">
             <label>来源账户<select v-model="a.move.from"><option v-for="s in mod.ledger.accounts" :key="s">{{ s }}</option></select></label>
             <label>去向账户<select v-model="a.move.to"><option v-for="s in mod.ledger.accounts" :key="s">{{ s }}</option></select></label>
@@ -303,12 +321,13 @@ async function save(publish: boolean, migrate = false) {
             <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null})">+ 添加审批节点</button>
           </div>
           <div class="row-line">
-            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
             <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
           <p>{{ explain(mod,a) }}</p>
         </div>
         <button class="link" :disabled="!!(mod.allocation || mod.ledger?.reservation) && !!mod.actions.length" @click="addAction"><Plus />添加动作</button>
       </template>
+      <ReportEditor v-else-if="tab==='报表'" :definition="app.definition" />
       <template v-else-if="tab==='需求与确认'">
         <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
         <label>原始需求<textarea v-model="app.definition.source" maxlength="4000" rows="5"></textarea></label>
@@ -327,6 +346,7 @@ async function save(publish: boolean, migrate = false) {
           <label>截止日期<select v-model="mod.reminder.date"><option v-for="f in dates" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
           <label>待办状态<select v-model="mod.reminder.state"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
         </div>
+        <CalendarEditor v-if="mod.reminder" v-model="mod.reminder.calendar" />
         <h3>共享池领取</h3>
         <p>面向本部门或全部记录。领取后只有持有人和管理员可以办理；退回共享池后释放名额。</p>
         <button :disabled="!!mod.ledger || !!mod.allocation || mod.actions.some(a=>a.approval)" @click="mod.claim=mod.claim?null:{role:mod.writeRole,limit:200}">{{ mod.claim ? '关闭领取' : '启用领取' }}</button>

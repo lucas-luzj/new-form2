@@ -12,8 +12,10 @@ import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.sql.DriverManager;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
@@ -121,10 +123,92 @@ class PlatformTest {
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
                 verifyDecisions(store, runtime, admin, worker);
                 verifyConversion(store, runtime, admin, worker);
+                verifyDimensionsAndDeadlines(store, runtime, admin, worker, other);
+                verifyReports(store, runtime, admin, worker, other);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
             }
         }
+    }
+
+    private void verifyReports(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var region = new Field("area", "地区", Kind.TEXT, false, List.of(), null);
+        var day = new Field("day", "业务日期", Kind.DATE, false, List.of(), null);
+        var sales = new Module("sales", "销售", List.of(region, day, new Field("income", "收入", Kind.NUMBER, true, List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.DEPARTMENT);
+        var budget = new Module("budget", "目标", List.of(region, day,
+                new Field("target", "目标金额", Kind.NUMBER, false, List.of(), null, worker.role(), List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var actual = new Report.Metric("实际", "sales", Report.Measure.SUM, "income", "area", "day", "登记", "元");
+        var target = new Report.Metric("目标", "budget", Report.Measure.SUM, "target", "area", "day", null, "元");
+        var report = new Report("regional", "分区业绩", "地区", true, List.of(actual, target), "完成率");
+        var totals = new Report("totals", "总体", null, false, List.of(
+                new Report.Metric("总数", "sales", Report.Measure.COUNT, null, null, null, null, "条"),
+                new Report.Metric("地区数", "sales", Report.Measure.DISTINCT, "area", null, null, null, "个"),
+                new Report.Metric("平均", "sales", Report.Measure.AVG, "income", null, null, null, "元")), null);
+        var hidden = new Report("targets", "内部目标", "地区", true, List.of(target), null);
+        var definition = new Definition(1, "业绩分析", List.of(sales, budget), "", List.of(), List.of(report, totals, hidden));
+        var app = store.save(admin, new Save(null, 0, definition), true).id();
+        for (var amount : List.of("20.1", "30.2")) {
+            runtime.execute(worker, app, "sales", create(Map.of("area","A","day","2026-12-05","income",amount)));
+        }
+        runtime.execute(other, app, "sales", create(Map.of("area","A","day","2026-12-01","income","123")));
+        runtime.execute(worker, app, "sales", create(Map.of("area","B","day","2026-12-02","income","0")));
+        runtime.execute(worker, app, "sales", create(Map.of("income","4")));
+        runtime.execute(worker, app, "budget", create(Map.of("area","A","day","2026-12-01","target","100")));
+        runtime.execute(worker, app, "budget", create(Map.of("area","B","day","2026-12-01","target","0")));
+        runtime.execute(worker, app, "budget", create(Map.of("area","A","day","2027-01-01","target","12")));
+        assertThat(runtime.report(worker, app, "regional", 1)).containsExactly(
+                new Report.Row(new Report.Group("2026-12","A"), List.of("50.3","100","50.30%")),
+                new Report.Row(new Report.Group("2026-12","B"), List.of("0","0","无法计算")),
+                new Report.Row(new Report.Group("2027-01","A"), List.of("无数据","12","无数据")),
+                new Report.Row(new Report.Group(null,null), List.of("4","无数据","无数据")));
+        assertThat(runtime.report(other, app, "regional", 1)).containsExactly(
+                new Report.Row(new Report.Group("2026-12","A"), List.of("123","无权查看","无权查看")));
+        assertThat(runtime.report(worker, app, "totals", 1).getFirst().cells()).containsExactly("4","2","13.575");
+        assertThatThrownBy(() -> runtime.report(other, app, "targets", 1)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.report(worker, app, "regional", 2)).isInstanceOf(ResponseStatusException.class);
+    }
+
+    private void verifyDimensionsAndDeadlines(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var friday = LocalDate.of(2027, 3, 5);
+        var calendar = new WorkCalendar(2027, 2027, Set.of(1,2,3,4,5), Set.of(friday.plusDays(3)), Set.of(friday.plusDays(1)), 2);
+        var date = new Field("day", "起算日", Kind.DATE, true, List.of(), null);
+        var base = new Module("job", "订单", List.of(date), List.of("有效"), List.of(), "*", "*", Scope.ALL);
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "交付", List.of(base))), true).id();
+        var old = runtime.execute(worker, id, "job", create(Map.of("day", friday.toString())));
+        var ship = new Field("ship", "发货", Kind.STATE, false, List.of("待发", "已发"), null);
+        var bill = new Field("bill", "开票", Kind.STATE, false, List.of("待开", "已开"), null, worker.role(), List.of(), null);
+        var send = new Transition("ship", "待发", "已发");
+        var issue = new Transition("bill", "待开", "已开");
+        var module = new Module("job", "订单", List.of(date, ship, bill), base.states(), List.of(
+                new Action("发货", "有效", "有效", "*", null, null, null, List.of(send)),
+                new Action("开票", "有效", "有效", "*", null, null, null, List.of(issue)),
+                new Action("一并办理", "有效", "有效", "*", null, null, null, List.of(send, issue))),
+                "*", "*", Scope.ALL, null, new Reminder("day", "有效", calendar), null);
+        var definition = new Definition(1, "交付", List.of(module));
+        store.save(admin, new Save(id, 1, definition), true);
+        var visible = runtime.list(other, id, "job", 2).getFirst();
+        assertThat(visible.values()).containsEntry("ship", "待发").doesNotContainKey("bill");
+        assertThat(visible.actions()).containsExactly("发货");
+        assertThat(runtime.inbox(worker)).filteredOn(t -> t.app().equals(id)).extracting(Records.Todo::due)
+                .containsExactly(friday.plusDays(4));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                old.id(), 1, Map.of("day", "2027-12-31"), null))).hasMessageContaining("未维护");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                old.id(), 1, Map.of("ship", "已发"), null))).hasMessageContaining("受控状态");
+        var sent = runtime.execute(other, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION, old.id(), 1, Map.of(), "发货"));
+        assertThat(sent.state()).isEqualTo("有效");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION,
+                old.id(), 2, Map.of(), "一并办理"))).isInstanceOf(ResponseStatusException.class);
+        var updated = runtime.list(worker, id, "job", 2).getFirst();
+        assertThat(updated.values()).containsEntry("bill", "待开").containsEntry("ship", "已发");
+        assertThat(updated.actions()).containsExactly("开票");
+        var second = runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.CREATE, null, 0,
+                Map.of("day", friday.toString()), null));
+        var both = runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION, second.id(), 1, Map.of(), "一并办理"));
+        assertThat(both.values()).containsEntry("bill", "已开").containsEntry("ship", "已发");
+        assertThat(both.actions()).isEmpty();
     }
 
     private void verifyDetailsAndVisibility(Platform store, Records runtime, Platform.User admin, Platform.User worker) {

@@ -70,6 +70,7 @@ class Records {
             case FORMULA -> SQLDataType.NUMERIC(24, 6);
             case DETAIL -> SQLDataType.NUMERIC(24, 6).defaultValue(BigDecimal.ZERO);
             case REFERENCE -> SQLDataType.UUID;
+            case STATE -> SQLDataType.VARCHAR.defaultValue(f.options().getFirst());
             default -> SQLDataType.VARCHAR;
         };
     }
@@ -85,8 +86,17 @@ class Records {
             if (before == null || before.fields().stream().noneMatch(old -> old.id().equals(f.id()))) {
                 if (f.type() == DETAIL) DetailLines.create(tx, app, module, f, table);
                 if (f.type() == DETAIL && f.total() == null) continue;
-                var dataType = type(f).nullable(!f.required());
+                var dataType = type(f).nullable(!f.required() && f.type() != Definition.Kind.STATE);
                 tx.alterTable(table).addColumn(name("f_" + f.id()), dataType).execute();
+            }
+        }
+        var reminder = module.reminder();
+        if (before != null && reminder != null && reminder.calendar() != null && !reminder.equals(before.reminder())) {
+            var date = field(name("f_" + reminder.date()), LocalDate.class);
+            var range = tx.select(min(date), max(date)).from(table).fetchSingle();
+            if (range.value1() != null) {
+                reminder.due(range.value1());
+                reminder.due(range.value2());
             }
         }
     }
@@ -189,12 +199,19 @@ class Records {
                     for (var row : rows) {
                         var label = row.value2() == null ? m.name() : row.value2();
                         if (ids.contains(row.value1())) result.add(new Todo(app, m.id(), row.value1(), label, null));
-                        if (row.value4()) result.add(new Todo(app, m.id(), row.value1(), label, row.value3()));
+                        if (row.value4()) result.add(new Todo(app, m.id(), row.value1(), label, reminder.due(row.value3())));
                     }
                 }
             }
             result.sort(java.util.Comparator.comparing(Todo::due, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder())));
             return result;
+        });
+    }
+
+    List<Report.Row> report(User user, UUID app, String id, int release) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            return Report.run(tx, active(tx, app, release).project(user), user, app, id);
         });
     }
 
@@ -353,6 +370,9 @@ class Records {
                     var action = projected.actions().stream().filter(a -> a.name().equals(cmd.action)).findFirst().orElseThrow();
                     require(action.move() != null || cmd.amount == null, "此动作不需要数量");
                     state = action.move() == null ? action.to() : new LedgerBook(app, definition, module).move(tx, current, action, cmd.amount);
+                    for (var change : action.transitions()) {
+                        changes.put(field(name("f_" + change.field()), String.class), change.to());
+                    }
                     if (module.allocation() != null) AllocationBook.apply(tx, app, definition, module, current, null);
                     if (action.approval() != null) {
                         if (module.ledger() != null) {
@@ -389,6 +409,7 @@ class Records {
                 LedgerBook.checkOpening(tx, app, definition, module, id, cmd.values, before);
                 for (String field : cmd.values.keySet()) {
                     var f = projected.field(field);
+                    require(f.type() != Definition.Kind.STATE, "受控状态只能通过动作修改");
                     require(f.type() != DETAIL && f.formula() == null && f.decision() == null, "不能直接修改合计、公式或判断结果");
                 }
                 for (String field : cmd.details.keySet()) {
@@ -400,7 +421,7 @@ class Records {
                         require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
                         continue;
                     }
-                    if (f.type() == DETAIL || f.type() == FILE || f.formula() != null || f.decision() != null) continue;
+                    if (f.type() == DETAIL || f.type() == FILE || f.type() == Definition.Kind.STATE || f.formula() != null || f.decision() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
                     Object value = f.parse(cmd.values.get(f.id()));
                     if (value instanceof UUID target) {
@@ -448,7 +469,13 @@ class Records {
                     tx.update(table).set(calculated).where(ID.eq(id)).execute();
                 }
             }
-            Row saved = projected(projected, tx.select().from(table).where(ID.eq(id)).fetchSingle());
+            var stored = tx.select().from(table).where(ID.eq(id)).fetchSingle();
+            var reminder = module.reminder();
+            if (writing && reminder != null && reminder.calendar() != null) {
+                var day = stored.get("f_" + reminder.date(), LocalDate.class);
+                if (day != null) reminder.due(day);
+            }
+            Row saved = projected(projected, stored);
             if (writing) AllocationBook.checkWrite(tx, app, definition, module, before, saved);
             Row result = hydrate(tx, app, definition, projected, List.of(saved), user).getFirst();
             if (cmd.operation == Operation.ACTION) Claims.activity(tx, app, projected, result, user, cmd.action);

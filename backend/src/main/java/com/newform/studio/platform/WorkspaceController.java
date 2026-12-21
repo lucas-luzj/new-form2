@@ -206,6 +206,12 @@ class WorkspaceController {
                 DETAIL（columns为子字段数组，只支持 TEXT、NUMBER、DATE；total可指定一个数字子字段id作合计）。
                 states 首项为初始状态，所有状态必须可达。when 可为 {"field":"字段id","op":"GT","value":"0"}，
                 数字和日期可用 GT GE LT LE EQ NE，其余仅 EQ NE。无动作时只有一个状态。
+                独立受控状态字段 STATE 为只读，required=false，options 首项为初始状态。普通动作可设
+                transitions:[{"field":"维度字段id","from":"待发","to":"已发"}]，此时主状态可不变。不用它作为判断表输入。
+                日期待办 reminder 为 {"date":"日期字段id","state":"生效状态"}；需要工作日历时请列出待确认项，不推测假期。
+                跨模块报表在顶层 reports 数组中配置，示例 {"id":"summary","name":"月度统计","monthly":true,
+                "dimension":"地区","metrics":[{"name":"收入","module":"来源模块id","group":"地区字段id","date":"日期字段id",
+                "measure":"SUM","value":"数字字段id","unit":"元","state":null}],"ratio":null}。COUNT 计数时 value 为 null。
                 计算字段 FORMULA 为只读，required=false，formula 为 {"left":"数量字段id","op":"MULTIPLY","right":"单价字段id"}，
                 运算 ADD、SUBTRACT、MULTIPLY、DIVIDE，操作数只能是数字或明细合计。
                 判断表 DECISION 为只读，required=false，例如 decision 为 {"hit":"FIRST","fallback":"送审",
@@ -227,7 +233,7 @@ class WorkspaceController {
                             && m.actions().stream().allMatch(a -> a.role().isEmpty() && a.approval() == null && a.move() == null)
                             && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty())),
                     "模型不能授予权限");
-            return new Definition(definition.bdl(), definition.name(), definition.modules(), prompt.text, definition.decisions());
+            return new Definition(definition.bdl(), definition.name(), definition.modules(), prompt.text, definition.decisions(), definition.reports());
         } catch (JacksonException | IllegalArgumentException e) {
             throw new ResponseStatusException(BAD_GATEWAY, "模型生成的定义未通过业务校验，请调整描述或使用可视化设计。");
         }
@@ -284,6 +290,12 @@ class WorkspaceController {
         if (!path.containsKey("sandbox")) return task.apply(records, owner);
         return rehearsals.run(owner, UUID.fromString(path.get("sandbox")),
                 isolated -> task.apply(new Records(isolated), isolated.user(UUID.fromString(path.get("actor")))));
+    }
+
+    @GetMapping({"/reports/{app}/{id}", "/rehearsals/{sandbox}/{actor}/reports/{app}/{id}"})
+    List<Report.Row> report(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                            @PathVariable String id, @RequestParam int release) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.report(user, app, id, release));
     }
 
     @GetMapping({LIVE, SIM})

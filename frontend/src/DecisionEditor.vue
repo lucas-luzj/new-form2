@@ -5,7 +5,7 @@ import { operators, type DecisionTable, type Field, type Rule } from './platform
 const props = defineProps<{ fields: Field[] }>()
 const decision = defineModel<DecisionTable>({ required: true })
 const eligible = computed(() => props.fields.filter(f =>
-  !['DECISION', 'REFERENCE', 'FILE'].includes(f.type) && (f.type !== 'DETAIL' || f.total)))
+  !['DECISION', 'REFERENCE', 'FILE', 'STATE'].includes(f.type) && (f.type !== 'DETAIL' || f.total)))
 function emptyRule(): Rule {
   return { field: eligible.value[0]?.id ?? '', op: 'EQ', value: '' }
 }

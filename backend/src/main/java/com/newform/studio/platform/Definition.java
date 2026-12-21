@@ -11,19 +11,25 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 
-public record Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions) {
+public record Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions,
+                         List<Report> reports) {
     public record Decision(String question, String answer) {}
 
     public Definition(int bdl, String name, List<Module> modules) {
         this(bdl, name, modules, "", List.of());
     }
 
+    public Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions) {
+        this(bdl, name, modules, source, decisions, List.of());
+    }
+
     public Definition {
         if (source == null) source = "";
         if (decisions == null) decisions = List.of();
+        if (reports == null) reports = List.of();
     }
 
-    public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA, FILE, DECISION }
+    public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA, FILE, DECISION, STATE }
     public enum Format { PDF, PNG, JPEG, TXT }
     public record FilePolicy(List<Format> accept, int maxSizeKB, boolean multiple) {}
     public enum Scope { OWN, DEPARTMENT, ALL }
@@ -127,7 +133,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         require(value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") && !value.startsWith("0000"), label + "日期无效");
                         yield LocalDate.parse(value);
                     }
-                    case CHOICE -> {
+                    case CHOICE, STATE -> {
                         require(options.contains(value), label + "不在可选范围内");
                         yield value;
                     }
@@ -177,7 +183,14 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     public record Move(String from, String to, boolean partial) {}
     public record Step(String role, boolean all, Rule when) {}
     public record Approval(String approved, List<Step> steps) {}
-    public record Reminder(String date, String state) {}
+    public record Reminder(String date, String state, WorkCalendar calendar) {
+        public Reminder(String date, String state) {
+            this(date, state, null);
+        }
+        LocalDate due(LocalDate day) {
+            return calendar == null ? day : calendar.due(day);
+        }
+    }
     public record Recycle(int holdDays, int idleDays, String source, String reference, String action) {}
     public record Claim(String role, int limit, Recycle recycle) {
         public Claim(String role, int limit) {
@@ -185,7 +198,15 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
-    public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval) {
+    public record Transition(String field, String from, String to) {}
+    public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
+                         List<Transition> transitions) {
+        public Action {
+            if (transitions == null) transitions = List.of();
+        }
+        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval) {
+            this(name, from, to, role, when, move, approval, List.of());
+        }
         public Action(String name, String from, String to, String role, Rule when) {
             this(name, from, to, role, when, null, null);
         }
@@ -222,6 +243,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     && (f.target == null || app.module(f.target).readable(user))).toList();
             return new Module(id, name, allowed, states, actions.stream()
                     .filter(a -> user.allows(a.role) && (a.when == null || field(a.when.field).visible(user))
+                            && a.transitions.stream().allMatch(t -> field(t.field).visible(user))
                             && (a.approval == null || a.approval.steps.stream()
                             .allMatch(s -> s.when == null || field(s.when.field).visible(user)))).toList(),
                     readRole, writeRole, scope, ledger,
@@ -230,6 +252,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
         List<Action> available(String state, Map<String, String> values) {
             return actions.stream().filter(a -> a.from.equals(state)
+                    && a.transitions.stream().allMatch(t -> t.from.equals(values.get(t.field)))
                     && (a.when == null || a.when.matches(this, values))).toList();
         }
 
@@ -259,9 +282,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     require(rule != null, "判断表条件不能为空");
                     validateRule(rule);
                     var input = field(rule.field);
-                    require(input.decision == null && (input.visibleRole.isEmpty() || input.visibleRole.equals("*")
+                    require(input.decision == null && input.type != Kind.STATE && (input.visibleRole.isEmpty() || input.visibleRole.equals("*")
                                     || input.visibleRole.equals(output.visibleRole)),
-                            output.label + "：不能引用其他判断表或可见范围更窄的输入");
+                            output.label + "：不能引用受控状态、其他判断表或可见范围更窄的输入");
                 }
                 var conditions = Set.copyOf(row.conditions);
                 require(conditions.size() == row.conditions.size() && seen.add(conditions), output.label + "：存在重复条件或重复行");
@@ -348,6 +371,17 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
 
         private void validateEffect(Action a) {
+            if (!a.transitions.isEmpty()) {
+                require(a.approval == null && ledger == null && allocation == null, "受控状态只能由非分账、非分配的普通动作修改");
+                unique(a.transitions, Transition::field, 1, 60, a.name + "的受控状态");
+                for (var t : a.transitions) {
+                    var f = field(t.field);
+                    require(f.type == Kind.STATE && t.from != null && t.to != null && !t.from.equals(t.to)
+                            && f.options.contains(t.from) && f.options.contains(t.to), a.name + "：请选择不同的有效维度状态");
+                    require(a.when == null || !t.field.equals(a.when.field) || a.when.matches(this, Map.of(t.field, t.from)),
+                            a.name + "：动作条件与维度起点冲突");
+                }
+            }
             if (ledger != null && ledger.reservation == null) {
                 Move move = a.move;
                 require(move != null && a.approval == null && ledger.accounts.contains(move.from)
@@ -405,7 +439,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                                 || source.visibleRole.equals(field.visibleRole)), "公式只能引用有权读取的数字和明细合计");
                     }
                 }
-                if (field.type == Kind.CHOICE) {
+                if (field.type == Kind.STATE) {
+                    require(!field.required, field.label + "：受控状态自动初始化，不可设为必填");
+                    unique(field.options, Function.identity(), 2, 30, field.label + "状态");
+                } else if (field.type == Kind.CHOICE) {
                     unique(field.options, Function.identity(), 1, 100, field.label + "选项");
                 } else {
                     require(field.options != null && field.options.isEmpty(), field.label + "不能配置选项");
@@ -420,6 +457,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             if (reminder != null) {
                 require(field(reminder.date).type == Kind.DATE && reminder.state != null && states.contains(reminder.state),
                         "待办需要有效的日期字段和状态");
+                if (reminder.calendar != null) reminder.calendar.validate();
             }
             if (claim != null) {
                 require(scope != Scope.OWN && ledger == null && actions.stream().noneMatch(a -> a.approval != null)
@@ -436,25 +474,32 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 }
             }
             for (Action a : actions) {
-                require(a.from != null && a.to != null && states.contains(a.from) && states.contains(a.to) && !a.from.equals(a.to),
-                        a.name + "：必须选择两个不同的有效状态");
+                require(a.from != null && a.to != null && states.contains(a.from) && states.contains(a.to)
+                                && (!a.from.equals(a.to) || !a.transitions.isEmpty()),
+                        a.name + "：请选择有效状态，至少改变一个状态维度");
                 require(validRole(a.role), a.name + "：请检查岗位");
                 validateRule(a.when);
                 validateEffect(a);
             }
-            Set<String> reachable = new HashSet<>();
-            reachable.add(states.getFirst());
-            int size;
+            var dimensions = fields.stream().filter(f -> f.type == Kind.STATE).toList();
+            Set<String> reachable = new HashSet<>(List.of(states.getFirst()));
+            var reached = new java.util.HashMap<String, Set<String>>();
+            for (var f : dimensions) reached.put(f.id, new HashSet<>(List.of(f.options.getFirst())));
+            boolean changed;
             do {
-                size = reachable.size();
+                changed = false;
                 for (Action action : actions) {
-                    if (reachable.contains(action.from)) {
-                        reachable.add(action.to);
-                        if (action.approval != null) reachable.add(action.approval.approved);
+                    if (reachable.contains(action.from) && action.transitions.stream().allMatch(t -> reached.get(t.field).contains(t.from))) {
+                        changed |= reachable.add(action.to);
+                        if (action.approval != null) changed |= reachable.add(action.approval.approved);
+                        for (var t : action.transitions) changed |= reached.get(t.field).add(t.to);
                     }
                 }
-            } while (reachable.size() > size);
+            } while (changed);
             for (String state : states) require(reachable.contains(state), name + "：没有动作能到达「" + state + "」");
+            for (var f : dimensions) for (var option : f.options) {
+                require(reached.get(f.id).contains(option), f.label + "：没有动作能到达「" + option + "」");
+            }
         }
     }
 
@@ -474,6 +519,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         unique(modules, Module::id, 1, 24, "模块标识");
         unique(modules, Module::name, 1, 24, "模块名称");
         modules.forEach(m -> m.validate(this));
+        unique(reports, Report::id, 0, 24, "报表标识");
+        unique(reports, Report::name, 0, 24, "报表名称");
+        for (var report : reports) {
+            checkId(report.id());
+            report.validate(this);
+        }
         var resources = new HashSet<String>();
         var endpoints = new HashSet<String>();
         for (var m : modules) {
@@ -488,8 +539,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     Definition project(Platform.User user) {
-        return new Definition(bdl, name, modules.stream().filter(m -> m.readable(user))
-                .map(m -> m.project(user, this)).filter(m -> !m.fields.isEmpty()).toList());
+        var visible = modules.stream().filter(m -> m.readable(user))
+                .map(m -> m.project(user, this)).filter(m -> !m.fields.isEmpty()).toList();
+        return new Definition(bdl, name, visible, "", List.of(), reports.stream()
+                .map(r -> r.project(visible)).filter(java.util.Objects::nonNull).toList());
     }
 
     void checkUpgrade(Definition old) {
@@ -507,6 +560,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     "不能移除已发布状态或更换初始状态");
             for (Field field : before.fields) {
                 Field updated = next.field(field.id);
+                require(field.type != Kind.STATE || updated.type == Kind.STATE && field.options.getFirst().equals(updated.options.getFirst()),
+                        field.label + "：不能更换已发布维度的初始状态");
                 boolean converting = conversion != null && conversion.module().equals(before.id) && conversion.field().equals(field.id);
                 require((field.type == updated.type || converting) && java.util.Objects.equals(field.target, updated.target)
                         && updated.options.containsAll(field.options) && field.required == updated.required,
@@ -523,7 +578,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
-    private static <T> void unique(List<T> list, Function<T, String> key, int min, int max, String label) {
+    static <T> void unique(List<T> list, Function<T, String> key, int min, int max, String label) {
         require(list != null && list.size() >= min && list.size() <= max,
                 label + "数量必须在 " + min + " 至 " + max + " 之间");
         var used = new HashSet<String>();

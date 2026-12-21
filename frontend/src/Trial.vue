@@ -42,7 +42,7 @@ async function compare() {
         <label>起始状态<select v-model="state"><option v-for="s in module.states" :key="s">{{ s }}</option></select></label>
         <label>试算岗位<input v-model.trim="role" placeholder="留空为管理员" maxlength="40"></label>
         <label v-for="f in fields" :key="f.id">{{ f.label }}{{ f.total ? '合计' : '' }}{{ f.required ? ' *' : '' }}
-          <select v-if="f.type==='CHOICE'" v-model="values[f.id]"><option value="">请选择</option>
+          <select v-if="f.type==='CHOICE' || f.type==='STATE'" v-model="values[f.id]"><option value="">{{ f.type==='STATE' ? `默认：${f.options[0]}` : '请选择' }}</option>
             <option v-for="option in f.options" :key="option">{{ option }}</option>
           </select>
           <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':'text'">
