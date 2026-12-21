@@ -56,6 +56,11 @@ class WorkspaceController {
         Claims.recycle(platform);
     }
 
+    @Scheduled(fixedDelay = 5000)
+    void deliverNotices() {
+        Notifications.dispatch(platform.db);
+    }
+
     private User signIn(User user, HttpServletRequest request) {
         request.getSession().invalidate();
         request.getSession(true).setAttribute("user", user.id());
@@ -123,6 +128,30 @@ class WorkspaceController {
     @GetMapping("/inbox")
     List<Records.Todo> inbox(HttpSession session) {
         return records.inbox(current(session));
+    }
+
+    @GetMapping("/notices")
+    List<Notifications.Notice> notices(HttpSession session) {
+        return Notifications.unread(platform, current(session));
+    }
+
+    @PostMapping(value = "/notices/{id}/read", consumes = APPLICATION_JSON_VALUE)
+    List<Notifications.Notice> readNotice(HttpSession session, @PathVariable UUID id) {
+        var user = current(session);
+        Notifications.read(platform, user, id);
+        return Notifications.unread(platform, user);
+    }
+
+    @GetMapping("/notices/failed")
+    List<Notifications.Failure> failures(HttpSession session) {
+        return Notifications.failures(platform.db, current(session));
+    }
+
+    @PostMapping(value = "/notices/{id}/retry", consumes = APPLICATION_JSON_VALUE)
+    List<Notifications.Failure> retryNotice(HttpSession session, @PathVariable UUID id) {
+        var user = current(session);
+        Notifications.retry(platform.db, user, id);
+        return Notifications.failures(platform.db, user);
     }
 
     @GetMapping("/apps")

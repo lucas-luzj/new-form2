@@ -112,6 +112,7 @@ final class Claims {
                         insert into nf_auto_release(app_id,module_id,record_id,revision,release,former_holder,rule_release)
                         values(?,?,?,?,?,?,?)
                         """, app, key, id, next, release, claim.get(0), claim.get(1));
+                Notifications.send(tx, app, key, id, claim.get(0, UUID.class), "领取已自动回收");
                 return true;
             });
             if (done) count++;

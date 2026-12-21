@@ -115,6 +115,7 @@ class PlatformTest {
                 verifyReservations(store, runtime, admin, worker);
                 verifyAssignments(store, runtime, admin, worker, other);
                 verifyRecycle(store, runtime, admin, worker);
+                verifyNotifications(store, admin, worker, other);
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
                 verifyConversion(store, runtime, admin, worker);
             } finally {
@@ -377,6 +378,7 @@ class PlatformTest {
         var one = runtime.execute(worker, id, "bill", create(input));
         assertThatThrownBy(() -> runtime.execute(worker, id, "bill", act(one, "提交", null))).hasMessageContaining("审核员");
         assertThat(store.db.fetchSingle("select count(*) from nf_posting where app_id=?", id).get(0, int.class)).isZero();
+        assertThat(store.db.fetchSingle("select count(*) from nf_outbox where app_id=?", id).get(0, int.class)).isZero();
         var reviewer = store.account(new Account("审核甲", UUID.randomUUID().toString(), worker.department(), "审核员"), false);
         var cashier = store.account(new Account("出纳乙", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
         var two = runtime.execute(worker, id, "bill", create(input));
@@ -525,6 +527,51 @@ class PlatformTest {
         store.db.execute("update nf_claim set claimed_at=?::timestamptz where app_id=?", start, secondId);
         assertThat(Claims.recycle(store, start.plusDays(7).minusNanos(1000))).isZero();
         assertThat(Claims.recycle(store, start.plusDays(7))).isOne();
+    }
+
+    private void verifyNotifications(Platform store, Platform.User admin, Platform.User worker, Platform.User other) throws Exception {
+        var db = store.db;
+        assertThat(Notifications.unread(store, worker)).isEmpty();
+        int total = db.fetchSingle("select count(*) from nf_outbox").get(0, int.class);
+        var failed = db.fetchSingle("select id from nf_outbox where recipient=? and subject='申请已退回'", worker.id())
+                .get(0, UUID.class);
+        db.query("alter table nf_notice add constraint simulate_failure check (id <> {0})",
+                org.jooq.impl.DSL.inline(failed)).execute();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(() -> Notifications.dispatch(db));
+            var second = pool.submit(() -> Notifications.dispatch(db));
+            assertThat(first.get() + second.get()).isEqualTo(total);
+        }
+        assertThat(Notifications.dispatch(db)).isZero();
+        assertThat(db.fetchSingle("select count(*) from nf_notice").get(0, int.class)).isEqualTo(total - 1);
+        var unread = Notifications.unread(store, worker);
+        assertThat(unread).extracting(Notifications.Notice::subject)
+                .contains("领取已自动回收", "收到审批任务 · 第 2 步", "申请已通过").doesNotContain("申请已退回");
+        var assignment = unread.stream().filter(n -> n.subject().contains("审批任务")).findFirst().orElseThrow();
+        var switched = new Platform.User(worker.id(), worker.login(), "二部", "其他", false);
+        assertThat(Notifications.unread(store, switched)).extracting(Notifications.Notice::subject)
+                .doesNotContain(assignment.subject(), "申请已通过");
+        assertThatThrownBy(() -> Notifications.read(store, other, assignment.id())).hasMessageContaining("不可见");
+        Notifications.read(store, worker, assignment.id());
+        assertThat(Notifications.unread(store, worker)).doesNotContain(assignment);
+        assertThat(Notifications.failures(db, admin)).isEmpty();
+        for (int i = 1; i < 5; i++) {
+            assertThat(db.fetchSingle("""
+                    select next_attempt > current_timestamp and attempts=? from nf_outbox where id=?
+                    """, i, failed).get(0, boolean.class)).isTrue();
+            db.execute("update nf_outbox set next_attempt=current_timestamp where id=?", failed);
+            assertThat(Notifications.dispatch(db)).isOne();
+        }
+        assertThat(Notifications.failures(db, admin)).singleElement().satisfies(f -> {
+            assertThat(f.id()).isEqualTo(failed);
+            assertThat(f.attempts()).isEqualTo(5);
+        });
+        assertThatThrownBy(() -> Notifications.retry(db, worker, failed)).isInstanceOf(ResponseStatusException.class);
+        db.execute("alter table nf_notice drop constraint simulate_failure");
+        Notifications.retry(db, admin, failed);
+        assertThat(Notifications.dispatch(db)).isOne();
+        assertThat(Notifications.failures(db, admin)).isEmpty();
+        assertThat(Notifications.unread(store, worker)).extracting(Notifications.Notice::id).containsOnlyOnce(failed);
     }
 
     private Definition quotes(Kind type) {

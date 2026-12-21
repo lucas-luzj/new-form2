@@ -35,6 +35,7 @@ final class Approvals {
             require(count > 0, "没有可办理的「" + step.role() + "」，请检查成员、部门和岗位；发起人不能审批自己的申请");
         }
         require(number > 0, "未命中任何审批节点，不能自动通过");
+        Notifications.assigned(tx, process);
     }
 
     static Map<UUID, Pending> load(DSLContext tx, UUID app, Module module, List<Records.Row> rows, User user) {
@@ -78,11 +79,16 @@ final class Approvals {
                         """, id, step) != null) return row.state();
                 if (tx.fetchOne("select 1 from nf_task where process_id=? and step=? limit 1", id, step + 1) != null) {
                     tx.execute("update nf_approval set current_step=current_step+1 where id=?", id);
+                    Notifications.assigned(tx, id);
                     return row.state();
                 }
             }
         }
         tx.execute("update nf_approval set outcome=? where id=?", operation.name(), id);
+        if (operation != Operation.WITHDRAW) {
+            Notifications.send(tx, app, module.id(), row.id(), p.get("initiator", UUID.class),
+                    operation == Operation.APPROVE ? "申请已通过" : "申请已退回");
+        }
         return p.get(operation == Operation.APPROVE ? "approved_state" : "returned_state", String.class);
     }
 }

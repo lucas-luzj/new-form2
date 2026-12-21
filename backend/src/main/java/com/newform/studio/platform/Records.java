@@ -89,7 +89,7 @@ class Records {
         }
     }
 
-    private static Condition scope(User user, Module module) {
+    static Condition scope(User user, Module module) {
         if (!module.readable(user)) {
             throw new ResponseStatusException(FORBIDDEN, "无权查看此模块");
         }

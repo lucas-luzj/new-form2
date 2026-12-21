@@ -4,6 +4,7 @@ import { Box, Check, Collection, Connection, EditPen, Grid, MagicStick, Plus, Ri
 import BorrowLab from './App.vue'
 import Designer from './Designer.vue'
 import Runtime from './Runtime.vue'
+import Notifications from './Notifications.vue'
 import { api, fresh, type Application, type Definition, type Identity, type Todo, type User } from './platform'
 import { templates } from './templates'
 
@@ -194,6 +195,8 @@ function home() {
             </button>
           </div>
         </section>
+        <Notifications v-if="user && !busy" :apps="published" :admin="user.admin"
+          @open="focus=$event; running=published.find(a=>a.id===$event.app)" />
         <section v-if="user" class="shelf">
           <h2><Grid />我的应用 <small>{{ user.admin ? drafts.length : published.length }}</small></h2>
           <div class="gallery">
