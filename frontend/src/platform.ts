@@ -31,7 +31,7 @@ export interface Action {
   when: Rule | null
   move?: Move | null
   transitions?: { field: string; from: string; to: string }[]
-  approval?: { approved: string; steps: Step[] } | null
+  approval?: { approved: string; steps: Step[]; partial?: boolean } | null
 }
 export interface Module {
   id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
@@ -68,7 +68,7 @@ export interface Row {
   position: { balances: Record<string, string>; reversible: number | null } | null
   allocation: { unit: string; remaining: string | null; reversible: number | null } | null
   files: Record<string, { id: string; name: string; size: number }[]>
-  pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean } | null
+  pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean; partial: boolean; agreed: string | null } | null
   holder: { login: string; mine: boolean; since: string } | null
 }
 export interface HistoryItem {
@@ -112,7 +112,7 @@ export function explain(module: Module, action: Action) {
     const route = action.approval.steps.map(s => `${s.when ? `若${condition(module, s.when)}则` : ''}${s.role || '未填写岗位'}${s.all ? '会签' : '或签'}`).join(' → ')
     const ledger = module.ledger
     const reservation = ledger?.reservation
-      ? `同时从「${ledger.accounts[0]}」冻结申请量至「${ledger.accounts[1]}」，全部通过后转至「${ledger.accounts[2]}」，退回或撤回时释放。` : ''
+      ? `同时从「${ledger.accounts[0]}」冻结申请量至「${ledger.accounts[1]}」，全部通过后${action.approval.partial ? '释放差额，核准量' : '全额'}转至「${ledger.accounts[2]}」，退回或撤回时释放。` : ''
     return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。${reservation}`
   }
   const changes = action.transitions?.map(t => `${module.fields.find(f=>f.id===t.field)?.label || '未选择维度'}：${t.from} → ${t.to}`)

@@ -105,7 +105,10 @@ function toggleLedger(reserve = false) {
   if (mod.value.ledger) {
     if (!confirm('移除当前分账设置和动作的账户绑定？')) return
     mod.value.ledger = null
-    mod.value.actions.forEach(a => a.move = null)
+    mod.value.actions.forEach(a => {
+      a.move = null
+      if (a.approval) a.approval.partial = false
+    })
   } else {
     mod.value.ledger = { resource: resources.value[0]?.id || '', opening: '', quantity: quantities.value[0]?.id || '', unit: '',
       accounts: reserve ? ['可用', '冻结', '已用'] : ['可用', '占用'], reservation: reserve ? { date: null, year: null } : null }
@@ -400,6 +403,9 @@ async function save(publish: boolean, migrate = false) {
           </label>
           <template v-if="mod.ledger.reservation">
             <p class="full">三个账户依次为可用、冻结、已用。提交审批时冻结，全部通过后转为已用，退回或撤回时释放。可成对指定日期与年度，防止跨年占错额度。</p>
+            <label v-if="mod.actions[0]?.approval" class="full check">
+              <input v-model="mod.actions[0].approval.partial" type="checkbox">允许终审部分核准（释放差额，会签须一致）
+            </label>
             <label>业务发生日期<select v-model="mod.ledger.reservation.date">
               <option :value="null">不限制年度</option>
               <option v-for="f in dates.filter(f=>f.required && !f.visibleRole)" :key="f.id" :value="f.id">{{ f.label }}</option>

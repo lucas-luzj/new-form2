@@ -37,7 +37,7 @@ const busy = ref(false)
 const error = ref('')
 const form = ref<HTMLDialogElement>()
 const transfer = ref<HTMLDialogElement>()
-const partial = ref<{ row: Row; action: string; source: string; amount: string }>()
+const partial = ref<{ row: Row; action?: string; source: string; amount: string }>()
 const assigned = ref(false)
 const timeline = ref<HTMLDialogElement>()
 const history = ref<HistoryItem[]>([])
@@ -129,6 +129,13 @@ function act(row: Row, action: string) {
   } else execute(row, action)
 }
 const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池' }
+function approve(row: Row) {
+  if (!row.pending?.partial || !mod.value.ledger) return execute(row,undefined,'APPROVE')
+  error.value = ''
+  const source = mod.value.ledger.accounts[1]
+  partial.value = { row, source, amount: row.pending.agreed ?? row.position?.balances[source] ?? '' }
+  transfer.value?.showModal()
+}
 let lastRequest: { key: string; id: string } | undefined
 async function execute(row?: Row, action?: string, special?: keyof typeof operations, amount?: string) {
   const label = special ? operations[special] : action
@@ -242,7 +249,7 @@ async function showHistory(row: Row) {
             <button v-if="row.holder && (row.holder.mine || user.admin)" @click="execute(row,undefined,'RELEASE')">退回共享池</button>
             <button v-for="action in row.actions" :key="action" @click="act(row,action)">{{ action }}</button>
             <template v-if="row.pending?.assigned">
-              <button class="primary" @click="execute(row,undefined,'APPROVE')">审批通过</button>
+              <button class="primary" @click="approve(row)">审批通过</button>
               <button @click="execute(row,undefined,'REJECT')">审批退回</button>
             </template>
             <button v-if="row.pending?.withdrawable" @click="execute(row,undefined,'WITHDRAW')">撤回申请</button>
@@ -309,16 +316,17 @@ async function showHistory(row: Row) {
     </form>
   </dialog>
   <dialog ref="transfer" @cancel="busy && $event.preventDefault()" @close="error=''; partial=undefined">
-    <form v-if="partial" @submit.prevent="execute(partial.row,partial.action,undefined,partial.amount)">
-      <h2>{{ partial.action }}</h2>
+    <form v-if="partial" @submit.prevent="execute(partial.row,partial.action,partial.action ? undefined : 'APPROVE',partial.amount)">
+      <h2>{{ partial.action || '终审核准' }}</h2>
       <p>{{ partial.source }}余额：{{ partial.row.position?.balances[partial.source] }} {{ mod.ledger?.unit }}</p>
-      <label>办理数量<input v-model="partial.amount" required inputmode="decimal" maxlength="25"></label>
+      <p v-if="!partial.action">{{ partial.row.pending?.agreed != null ? '请确认会签核准量，有异议请取消并退回。' : '核准量可为 0，不能超过申请量。审批完成后释放未核准部分。' }}</p>
+      <label>{{ partial.action ? '办理数量' : '核准量' }}<input v-model="partial.amount" :readonly="partial.row.pending?.agreed != null" required inputmode="decimal" maxlength="25"></label>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
       <div class="actions"><button type="button" :disabled="busy" @click="transfer?.close()">取消</button><button :disabled="busy" class="primary">确认办理</button></div>
     </form>
   </dialog>
   <dialog ref="timeline"><h2>操作历史</h2>
-    <p v-for="event in history" :key="event.revision"><b>{{ event.login }} · {{ event.operation }}</b><br>
+    <p v-for="(event,i) in history" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
       <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
       {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}</p>
     <button @click="timeline?.close()">关闭</button>

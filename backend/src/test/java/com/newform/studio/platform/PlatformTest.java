@@ -543,6 +543,47 @@ class PlatformTest {
         assertThat(runtime.history(worker, id, "bill", 2, approved.id()).getLast().entry().destination()).isEqualTo("已用");
         assertThatThrownBy(() -> runtime.execute(worker, id, "budget", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
                 old.id(), 1, Map.of("year", "2027"), null))).hasMessageContaining("年度");
+
+        var committee = new Approval("已批准", List.of(new Step("审核员", false, null), new Step("出纳", true, null)), true);
+        var bill = new Module("bill", "申请", order.fields(), order.states(),
+                List.of(new Action("提交", "草稿", "审批中", "*", null, null, committee)),
+                "*", "*", Scope.DEPARTMENT, order.ledger());
+        var partialId = store.save(admin, new Save(null, 0, new Definition(1, "限额核准", List.of(budget, bill))), true).id();
+        var second = store.account(new Account("出纳丙", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
+        var source = runtime.execute(worker, partialId, "budget", create(Map.of("year", "2026", "initial", "5000")));
+        var request = runtime.execute(worker, partialId, "bill", create(Map.of("budget", source.id().toString(),
+                "cost", "3000", "date", "2026-12-28")));
+        var frozen = runtime.execute(worker, partialId, "bill", act(request, "提交", null));
+        assertThatThrownBy(() -> runtime.execute(reviewer, partialId, "bill", approve(frozen, "1000"))).hasMessageContaining("终审");
+        var firstStep = runtime.execute(reviewer, partialId, "bill", decide(frozen, 1, Operation.APPROVE));
+        assertThat(firstStep.pending().partial()).isTrue();
+        for (String invalid : List.of("-1","3000.01","0.0000001")) {
+            assertThatThrownBy(() -> runtime.execute(cashier, partialId, "bill", approve(firstStep, invalid))).hasMessageContaining("核准量");
+        }
+        var voted = runtime.execute(cashier, partialId, "bill", approve(firstStep, "2000.5"));
+        assertThat(voted.pending().agreed()).isEqualTo("2000.5");
+        assertThat(voted.position().balances()).containsEntry("冻结", "3000");
+        assertThatThrownBy(() -> runtime.execute(second, partialId, "bill", approve(voted, "2000"))).hasMessageContaining("须一致");
+        var finalVote = approve(voted, "2000.50");
+        var paid = runtime.execute(second, partialId, "bill", finalVote);
+        assertThat(runtime.execute(second, partialId, "bill", finalVote)).isEqualTo(paid);
+        assertThat(paid.position().balances()).isEqualTo(Map.of("可用", "2999.5", "冻结", "0", "已用", "2000.5"));
+        assertThat(runtime.history(worker, partialId, "bill", 1, paid.id())).filteredOn(e -> e.revision() == paid.revision())
+                .extracting(Records.Event::entry).containsExactly(new LedgerBook.Entry("冻结","已用","2000.5",null),
+                        new LedgerBook.Entry("冻结","可用","999.5",null));
+        var small = runtime.execute(worker, partialId, "bill", create(Map.of("budget", source.id().toString(),
+                "cost", "100", "date", "2026-12-28")));
+        var smallHeld = runtime.execute(worker, partialId, "bill", act(small, "提交", null));
+        var smallStep = runtime.execute(reviewer, partialId, "bill", decide(smallHeld, 1, Operation.APPROVE));
+        var zero = runtime.execute(cashier, partialId, "bill", approve(smallStep, "0"));
+        store.save(admin, new Save(partialId, 1, definition), true);
+        var released = runtime.execute(second, partialId, "bill", new Command(UUID.randomUUID(), 2, Operation.APPROVE,
+                zero.id(), zero.revision(), Map.of(), null, Map.of(), "0", null));
+        assertThat(released.position().balances()).isEqualTo(Map.of("可用", "2999.5", "冻结", "0", "已用", "0"));
+    }
+
+    private Command approve(Records.Row row, String amount) {
+        return new Command(UUID.randomUUID(), 1, Operation.APPROVE, row.id(), row.revision(), Map.of(), null, Map.of(), amount, null);
     }
 
     private void verifyAssignments(Platform store, Records runtime, Platform.User admin, Platform.User worker,

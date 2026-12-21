@@ -80,10 +80,14 @@ final class LedgerBook {
     }
 
     private void append(DSLContext tx, Records.Row row, String from, String to, BigDecimal amount, Integer reverses) {
+        append(tx, row, from, to, amount, reverses, 1);
+    }
+
+    private void append(DSLContext tx, Records.Row row, String from, String to, BigDecimal amount, Integer reverses, int line) {
         tx.execute("""
-                insert into nf_posting(app_id,module_id,record_id,revision,resource_id,source,destination,amount,previous_state,reverses)
-                values(?,?,?,?,?,?,?,?,?,?)
-                """, app, module.id(), row.id(), row.revision() + 1, resourceId(row), from, to, amount, row.state(), reverses);
+                insert into nf_posting(app_id,module_id,record_id,revision,resource_id,source,destination,amount,previous_state,reverses,line)
+                values(?,?,?,?,?,?,?,?,?,?,?)
+                """, app, module.id(), row.id(), row.revision() + 1, resourceId(row), from, to, amount, row.state(), reverses, line);
     }
 
     String move(DSLContext tx, Records.Row row, Definition.Action action, String input) {
@@ -122,13 +126,17 @@ final class LedgerBook {
         append(tx, row, pool, ledger.accounts().get(1), amount, null);
     }
 
-    void settle(DSLContext tx, Records.Row row, boolean approved) {
+    void settle(DSLContext tx, Records.Row row, boolean approved, String input) {
         lockResource(tx, resourceId(row));
         var frozen = ledger.accounts().get(1);
         var amount = local(tx, row.id(), frozen);
         require(amount.signum() > 0 && amount.compareTo(new BigDecimal(row.values().get(ledger.quantity()))) == 0,
                 "冻结余额与申请量不一致，不能结算");
-        append(tx, row, frozen, approved ? ledger.accounts().get(2) : pool, amount, null);
+        var used = !approved ? BigDecimal.ZERO : input == null ? amount : new BigDecimal(input);
+        require(used.signum() >= 0 && used.compareTo(amount) <= 0, "核准量超出冻结范围");
+        if (used.signum() > 0) append(tx, row, frozen, ledger.accounts().get(2), used, null);
+        var released = amount.subtract(used);
+        if (released.signum() > 0) append(tx, row, frozen, pool, released, null, used.signum() > 0 ? 2 : 1);
     }
 
     String reverse(DSLContext tx, Records.Row row, int revision) {

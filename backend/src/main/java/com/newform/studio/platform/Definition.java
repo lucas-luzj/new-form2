@@ -182,7 +182,14 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     public record Allocation(Side demand, Side supply, String quantity, String unit) {}
     public record Move(String from, String to, boolean partial) {}
     public record Step(String role, boolean all, Rule when) {}
-    public record Approval(String approved, List<Step> steps) {}
+    public record Approval(String approved, List<Step> steps, Boolean partial) {
+        public Approval {
+            if (partial == null) partial = false;
+        }
+        public Approval(String approved, List<Step> steps) {
+            this(approved, steps, false);
+        }
+    }
     public record Reminder(String date, String state, WorkCalendar calendar) {
         public Reminder(String date, String state) {
             this(date, state, null);
@@ -394,6 +401,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             require(a.move == null, "普通动作和审批不能手动指定账户转移");
             if (a.approval == null) return;
             Approval flow = a.approval;
+            require(!flow.partial || ledger != null && ledger.reservation != null, "部分核准需要先启用审批占用");
             require(scope != Scope.OWN && a.from.equals(states.getFirst()) && flow.approved != null && states.contains(flow.approved)
                     && !a.from.equals(flow.approved) && !a.to.equals(flow.approved),
                     "审批须允许同部门或全部记录可见，从初始状态发起，并指定不同的等待、通过状态");

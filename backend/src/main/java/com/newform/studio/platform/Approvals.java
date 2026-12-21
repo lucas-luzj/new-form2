@@ -6,6 +6,7 @@ import com.newform.studio.platform.Records.Operation;
 import org.jooq.DSLContext;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.math.BigDecimal;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,15 +16,20 @@ import static com.newform.studio.platform.Definition.require;
 import static org.springframework.http.HttpStatus.FORBIDDEN;
 
 final class Approvals {
-    record Pending(int release, int step, String role, boolean unanimous, boolean assigned, boolean withdrawable) {}
+    record Pending(int release, int step, String role, boolean unanimous, boolean assigned, boolean withdrawable,
+                   Boolean partial, String agreed) {
+        Pending {
+            if (partial == null) partial = false;
+        }
+    }
 
     static void start(DSLContext tx, UUID app, Module module, Records.Row row, int release, User user,
                       String department, Definition.Approval approval) {
         UUID process = UUID.randomUUID();
         tx.execute("""
-                insert into nf_approval(id,app_id,module_id,record_id,release,initiator,returned_state,approved_state)
-                values(?,?,?,?,?,?,?,?)
-                """, process, app, module.id(), row.id(), release, user.id(), row.state(), approval.approved());
+                insert into nf_approval(id,app_id,module_id,record_id,release,initiator,returned_state,approved_state,partial_allowed)
+                values(?,?,?,?,?,?,?,?,?)
+                """, process, app, module.id(), row.id(), release, user.id(), row.state(), approval.approved(), approval.partial());
         int number = 0;
         for (var step : approval.steps()) {
             if (step.when() != null && !step.when().matches(module, row.values())) continue;
@@ -44,19 +50,23 @@ final class Approvals {
         var pending = tx.fetch("""
                 select p.record_id,p.release,p.current_step,t.role_name,t.unanimous,
                   bool_or(t.assignee=? and t.role_name=? and t.decision is null) as assigned,
-                  p.initiator=? and p.current_step=1 and bool_and(t.decision is null) as withdrawable
+                  p.initiator=? and p.current_step=1 and bool_and(t.decision is null) as withdrawable,
+                  p.partial_allowed and not exists(select 1 from nf_task n where n.process_id=p.id and n.step>p.current_step),
+                  p.approved_quantity
                 from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
                 where p.app_id=? and p.module_id=? and p.outcome is null and p.record_id=any(?::uuid[])
                 group by p.id,t.role_name,t.unanimous
                 """, user.id(), user.role(), user.id(), app, module.id(), rows.stream().map(Records.Row::id).toArray(UUID[]::new));
         for (var r : pending) {
+            var agreed = r.get(8, BigDecimal.class);
             result.put(r.get(0, UUID.class), new Pending(r.get(1, int.class), r.get(2, int.class), r.get(3, String.class),
-                    r.get(4, boolean.class), r.get(5, boolean.class), r.get(6, boolean.class)));
+                    r.get(4, boolean.class), r.get(5, boolean.class), r.get(6, boolean.class), r.get(7, boolean.class),
+                    agreed == null ? null : agreed.stripTrailingZeros().toPlainString()));
         }
         return result;
     }
 
-    static String decide(DSLContext tx, UUID app, Module module, Records.Row row, User user, Operation operation) {
+    static String decide(DSLContext tx, UUID app, Module module, Records.Row row, User user, Operation operation, String input) {
         var p = tx.fetchOne("""
                 select * from nf_approval where app_id=? and module_id=? and record_id=? and outcome is null for update
                 """, app, module.id(), row.id());
@@ -74,10 +84,20 @@ final class Approvals {
                     """, operation.name(), id, step, user.id(), user.role());
             if (task == null) throw new ResponseStatusException(FORBIDDEN, "不是当前审批人或已处理");
             if (operation == Operation.APPROVE) {
+                boolean more = tx.fetchOne("select 1 from nf_task where process_id=? and step=? limit 1", id, step + 1) != null;
+                if (!more && p.get("partial_allowed", boolean.class)) {
+                    require(input != null && input.matches("\\d{1,18}(\\.\\d{1,6})?"), "请填写非负核准量，最多 6 位小数");
+                    var amount = new BigDecimal(input);
+                    var requested = new BigDecimal(row.values().get(module.ledger().quantity()));
+                    require(amount.compareTo(requested) <= 0, "核准量不能大于申请量");
+                    var agreed = p.get("approved_quantity", BigDecimal.class);
+                    require(agreed == null || agreed.compareTo(amount) == 0, "会签核准量须一致，有异议请退回");
+                    if (agreed == null) tx.execute("update nf_approval set approved_quantity=? where id=?", amount, id);
+                } else require(input == null, "只有允许部分核准的终审节点可以填写核准量");
                 if (task.get(0, boolean.class) && tx.fetchOne("""
                         select 1 from nf_task where process_id=? and step=? and decision is null limit 1
                         """, id, step) != null) return row.state();
-                if (tx.fetchOne("select 1 from nf_task where process_id=? and step=? limit 1", id, step + 1) != null) {
+                if (more) {
                     tx.execute("update nf_approval set current_step=current_step+1 where id=?", id);
                     Notifications.assigned(tx, id);
                     return row.state();

@@ -257,16 +257,16 @@ class Records {
                     select u.login, h.operation, h.revision, h.release, h.occurred_at::text,
                            coalesce(p.source,case when a.reverses is null then a.supply_id else a.demand_id end::text) as source,
                            coalesce(p.destination,case when a.reverses is null then a.demand_id else a.supply_id end::text) as destination,
-                           coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses
+                           coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses,p.line
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
                     left join nf_allocation a using (app_id,module_id,record_id,revision)
                     where h.app_id=? and h.module_id=? and h.record_id=?
                     union all
                     select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
-                           revision,release,occurred_at::text,null,null,null,null
+                           revision,release,occurred_at::text,null,null,null,null,null
                     from nf_auto_release join nf_user u on former_holder=u.id
-                    where app_id=? and module_id=? and record_id=? order by revision
+                    where app_id=? and module_id=? and record_id=? order by revision,line
                     """, app, key, id, app, key, id).map(r -> new Event(r.get(0, String.class), r.get(1, String.class),
                     r.get(2, int.class), r.get(3, int.class), r.get(4, String.class), LedgerBook.entry(r)));
         });
@@ -303,7 +303,8 @@ class Records {
         require(cmd != null && cmd.requestId != null && cmd.operation != null && cmd.values != null, "请求号、操作和数据不能为空");
         boolean writing = cmd.operation == Operation.CREATE || cmd.operation == Operation.UPDATE;
         require(writing || cmd.values.isEmpty() && cmd.details.isEmpty() && uploads.isEmpty(), "办理时不能同时修改字段");
-        require((cmd.operation == Operation.ACTION) == (cmd.action != null) && (cmd.operation == Operation.ACTION || cmd.amount == null)
+        require((cmd.operation == Operation.ACTION) == (cmd.action != null)
+                && (cmd.operation == Operation.ACTION || cmd.operation == Operation.APPROVE || cmd.amount == null)
                 && (cmd.operation == Operation.REVERSE) == (cmd.reverses != null), "办理参数与操作不匹配");
         return c -> {
             var tx = c.dsl();
@@ -393,12 +394,12 @@ class Records {
                     require(state.equals(current.state), "仅初始状态允许修改数据");
                     operation = "修改";
                 } else {
-                    state = Approvals.decide(tx, app, module, current, user, cmd.operation);
+                    state = Approvals.decide(tx, app, module, current, user, cmd.operation, cmd.amount);
                     if (module.ledger() != null && !state.equals(current.state)) {
-                        new LedgerBook(app, definition, module).settle(tx, current, cmd.operation == Operation.APPROVE);
+                        new LedgerBook(app, definition, module).settle(tx, current, cmd.operation == Operation.APPROVE, cmd.amount);
                     }
                     operation = switch (cmd.operation) {
-                        case APPROVE -> "审批通过";
+                        case APPROVE -> cmd.amount == null ? "审批通过" : "审批通过 · 核准 " + cmd.amount + " " + module.ledger().unit();
                         case REJECT -> "审批退回";
                         case WITHDRAW -> "撤回申请";
                         default -> throw new IllegalArgumentException("不支持的办理操作");
