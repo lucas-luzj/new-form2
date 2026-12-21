@@ -1,0 +1,104 @@
+:root {
+  font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #1b3035;
+  background: #f4f7f8;
+  --green: #087b68;
+  --line: #e1e8e9;
+  --muted: #607379;
+  --el-color-primary: var(--green);
+}
+* { box-sizing: border-box; }
+body, h1, h2, h3, p, fieldset { margin: 0; }
+fieldset { padding: 0; border: 0; min-width: 0; }
+svg { width: 18px; height: 18px; flex: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button, .bar, .brand, .actions, .breadcrumb, .heading, .card-title, h1, h2, h3, .ready, .metric {
+  display: flex; align-items: center; gap: 9px;
+}
+button {
+  cursor: pointer; justify-content: center; border: 1px solid #d8e1e2;
+  background: white; padding: 8px 15px; border-radius: 8px; font-weight: 500;
+}
+button:hover:not(:disabled) { background: #edf8f5; color: var(--green); }
+button:disabled { cursor: not-allowed; opacity: .55; }
+button.primary { color: white; background: var(--green); border-color: var(--green); }
+button.primary:hover:not(:disabled) { color: white; background: #066856; }
+.wrap { width: min(1152px, 92%); margin: auto; }
+header { background: white; border-bottom: 1px solid var(--line); }
+.bar { min-height: 68px; gap: 20px; }
+.actions { margin-left: auto; justify-content: flex-end; }
+.brand { font: bold 21px Arial, sans-serif; letter-spacing: -.8px; }
+.logo { width: 31px; height: 31px; display: flex; gap: 3px; align-items: center; justify-content: center; border-radius: 9px; background: var(--green); }
+.logo i { width: 4px; height: 15px; background: white; border-radius: 2px; transform: skewY(-24deg); }
+.logo i:nth-child(2) { height: 10px; background: #83ecd0; }
+.breadcrumb, p, small { color: var(--muted); }
+.breadcrumb svg { width: 12px; }
+.heading, .card-title { justify-content: space-between; }
+.heading { margin: 30px 0 22px; }
+h1 { font-size: 26px; gap: 13px; }
+.heading p { margin-top: 5px; }
+h2 { font-size: 17px; }
+h3 { font-size: 14px; padding: 17px 0 13px; margin-top: 18px; border-top: 1px solid var(--line); }
+h2 svg, h3 svg, .ai, .ready, .badge { color: var(--green); }
+.ai { border-color: #b9dcd3; white-space: nowrap; }
+.badge { border-radius: 6px; background: #dcf3ed; padding: 3px 8px; font-size: 12px; font-weight: 500; }
+.workspace { display: grid; grid-template-columns: minmax(345px, .83fr) minmax(415px, 1.17fr); gap: 22px; margin-bottom: 40px; }
+.card, .summary, dialog { padding: 23px 25px; border-radius: 15px; background: white; border: 1px solid var(--line); box-shadow: 0 3px 9px #13373c04; }
+.examples { display: flex; padding: 4px; background: #f0f4f5; border-radius: 9px; margin: 18px 0; }
+.examples button { flex: 1; padding: 6px 0; font-size: 13px; border: 0; background: none; color: var(--muted); }
+.examples button[aria-pressed=true] { background: white; color: var(--green); font-weight: 600; box-shadow: 0 1px 4px #18333319; border-radius: 6px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px 17px; }
+.full { grid-column: 1/-1; }
+label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: #496067; }
+label > input, select, textarea { appearance: none; background: white; color: #1b3035; border-radius: 7px; border: 1px solid #d8e1e2; padding: 7px 10px; height: 38px; width: 100%; font-size: 14px; }
+select { appearance: auto; cursor: pointer; padding: 5px; }
+label > input:placeholder-shown, select:has(option:first-child:checked) { border-color: #d8ad5a; background-color: #fffaf0; }
+input:focus-visible, select:focus-visible, button:focus-visible, textarea:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+.grid .el-input-number { width: 100%; --el-input-height: 38px; --el-component-size: 38px; --el-border-radius-base: 7px; }
+aside { display: flex; flex-direction: column; gap: 19px; min-width: 0; }
+.summary { color: white; background: linear-gradient(110deg, #123c40, #0d5953); position: relative; overflow: hidden; border: 0; }
+.summary::before { content: ''; position: absolute; right: -100px; top: -194px; width: 280px; height: 280px; border-radius: 50%; box-shadow: 0 0 0 26px #94fadd0a, 0 0 0 55px #94fadd0a, 0 0 0 85px #94fadd0a; }
+.summary span { font-size: 12px; color: #b9e9dd; }
+.summary p { color: #effdfa; line-height: 1.95; margin-top: 12px; overflow-wrap: anywhere; }
+.results > p { margin-top: 12px; }
+.ready { font-size: 13px; gap: 5px; }
+.metric { margin: 21px 0; padding: 16px; background: #f4f8f8; border-radius: 9px; color: var(--muted); justify-content: center; gap: 7px; font-size: 13px; }
+.metric i { width: 1px; height: 19px; background: #d4e0df; margin: 0 6%; }
+.metric b { font-size: 23px; color: #193d3c; }
+.metric b:nth-of-type(2), .changed td:last-child { color: #ad5b0a; }
+table { width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed; }
+th, td { border-bottom: 1px solid var(--line); padding: 14px 10px; overflow-wrap: anywhere; }
+th { font-weight: 500; font-size: 13px; color: var(--muted); }
+th:last-child { width: 40%; }
+td:nth-child(2) { color: var(--muted); }
+td:last-child { font-weight: 600; }
+.changed { background: #fffbf2; }
+.changed small, .questions small { background: #ffedcd; border-radius: 4px; color: #9a5004; padding: 2px 5px; font-size: 11px; margin-left: 8px; white-space: nowrap; }
+.note { font-size: 12px; }
+.questions h2 svg { color: #b97218; }
+.questions p { margin-top: 15px; }
+.questions small { margin: 0 10px 0 0; }
+dialog { max-width: min(480px, 94vw); color: inherit; }
+dialog::backdrop { background: #10252c66; }
+dialog p { margin: 15px 0; }
+textarea { height: 150px; resize: vertical; margin-bottom: 10px; }
+.error { color: #b03930; margin-bottom: 12px; }
+@media (max-width: 870px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .wrap { max-width: 680px; }
+  .breadcrumb { display: none; }
+}
+@media (max-width: 540px) {
+  .bar { gap: 4px; min-height: 59px; }
+  .brand { font-size: 17px; gap: 5px; }
+  button { font-size: 13px; gap: 4px; padding: 7px 9px; }
+  .heading { position: relative; margin: 20px 0 16px; }
+  .heading p { font-size: 13px; margin-top: 10px; }
+  .ai { position: absolute; right: 0; top: 0; }
+  h1 { font-size: 21px; gap: 8px; }
+  .card, .summary { padding: 16px; }
+  .metric { padding: 10px 0; gap: 4px; }
+  .metric i { margin: 0 3%; }
+  th, td { padding: 12px 3px; font-size: 13px; }
+  .grid { column-gap: 10px; }
+}
