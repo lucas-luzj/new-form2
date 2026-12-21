@@ -41,6 +41,33 @@ class PlatformTest {
     }
 
     @Test
+    void layoutsRespectFieldAccessAndNeverHideRequiredFields() {
+        var fields = List.of(new Field("title", "标题", Kind.TEXT, true, List.of(), null),
+                new Field("memo", "备注", Kind.TEXT, false, List.of(), null),
+                new Field("cost", "费用", Kind.NUMBER, false, List.of(), null, "会计", List.of(), null));
+        var order = List.of("cost", "memo", "title");
+        var role = new Layout(View.DESKTOP, "主管", order, List.of("cost", "memo"));
+        var general = new Layout(View.DESKTOP, "*", order, List.of());
+        var mobile = new Layout(View.CARD, "会计", order, List.of("memo"));
+        java.util.function.Function<List<Layout>, Definition> app = layouts -> new Definition(1, "测试",
+                List.of(new Module("job", "工单", fields, List.of("登记"), List.of(), "*", "*", Scope.ALL,
+                        null, null, null, null, layouts)));
+        var definition = app.apply(List.of(role, general, mobile));
+        definition.validate();
+        var supervisor = new Platform.User(UUID.randomUUID(), "小王", "一部", "主管", false);
+        var seen = definition.project(supervisor).module("job");
+        assertThat(seen.fields()).extracting(Field::id).containsExactly("title", "memo");
+        assertThat(seen.layouts()).containsExactly(new Layout(View.DESKTOP, "主管", List.of("memo", "title"), List.of("memo")));
+        var accountant = new Platform.User(UUID.randomUUID(), "小林", "一部", "会计", false);
+        assertThat(definition.project(accountant).module("job").layouts()).containsExactly(general, mobile);
+        assertThatThrownBy(() -> app.apply(List.of(role, role)).validate()).hasMessageContaining("重复配置");
+        assertThatThrownBy(() -> app.apply(List.of(new Layout(View.CARD, "*", order, List.of("title")))).validate())
+                .hasMessageContaining("必填");
+        assertThatThrownBy(() -> app.apply(List.of(new Layout(View.CARD, "*", List.of("unknown"), List.of()))).validate())
+                .hasMessageContaining("字段不存在");
+    }
+
+    @Test
     void rejectsBrokenBindingsAndUnreachableStates() {
         var job = repair("设备名", Kind.TEXT).module("job");
         assertThatThrownBy(() -> new Definition(1, "维修", List.of(job)).validate())

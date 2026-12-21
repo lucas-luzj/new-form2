@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type ReleaseReview, type Sandbox, type Version } from './platform'
+import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, type Application, type Definition, type Field, type Layout, type ReleaseReview, type Sandbox, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -10,6 +10,7 @@ import Rehearsal from './Rehearsal.vue'
 import Scenarios from './Scenarios.vue'
 import Trial from './Trial.vue'
 import ReleaseReport from './ReleaseReport.vue'
+import ColumnPicker from './ColumnPicker.vue'
 
 const props = defineProps<{ initial: Application; signedIn: boolean }>()
 const emit = defineEmits<{ close: []; saved: [app: Application, publish: boolean]; login: [] }>()
@@ -29,6 +30,12 @@ const role = ref('')
 const projection = ref<Definition>()
 const previewError = ref('')
 const previewModule = computed(() => projection.value ? projection.value.modules.find(m=>m.id===mod.value.id) : mod.value)
+function previewColumns(view: Layout['view']) {
+  const m = previewModule.value
+  if (!m) return ''
+  const layout = defaultColumns(m, view, projection.value ? m.layouts?.find(l => l.view===view)?.role ?? '*' : '*')
+  return orderedFields(m.fields, layout.order).filter(f => !layout.hidden.includes(f.id)).map(f => f.label).join('、')
+}
 const openQuestions = computed(() => app.value.definition.decisions?.filter(d=>!d.answer.trim()).length ?? 0)
 async function previewRole() {
   busy.value = true
@@ -143,6 +150,25 @@ function removeModule() {
   if (!confirm('从草稿移除此模块？已发布的模块不能在新版本中删除。')) return
   app.value.definition.modules.splice(index.value, 1)
   index.value = 0
+}
+function addLayout() {
+  const layouts = mod.value.layouts ??= []
+  const view = layouts.some(l => l.view==='DESKTOP' && l.role==='*') ? 'CARD' : 'DESKTOP'
+  const role = layouts.some(l => l.view===view && l.role==='*') ? '' : '*'
+  layouts.push({ view, role, order: mod.value.fields.map(f => f.id), hidden: [] })
+}
+function removeField(index: number) {
+  const [removed] = mod.value.fields.splice(index, 1)
+  for (const layout of mod.value.layouts ?? []) {
+    layout.order = orderedFields(mod.value.fields, layout.order).map(f => f.id)
+    layout.hidden = layout.hidden.filter(id => id !== removed.id)
+  }
+}
+function setRequired(f: Field, required: boolean) {
+  f.required = required
+  if (required) {
+    for (const layout of mod.value.layouts ?? []) layout.hidden = layout.hidden.filter(id => id !== f.id)
+  }
 }
 function changeType(f: Field) {
   f.snapshot = null
@@ -267,7 +293,7 @@ async function publishCandidate() {
         <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />移除模块</button>
       </div>
       <div class="examples">
-        <button v-for="v in ['字段','状态与动作','岗位权限','待办与领取','分账','跨单分配','报表','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
+        <button v-for="v in ['字段','状态与动作','岗位权限','列表布局','待办与领取','分账','跨单分配','报表','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
       </div>
       <template v-if="tab === '字段'">
         <p>每个字段都是表单中的一项，也会显示为列表的一列。</p>
@@ -276,8 +302,9 @@ async function publishCandidate() {
           <label>类型<select v-model="f.type" @change="changeType(f)">
             <option v-for="(label,type) in kinds" :key="type" :value="type">{{ label }}</option>
           </select></label>
-          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision || f.snapshot || f.type==='STATE')" v-model="f.required">必填</label>
-          <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="mod.fields.splice(i,1)"><Delete /></button>
+          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision || f.snapshot || f.type==='STATE')"
+            :checked="f.required" @change="setRequired(f,($event.target as HTMLInputElement).checked)">必填</label>
+          <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="removeField(i)"><Delete /></button>
           <label v-if="f.type === 'CHOICE' || f.type === 'STATE'" class="full">{{ f.type==='STATE' ? '维度状态，用逗号隔开，首项为初始值。请在「状态与动作」中配置流转。' : '选项，用逗号隔开' }}
             <input :value="f.options.join('，')" @change="f.options=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
           </label>
@@ -396,6 +423,18 @@ async function publishCandidate() {
         <button class="link" :disabled="!!(mod.allocation || mod.ledger?.reservation) && !!mod.actions.length" @click="addAction"><Plus />添加动作</button>
       </template>
       <ReportEditor v-else-if="tab==='报表'" :definition="app.definition" />
+      <template v-else-if="tab==='列表布局'">
+        <p>同一终端优先使用指定岗位的布局，否则使用全员默认（*）。未配置时按字段顺序显示。个人列设置可以覆盖布局，但不能改变权限。</p>
+        <section v-for="(layout,i) in mod.layouts" :key="i" class="rule">
+          <div class="row-line">
+            <label>布局终端<select v-model="layout.view"><option value="DESKTOP">电脑列表</option><option value="CARD">手机卡片</option></select></label>
+            <label>适用岗位<input v-model.trim="layout.role" maxlength="40" placeholder="* 表示全员默认"></label>
+            <button @click="mod.layouts?.splice(i,1)">移除布局</button>
+          </div>
+          <ColumnPicker :fields="mod.fields" :model-value="layout" @update:model-value="Object.assign(layout,$event)" />
+        </section>
+        <button class="link" :disabled="(mod.layouts?.length ?? 0)>=40" @click="addLayout"><Plus />添加布局</button>
+      </template>
       <template v-else-if="tab==='需求与确认'">
         <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
         <label>原始需求<textarea v-model="app.definition.source" maxlength="4000" rows="5"></textarea></label>
@@ -558,6 +597,8 @@ async function publishCandidate() {
           <input disabled :placeholder="f.type==='CHOICE' ? f.options.join(' / ') : kinds[f.type]">
         </label>
       </div>
+      <p>电脑列表：{{ previewColumns('DESKTOP') }}</p>
+      <p>手机卡片：{{ previewColumns('CARD') }}</p>
       <p>新记录的初始状态为「{{ previewModule.states[0] }}」。</p>
       <p v-for="a in previewModule.actions" :key="a.name">{{ explain(previewModule,a) }}</p>
     </template>

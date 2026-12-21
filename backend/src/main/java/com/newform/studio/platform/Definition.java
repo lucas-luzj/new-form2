@@ -242,9 +242,36 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
+    public enum View { DESKTOP, CARD }
+    public record Layout(View view, String role, List<String> order, List<String> hidden) {
+        private void validate(Module module) {
+            require(view != null && validRole(role) && !role.isBlank(), "请选择布局终端及岗位");
+            unique(order, Function.identity(), 1, 60, "布局字段");
+            unique(hidden, Function.identity(), 0, 59, "隐藏列");
+            for (String id : order) module.field(id);
+            require(order.containsAll(hidden) && hidden.size() < module.fields.size()
+                    && hidden.stream().noneMatch(id -> module.field(id).required), "布局不能隐藏必填字段、未配置字段或全部字段");
+        }
+
+        private Layout project(List<Field> allowed) {
+            var ids = allowed.stream().map(Field::id).toList();
+            var visibleOrder = order.stream().filter(ids::contains).toList();
+            var omitted = hidden.stream().filter(ids::contains).toList();
+            return new Layout(view, role, visibleOrder, omitted.size() == ids.size() ? List.of() : omitted);
+        }
+    }
+
     public record Module(String id, String name, List<Field> fields, List<String> states,
                          List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
-                         Reminder reminder, Claim claim, Allocation allocation) {
+                         Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts) {
+        public Module {
+            if (layouts == null) layouts = List.of();
+        }
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
+                      Reminder reminder, Claim claim, Allocation allocation) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, ledger, reminder, claim, allocation, List.of());
+        }
         public Module(String id, String name, List<Field> fields, List<String> states,
                       List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
                       Reminder reminder, Claim claim) {
@@ -271,6 +298,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         Module project(Platform.User user, Definition app) {
             var allowed = fields.stream().filter(f -> f.visible(user)
                     && (f.target == null || app.module(f.target).readable(user))).toList();
+            var selected = new java.util.EnumMap<View, Layout>(View.class);
+            for (var layout : layouts) {
+                if (layout.role.equals("*")) selected.putIfAbsent(layout.view, layout);
+                else if (!user.admin() && user.role().equals(layout.role)) selected.put(layout.view, layout);
+            }
             return new Module(id, name, allowed, states, actions.stream()
                     .filter(a -> user.allows(a.role) && (a.when == null || field(a.when.field).visible(user))
                             && a.transitions.stream().allMatch(t -> field(t.field).visible(user))
@@ -278,7 +310,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                             .allMatch(s -> s.when == null || field(s.when.field).visible(user)))).toList(),
                     readRole, writeRole, scope, ledger,
                     reminder != null && field(reminder.date).visible(user) && (reminder.origin == null
-                            || allowed.contains(field(reminder.origin.reference))) ? reminder : null, claim, allocation);
+                            || allowed.contains(field(reminder.origin.reference))) ? reminder : null, claim, allocation,
+                    selected.values().stream().map(layout -> layout.project(allowed)).toList());
         }
 
         List<Action> available(String state, Map<String, String> values) {
@@ -479,6 +512,13 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             require(scope != null && validRole(readRole) && validRole(writeRole), name + "：请检查权限范围");
             unique(fields, Field::id, 1, 60, name + "字段标识");
             unique(fields, Field::label, 1, 60, name + "字段名称");
+            require(layouts.size() <= 40, "每个模块最多配置 40 份布局");
+            var audiences = new HashSet<List<String>>();
+            for (var layout : layouts) {
+                require(layout != null, "布局不能为空");
+                layout.validate(this);
+                require(audiences.add(List.of(layout.view.name(), layout.role)), "同一终端和岗位不能重复配置布局");
+            }
             unique(states, Function.identity(), 1, 30, name + "状态");
             unique(actions, Action::name, 0, 60, name + "动作");
             for (Field field : fields) {

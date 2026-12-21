@@ -36,13 +36,27 @@ export interface Action {
   aiExposed?: boolean
   approval?: { approved: string; steps: Step[]; partial?: boolean } | null
 }
+export interface Columns { order: string[]; hidden: string[] }
+export interface Layout extends Columns { view: 'DESKTOP' | 'CARD'; role: string }
 export interface Module {
   id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
   allocation?: Allocation | null
+  layouts?: Layout[]
   reminder?: { date: string; state: string; calendar?: WorkCalendar | null; origin?: { reference: string; state: string } | null } | null
   claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
+}
+export function orderedFields(fields: Field[], order: string[]) {
+  const byId = new Map(fields.map(f => [f.id, f]))
+  return [...new Set([...order, ...byId.keys()])].map(id => byId.get(id)).filter((f): f is Field => !!f)
+}
+export function defaultColumns(module: Module, view: Layout['view'], role: string): Columns {
+  const layouts = module.layouts?.filter(layout => layout.view === view)
+  const layout = layouts?.find(layout => layout.role === role) ?? layouts?.find(layout => layout.role === '*')
+  const fields = orderedFields(module.fields, layout?.order ?? [])
+  const hidden = fields.filter(f => !f.required && layout?.hidden.includes(f.id)).map(f => f.id)
+  return { order: fields.map(f => f.id), hidden: hidden.length === fields.length ? [] : hidden }
 }
 export interface Definition {
   bdl: 1; name: string; modules: Module[]

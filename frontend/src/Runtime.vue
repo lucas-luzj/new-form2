@@ -7,7 +7,7 @@ import Assistant from './Assistant.vue'
 import ListPreferences from './ListPreferences.vue'
 import ScanDesk from './ScanDesk.vue'
 import type { Metric, ReportGroup } from './platform'
-import { api, can, condition, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
+import { api, can, condition, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
 defineEmits<{ close: [] }>()
@@ -22,8 +22,13 @@ const channels = { DESKTOP: '电脑列表', CARD: '手机卡片', SCAN: '扫码�
 const scanning = ref(false)
 const scanned = ref('')
 const scanFields = computed(() => mod.value.fields.filter(f => ['TEXT','NUMBER','CHOICE'].includes(f.type)))
-const layoutKey = computed(() => props.sandbox ? null :
-  `newform:columns:${props.user.id}:${props.app.id}:${mod.value.id}:${mobile.value ? 'card' : 'desktop'}`)
+const layoutKey = computed(() => {
+  if (props.sandbox) return null
+  const key = `newform:columns:${props.user.id}:${props.app.id}:${mod.value.id}:${mobile.value ? 'card' : 'desktop'}`
+  const specific = mod.value.layouts?.some(l => l.view === (mobile.value ? 'CARD' : 'DESKTOP') && l.role === props.user.role)
+  return !props.user.admin && specific ? `${key}:${props.user.role}` : key
+})
+const defaults = computed(() => defaultColumns(mod.value, mobile.value ? 'CARD' : 'DESKTOP', props.user.admin ? '*' : props.user.role))
 const columns = ref(mod.value.fields)
 const shown = computed(() => scanning.value ? mod.value.fields : columns.value)
 watch(mod, () => { scanning.value = false })
@@ -242,7 +247,7 @@ async function showHistory(row: Row) {
         <option value="">全部状态</option><option v-for="s in mod.states" :key="s">{{ s }}</option>
       </select>
       <button @click="refresh"><Refresh />刷新</button>
-      <ListPreferences :fields="mod.fields" :mobile="mobile" :storage-key="layoutKey" @change="columns=$event" />
+      <ListPreferences :fields="mod.fields" :mobile="mobile" :storage-key="layoutKey" :defaults="defaults" @change="columns=$event" />
       <button v-if="focused" @click="focused=undefined">显示全部记录</button>
       <button v-if="assigned || rows.some(r=>r.pending)" :aria-pressed="assigned" @click="assigned=!assigned">待我审批 · {{ rows.filter(r=>r.pending?.assigned).length }}</button>
       <RecordTools :key="mod.id" :module="mod" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"

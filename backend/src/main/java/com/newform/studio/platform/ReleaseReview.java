@@ -176,6 +176,9 @@ final class ReleaseReview {
             if (!Objects.equals(old == null ? null : old.claim(), m.claim())) changes.add(prefix + "领取或回收规则变化，请核对岗位与期限");
             if (!Objects.equals(old == null ? null : old.ledger(), m.ledger())) changes.add(prefix + "分账或盘点权限变化");
             if (old == null && m.allocation() != null) changes.add(prefix + "新增跨单分配");
+            if (!m.layouts().equals(old == null ? List.of() : old.layouts())) {
+                changes.add(prefix + "列表布局变化，现有 " + m.layouts().size() + " 份，不改变字段授权");
+            }
         }
         return changes;
     }

@@ -70,7 +70,7 @@
 .platform .filters select { max-width: 160px; }
 .platform .filters input { flex: 1; min-width: 100px; }
 .platform .filters dialog input[type=checkbox] { flex: none; min-width: 0; }
-.platform .filters dialog label.check { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.platform .row-line label.check { display: flex; flex-direction: row; align-items: center; gap: 8px; }
 .platform .runtime .rule form input { min-width: 0; }
 .platform .table-wrap { overflow-x: auto; }
 .platform table { table-layout: auto; }

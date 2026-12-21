@@ -251,7 +251,7 @@ class WorkspaceController {
             require(definition.source().isEmpty() && definition.decisions().stream().allMatch(d -> d.answer().isEmpty()),
                     "模型不能代替用户确认制度或提供原文");
             require(definition.modules().stream().allMatch(m -> m.readRole().isEmpty() && m.writeRole().isEmpty()
-                            && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null
+                            && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null && m.layouts().isEmpty()
                             && m.actions().stream().allMatch(a -> a.role().isEmpty() && !a.aiExposed() && a.approval() == null && a.move() == null)
                             && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty() && f.snapshot() == null)),
                     "模型不能授予权限");
