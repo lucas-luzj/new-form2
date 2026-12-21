@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type Version } from './platform'
+import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type Sandbox, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
+import Rehearsal from './Rehearsal.vue'
 import Trial from './Trial.vue'
 
 const props = defineProps<{ initial: Application; signedIn: boolean }>()
@@ -14,6 +15,7 @@ const mod = computed(() => app.value.definition.modules[index.value])
 const tab = ref('字段')
 const message = ref('')
 const busy = ref(false)
+const sandbox = ref<Sandbox>()
 const saved = ref(JSON.stringify(app.value))
 const dirty = computed(() => JSON.stringify(app.value) !== saved.value)
 const preview = ref<HTMLDialogElement>()
@@ -68,6 +70,15 @@ function toggleAllocation() {
   }
 }
 
+async function rehearse() {
+  busy.value = true
+  message.value = ''
+  try {
+    sandbox.value = await api<Sandbox>('rehearsals', app.value.definition)
+  } catch (e) {
+    message.value = (e as Error).message
+  } finally { busy.value = false }
+}
 async function showVersions() {
   busy.value = true
   message.value = ''
@@ -170,11 +181,14 @@ async function save(publish: boolean, migrate = false) {
 </script>
 
 <template>
+  <Rehearsal v-if="sandbox" :initial="sandbox" @close="sandbox=undefined" />
+  <template v-else>
   <div class="heading">
     <div><button class="link" @click="close"><Back />应用中心</button><h1>设计应用 <span class="badge">{{ dirty ? '未保存' : app.revision ? `修订 ${app.revision}` : '新建' }}</span></h1></div>
     <div class="actions">
       <button v-if="app.active" :disabled="busy" @click="showVersions">发布历史</button>
       <Trial v-if="signedIn && !busy" :key="mod.id" :app="app" :module="mod" />
+      <button v-if="signedIn" :disabled="busy" @click="rehearse">发布前彩排</button>
       <button :disabled="busy" @click="role=''; projection=undefined; previewError=''; preview?.showModal()"><View />预览</button>
       <button @click="downloadDefinition(app.definition)"><Download />导出</button>
       <button :disabled="busy" @click="save(false)"><Check />保存草稿</button>
@@ -475,4 +489,5 @@ async function save(publish: boolean, migrate = false) {
     </section>
     <button @click="snapshots?.close()">关闭</button>
   </dialog>
+  </template>
 </template>

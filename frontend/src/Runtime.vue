@@ -4,7 +4,7 @@ import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
 import { api, can, condition, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
-const props = defineProps<{ app: Application; user: User; focus?: Todo }>()
+const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
 defineEmits<{ close: [] }>()
 const modules = props.app.definition.modules
 const mod = ref(modules.find(m=>m.id===props.focus?.module) ?? modules[0])
@@ -33,7 +33,8 @@ const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
 const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
   && (f.id === m.allocation?.demand.reference || f.id === m.allocation?.supply.reference)))?.allocation?.unit)
-const path = (key: string) => `apps/${props.app.id}/${key}`
+const prefix = props.sandbox ? `rehearsals/${props.sandbox}/${props.user.id}/` : ''
+const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
 const visible = computed(() => rows.value.filter(row =>
   (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned) && (!status.value || row.state === status.value) && mod.value.fields.some(f =>
@@ -164,8 +165,8 @@ async function showHistory(row: Row) {
 
 <template>
   <div class="heading">
-    <div><button class="link" @click="$emit('close')"><Back />应用中心</button>
-      <h1>{{ app.definition.name }} <span class="badge">运行中 · v{{ app.active }}</span></h1>
+    <div><button class="link" @click="$emit('close')"><Back />{{ sandbox ? '返回设计' : '应用中心' }}</button>
+      <h1>{{ app.definition.name }} <span class="badge">{{ sandbox ? '彩排中' : `运行中 · v${app.active}` }}</span></h1>
     </div>
     <button v-if="canCreate" class="primary" :disabled="busy" @click="edit()"><Plus />新建{{ mod.name }}</button>
   </div>

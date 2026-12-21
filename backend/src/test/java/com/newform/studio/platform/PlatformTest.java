@@ -117,6 +117,7 @@ class PlatformTest {
                 verifyAssignments(store, runtime, admin, worker, other);
                 verifyRecycle(store, runtime, admin, worker);
                 verifyNotifications(store, admin, worker, other);
+                verifyRehearsal(store, admin, worker, id);
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
                 verifyDecisions(store, runtime, admin, worker);
                 verifyConversion(store, runtime, admin, worker);
@@ -667,6 +668,42 @@ class PlatformTest {
         assertThat(Notifications.dispatch(db)).isOne();
         assertThat(Notifications.failures(db, admin)).isEmpty();
         assertThat(Notifications.unread(store, worker)).extracting(Notifications.Notice::id).containsOnlyOnce(failed);
+    }
+
+    private void verifyRehearsal(Platform store, Platform.User admin, Platform.User worker, UUID live) {
+        var rehearsals = new Rehearsals(store);
+        var count = store.apps(admin, false).size();
+        var messages = store.db.fetchSingle("select count(*) from nf_outbox").get(0, int.class);
+        assertThatThrownBy(() -> rehearsals.start(worker, approval("5000"))).isInstanceOf(ResponseStatusException.class);
+        var session = rehearsals.start(admin, approval("5000"));
+        var id = session.id();
+        try {
+            var manager = rehearsals.add(admin, id, new Rehearsals.Member("模拟主管", "模拟部门", "主管"));
+            assertThat(manager.members()).hasSize(2);
+            assertThatThrownBy(() -> rehearsals.as(worker, id, manager.actor().id())).isInstanceOf(ResponseStatusException.class);
+            assertThatThrownBy(() -> rehearsals.run(admin, id, p -> new Records(p).list(session.actor(), live, "job", 2)))
+                    .isInstanceOf(ResponseStatusException.class);
+            UUID app = session.app().id();
+            var submitted = rehearsals.run(admin, id, p -> {
+                var runtime = new Records(p);
+                var row = runtime.execute(session.actor(), app, "order", create(Map.of("cost", "4000")));
+                return runtime.execute(session.actor(), app, "order", act(row, "送审", null));
+            });
+            assertThat(rehearsals.as(admin, id, manager.actor().id()).messages()).isOne();
+            var done = rehearsals.run(admin, id, p -> new Records(p).execute(manager.actor(), app,
+                    "order", decide(submitted, 1, Operation.APPROVE)));
+            assertThat(done.state()).isEqualTo("已批准");
+            assertThat(store.apps(admin, false)).hasSize(count);
+            assertThat(store.db.fetchSingle("select count(*) from nf_outbox").get(0, int.class)).isEqualTo(messages);
+            assertThatThrownBy(() -> new Records(store).list(admin, app, "order", 1)).isInstanceOf(ResponseStatusException.class);
+            store.db.execute("update nf_rehearsal set expires_at=current_timestamp where id=?", id);
+            assertThatThrownBy(() -> rehearsals.as(admin, id, manager.actor().id())).isInstanceOf(ResponseStatusException.class);
+            rehearsals.expire();
+            assertThat(store.db.fetchSingle("select to_regnamespace(?) is null", "sim_" + id.toString().replace("-", ""))
+                    .get(0, boolean.class)).isTrue();
+        } finally {
+            rehearsals.close(admin, id);
+        }
     }
 
     private Definition quotes(Kind type) {

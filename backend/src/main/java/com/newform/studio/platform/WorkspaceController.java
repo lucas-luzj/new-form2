@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiFunction;
 
 import static com.newform.studio.platform.Definition.require;
 import static org.springframework.http.HttpStatus.*;
@@ -45,12 +46,14 @@ class WorkspaceController {
 
     private final Platform platform;
     private final Records records;
+    private final Rehearsals rehearsals;
     private final ModelDrafts model;
 
     WorkspaceController(@Value("${NEWFORM_DB_URL}") String url, @Value("${NEWFORM_DB_USER}") String user,
                         @Value("${NEWFORM_DB_PASSWORD}") String password, JsonMapper mapper, ModelDrafts model) {
         this.platform = new Platform(url, user, password, mapper);
         this.records = new Records(platform);
+        this.rehearsals = new Rehearsals(platform);
         this.model = model;
     }
 
@@ -68,6 +71,11 @@ class WorkspaceController {
     @Scheduled(fixedDelay = 5000)
     void deliverNotices() {
         Notifications.dispatch(platform.db);
+    }
+
+    @Scheduled(fixedDelay = 60000)
+    void expireRehearsals() {
+        rehearsals.expire();
     }
 
     private User signIn(User user, HttpServletRequest request) {
@@ -248,18 +256,50 @@ class WorkspaceController {
         return platform.compare(current(session), trial);
     }
 
-    @GetMapping("/apps/{app}/{module}")
-    List<Records.Row> rows(HttpSession session, @PathVariable UUID app, @PathVariable String module, @RequestParam int release) {
-        return records.list(current(session), app, module, release);
+    @PostMapping(value = "/rehearsals", consumes = APPLICATION_JSON_VALUE)
+    Rehearsals.Session rehearse(HttpSession session, @RequestBody Definition definition) {
+        return rehearsals.start(current(session), definition);
     }
 
-    @PostMapping(value = "/apps/{app}/{module}", consumes = APPLICATION_JSON_VALUE)
-    Records.Row execute(HttpSession session, @PathVariable UUID app, @PathVariable String module, @RequestBody Records.Command cmd) {
-        return records.execute(current(session), app, module, cmd);
+    @PostMapping(value = "/rehearsals/{sandbox}/members", consumes = APPLICATION_JSON_VALUE)
+    Rehearsals.Session addActor(HttpSession session, @PathVariable UUID sandbox, @RequestBody Rehearsals.Member member) {
+        return rehearsals.add(current(session), sandbox, member);
     }
 
-    @PostMapping(value = "/apps/{app}/{module}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, headers = "X-NewForm-Upload=1")
-    Records.Row upload(HttpSession session, @PathVariable UUID app, @PathVariable String module,
+    @GetMapping("/rehearsals/{sandbox}/{actor}")
+    Rehearsals.Session actor(HttpSession session, @PathVariable UUID sandbox, @PathVariable UUID actor) {
+        return rehearsals.as(current(session), sandbox, actor);
+    }
+
+    @PostMapping(value = "/rehearsals/{sandbox}/close", consumes = APPLICATION_JSON_VALUE)
+    Map<String, Boolean> closeRehearsal(HttpSession session, @PathVariable UUID sandbox) {
+        rehearsals.close(current(session), sandbox);
+        return Map.of("closed", true);
+    }
+
+    private static final String LIVE = "/apps/{app}/{module}";
+    private static final String SIM = "/rehearsals/{sandbox}/{actor}" + LIVE;
+
+    private <T> T withRecords(User owner, Map<String, String> path, BiFunction<Records, User, T> task) {
+        if (!path.containsKey("sandbox")) return task.apply(records, owner);
+        return rehearsals.run(owner, UUID.fromString(path.get("sandbox")),
+                isolated -> task.apply(new Records(isolated), isolated.user(UUID.fromString(path.get("actor")))));
+    }
+
+    @GetMapping({LIVE, SIM})
+    List<Records.Row> rows(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                           @PathVariable String module, @RequestParam int release) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.list(user, app, module, release));
+    }
+
+    @PostMapping(value = {LIVE, SIM}, consumes = APPLICATION_JSON_VALUE)
+    Records.Row execute(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                        @PathVariable String module, @RequestBody Records.Command cmd) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.execute(user, app, module, cmd));
+    }
+
+    @PostMapping(value = {LIVE, SIM}, consumes = MediaType.MULTIPART_FORM_DATA_VALUE, headers = "X-NewForm-Upload=1")
+    Records.Row upload(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app, @PathVariable String module,
                        @RequestParam String command, @RequestParam MultiValueMap<String, MultipartFile> files) throws IOException {
         var user = current(session);
         Records.Command cmd;
@@ -276,14 +316,14 @@ class WorkspaceController {
             for (var part : entry.getValue()) group.add(new Attachments.Upload(part.getOriginalFilename(), part.getBytes()));
             uploads.put(entry.getKey().substring(5), group);
         }
-        return records.execute(user, app, module, cmd, uploads);
+        return withRecords(user, path, (runtime, actor) -> runtime.execute(actor, app, module, cmd, uploads));
     }
 
-    @GetMapping("/apps/{app}/{module}/{id}/files/{field}/{file}")
-    ResponseEntity<byte[]> download(HttpSession session, @PathVariable UUID app, @PathVariable String module,
+    @GetMapping({LIVE + "/{id}/files/{field}/{file}", SIM + "/{id}/files/{field}/{file}"})
+    ResponseEntity<byte[]> download(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app, @PathVariable String module,
                                     @PathVariable UUID id, @PathVariable String field, @PathVariable UUID file,
                                     @RequestParam int release) {
-        var data = records.download(current(session), app, module, release, id, field, file);
+        var data = withRecords(current(session), path, (runtime, user) -> runtime.download(user, app, module, release, id, field, file));
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .header("Content-Disposition", ContentDisposition.attachment().filename(data.name(), StandardCharsets.UTF_8).build().toString())
                 .header("X-Content-Type-Options", "nosniff").header("Cache-Control", "private, no-store")
@@ -295,16 +335,16 @@ class WorkspaceController {
         return ResponseEntity.status(413).body(Map.of("message", "单个附件最多 5 MB，一次提交的附件最多 10 MB"));
     }
 
-    @PostMapping(value = "/apps/{app}/{module}/batch", consumes = APPLICATION_JSON_VALUE)
-    List<Records.Row> batch(HttpSession session, @PathVariable UUID app, @PathVariable String module,
+    @PostMapping(value = {LIVE + "/batch", SIM + "/batch"}, consumes = APPLICATION_JSON_VALUE)
+    List<Records.Row> batch(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app, @PathVariable String module,
                             @RequestBody List<Records.Command> commands) {
-        return records.batch(current(session), app, module, commands);
+        return withRecords(current(session), path, (runtime, user) -> runtime.batch(user, app, module, commands));
     }
 
-    @GetMapping("/apps/{app}/{module}/{id}/history")
-    List<Records.Event> history(HttpSession session, @PathVariable UUID app, @PathVariable String module,
+    @GetMapping({LIVE + "/{id}/history", SIM + "/{id}/history"})
+    List<Records.Event> history(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app, @PathVariable String module,
                                  @PathVariable UUID id, @RequestParam int release) {
-        return records.history(current(session), app, module, release, id);
+        return withRecords(current(session), path, (runtime, user) -> runtime.history(user, app, module, release, id));
     }
 
     @ExceptionHandler({IllegalArgumentException.class, HttpMessageNotReadableException.class})

@@ -49,6 +49,11 @@ class Platform {
     final JsonMapper mapper;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
 
+    Platform(DSLContext scoped, JsonMapper mapper) {
+        this.db = scoped;
+        this.mapper = mapper;
+    }
+
     Platform(String url, String user, String password, JsonMapper mapper) {
         var source = new PGSimpleDataSource();
         source.setURL(url);
