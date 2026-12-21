@@ -2,7 +2,7 @@
 import { computed, ref, onMounted } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
-import { api, can, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
+import { api, can, condition, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
 const props = defineProps<{ app: Application; user: User; focus?: Todo }>()
 defineEmits<{ close: [] }>()
@@ -27,7 +27,8 @@ const details = ref<Details>({})
 const uploads = ref<Record<string, File[]>>({})
 const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
-const regular = computed(() => mod.value.fields.filter(f => f.type !== 'DETAIL' && f.type !== 'FORMULA' && f.type !== 'FILE'))
+const regular = computed(() => mod.value.fields.filter(f => !['DETAIL','FORMULA','FILE','DECISION'].includes(f.type)))
+const decisions = computed(() => mod.value.fields.filter(f => f.decision))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
 const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
@@ -74,7 +75,7 @@ function edit(row?: Row) {
   uploads.value = {}
   editing.value = row
   values.value = { ...row?.values }
-  for (const f of mod.value.fields) if (f.formula) delete values.value[f.id]
+  for (const f of mod.value.fields) if (f.formula || f.decision) delete values.value[f.id]
   details.value = {}
   for (const f of lines.value) {
     delete values.value[f.id]
@@ -228,7 +229,14 @@ async function showHistory(row: Row) {
       </table>
     </div>
     <div v-if="!visible.length && !error" class="empty">{{ busy ? '正在加载…' : search || status ? '没有匹配的记录' : '暂无记录' }}</div>
-    <details v-if="mod.actions.length"><summary>查看业务规则</summary>
+    <details v-if="mod.actions.length || decisions.length"><summary>查看业务规则</summary>
+      <div v-for="f in decisions" :key="f.id">
+        <b>{{ f.label }} · {{ f.decision?.hit === 'FIRST' ? '从上到下取首个匹配项' : '只允许命中一行' }}</b>
+        <p v-for="(row,n) in f.decision?.rows" :key="n">
+          {{ n+1 }}. 当{{ row.conditions.map(rule=>condition(mod,rule)).join('，且') }}时，结果为「{{ row.result }}」。
+        </p>
+        <p>都不匹配时，结果为「{{ f.decision?.fallback }}」。</p>
+      </div>
       <p v-for="a in mod.actions" :key="a.name">{{ explain(mod,a) }}</p>
     </details>
   </fieldset>

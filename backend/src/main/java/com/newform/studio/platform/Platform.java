@@ -190,19 +190,15 @@ class Platform {
             var values = new LinkedHashMap<String, String>();
             var lines = new ArrayList<String>();
             for (var field : module.fields()) {
-                if (field.target() != null || field.formula() != null || field.type() == Definition.Kind.FILE
+                if (field.target() != null || field.formula() != null || field.decision() != null || field.type() == Definition.Kind.FILE
                         || field.type() == Definition.Kind.DETAIL && field.total() == null) continue;
                 var input = trial.values.get(field.id());
                 if (field.parse(input) != null) values.put(field.id(), input);
             }
+            module.compute(values);
             for (var field : module.fields()) {
-                if (field.formula() == null) continue;
-                var result = field.formula().evaluate(values);
-                if (result != null) {
-                    var number = result.stripTrailingZeros().toPlainString();
-                    values.put(field.id(), number);
-                    lines.add(field.label() + "：" + number);
-                }
+                if ((field.formula() != null || field.decision() != null) && values.containsKey(field.id()))
+                    lines.add(field.label() + "：" + values.get(field.id()));
             }
             var available = module.available(trial.state, values);
             if (available.isEmpty()) lines.add("没有可用动作");

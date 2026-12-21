@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
 import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
+import DecisionEditor from './DecisionEditor.vue'
 import Trial from './Trial.vue'
 
 const props = defineProps<{ initial: Application; signedIn: boolean }>()
@@ -115,7 +116,9 @@ function changeType(f: Field) {
   f.total = f.columns[1]?.id ?? null
   f.formula = f.type === 'FORMULA' ? { left: '', op: 'MULTIPLY', right: '' } : null
   f.file = f.type === 'FILE' ? { accept: ['PDF', 'PNG', 'JPEG', 'TXT'], maxSizeKB: 2048, multiple: false } : null
-  if (f.formula) f.required = false
+  f.decision = f.type === 'DECISION'
+    ? { hit: 'FIRST', fallback: '', rows: [{ conditions: [{field:'',op:'EQ',value:''}], result:'' }] } : null
+  if (f.formula || f.decision) f.required = false
 }
 function renameState(i: number, value: string) {
   const old = mod.value.states[i]
@@ -204,7 +207,7 @@ async function save(publish: boolean, migrate = false) {
           <label>类型<select v-model="f.type" @change="changeType(f)">
             <option v-for="(label,type) in kinds" :key="type" :value="type">{{ label }}</option>
           </select></label>
-          <label class="check"><input type="checkbox" :disabled="!!f.formula" v-model="f.required">必填</label>
+          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision)" v-model="f.required">必填</label>
           <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="mod.fields.splice(i,1)"><Delete /></button>
           <label v-if="f.type === 'CHOICE'" class="full">选项，用逗号隔开
             <input :value="f.options.join('，')" @change="f.options=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
@@ -214,6 +217,7 @@ async function save(publish: boolean, migrate = false) {
               <option v-for="m in app.definition.modules" :key="m.id" :value="m.id">{{ m.name }}</option>
             </select>
           </label>
+          <DecisionEditor v-if="f.decision" v-model="f.decision" :fields="mod.fields" />
           <div v-if="f.file" class="full rule">
             <div class="row-line">
               <label v-for="(extensions,format) in formats" :key="format" class="check">

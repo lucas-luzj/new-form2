@@ -344,6 +344,12 @@ class Records {
                     operation = cmd.operation == Operation.CLAIM ? "领取" : "退回共享池";
                 } else if (cmd.operation == Operation.ACTION) {
                     if (!current.actions.contains(cmd.action)) throw new ResponseStatusException(FORBIDDEN, "状态、权限或业务条件不允许此操作");
+                    if (state.equals(current.state) && module.fields().stream().anyMatch(f -> f.decision() != null)) {
+                        var snapshot = values(module.fields(), existing);
+                        var revised = new LinkedHashMap<>(snapshot);
+                        module.compute(revised);
+                        require(snapshot.equals(revised), "判断表结果已变化，请先重新保存记录并核对结果");
+                    }
                     var action = projected.actions().stream().filter(a -> a.name().equals(cmd.action)).findFirst().orElseThrow();
                     require(action.move() != null || cmd.amount == null, "此动作不需要数量");
                     state = action.move() == null ? action.to() : new LedgerBook(app, definition, module).move(tx, current, action, cmd.amount);
@@ -383,7 +389,7 @@ class Records {
                 LedgerBook.checkOpening(tx, app, definition, module, id, cmd.values, before);
                 for (String field : cmd.values.keySet()) {
                     var f = projected.field(field);
-                    require(f.type() != DETAIL && f.formula() == null, "不能直接修改合计或公式");
+                    require(f.type() != DETAIL && f.formula() == null && f.decision() == null, "不能直接修改合计、公式或判断结果");
                 }
                 for (String field : cmd.details.keySet()) {
                     var f = module.field(field);
@@ -394,7 +400,7 @@ class Records {
                         require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
                         continue;
                     }
-                    if (f.type() == DETAIL || f.type() == FILE || f.formula() != null) continue;
+                    if (f.type() == DETAIL || f.type() == FILE || f.formula() != null || f.decision() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
                     Object value = f.parse(cmd.values.get(f.id()));
                     if (value instanceof UUID target) {
@@ -427,12 +433,16 @@ class Records {
                         tx.update(table).set(field(name("f_" + f.id()), BigDecimal.class), total).where(ID.eq(id)).execute();
                     }
                 }
-                if (module.fields().stream().anyMatch(f -> f.formula() != null)) {
+                if (module.fields().stream().anyMatch(f -> f.formula() != null || f.decision() != null)) {
                     var input = values(module.fields(), tx.select().from(table).where(ID.eq(id)).fetchSingle());
+                    module.compute(input);
                     var calculated = new LinkedHashMap<org.jooq.Field<?>, Object>();
                     for (var f : module.fields()) {
                         if (f.formula() != null) {
-                            calculated.put(field(name("f_" + f.id()), BigDecimal.class), f.formula().evaluate(input));
+                            calculated.put(field(name("f_" + f.id()), BigDecimal.class),
+                                    input.containsKey(f.id()) ? new BigDecimal(input.get(f.id())) : null);
+                        } else if (f.decision() != null) {
+                            calculated.put(field(name("f_" + f.id()), String.class), input.get(f.id()));
                         }
                     }
                     tx.update(table).set(calculated).where(ID.eq(id)).execute();

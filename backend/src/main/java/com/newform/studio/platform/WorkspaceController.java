@@ -200,6 +200,9 @@ class WorkspaceController {
                 数字和日期可用 GT GE LT LE EQ NE，其余仅 EQ NE。无动作时只有一个状态。
                 计算字段 FORMULA 为只读，required=false，formula 为 {"left":"数量字段id","op":"MULTIPLY","right":"单价字段id"}，
                 运算 ADD、SUBTRACT、MULTIPLY、DIVIDE，操作数只能是数字或明细合计。
+                判断表 DECISION 为只读，required=false，例如 decision 为 {"hit":"FIRST","fallback":"送审",
+                "rows":[{"conditions":[{"field":"次数字段id","op":"EQ","value":"1"}],"result":"直接办理"}]}。
+                同行条件全部满足才命中，FIRST 按顺序取第一行，UNIQUE 重叠时拒绝。不得引用另一判断表或附件、关联。
                 未确定的口径不得猜测。在顶层 decisions 数组返回待确认项，例如 [{"question":"免批天数按何种日历？","answer":""}]。
                 不得填写答复、source 或自行增加权限。只有明确的规则才放入动作。
                 权限交给管理员，所有 role、readRole、writeRole 用空字符串，scope 为 OWN。

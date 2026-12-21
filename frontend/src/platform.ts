@@ -1,7 +1,8 @@
-export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'FILE'
+export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'FILE' | 'DECISION'
 export const formats = { PDF: '.pdf', PNG: '.png', JPEG: '.jpg,.jpeg', TXT: '.txt' }
 export const kinds: Record<Kind, string> = {
   TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果', FILE: '附件',
+  DECISION: '判断表结果',
 }
 export const arithmetic = { ADD: '加', SUBTRACT: '减', MULTIPLY: '乘', DIVIDE: '除以' }
 export const operators = { EQ: '等于', NE: '不等于', GT: '大于', GE: '不小于', LT: '小于', LE: '不大于' }
@@ -10,8 +11,10 @@ export interface Field {
   visibleRole: string; columns: Field[]; total: string | null
   formula?: { left: string; op: keyof typeof arithmetic; right: string } | null
   file?: { accept: (keyof typeof formats)[]; maxSizeKB: number; multiple: boolean } | null
+  decision?: DecisionTable | null
 }
 export interface Rule { field: string; op: keyof typeof operators; value: string }
+export interface DecisionTable { hit: 'FIRST' | 'UNIQUE'; rows: { conditions: Rule[]; result: string }[]; fallback: string }
 export interface Ledger {
   resource: string; opening: string; quantity: string; unit: string; accounts: string[]
   reservation?: { date: string | null; year: string | null } | null
@@ -73,7 +76,7 @@ export function fresh(definition?: Definition): Application {
 export function can(user: User, role: string) {
   return user.admin || role === '*' || user.role === role
 }
-function condition(module: Module, check: Rule) {
+export function condition(module: Module, check: Rule) {
   const field = module.fields.find(f => f.id === check.field)
   return `${field?.label || '未选择字段'}${field?.total ? '合计' : ''}${operators[check.op]}「${check.value}」`
 }

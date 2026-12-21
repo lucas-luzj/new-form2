@@ -118,6 +118,7 @@ class PlatformTest {
                 verifyRecycle(store, runtime, admin, worker);
                 verifyNotifications(store, admin, worker, other);
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
+                verifyDecisions(store, runtime, admin, worker);
                 verifyConversion(store, runtime, admin, worker);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
@@ -515,6 +516,53 @@ class PlatformTest {
         assertThat(saved.getLast().actions()).isEmpty();
         assertThatThrownBy(() -> runtime.execute(worker, id, "quotes",
                 create(Map.of("price", "1", "count", "6", "average", "3")))).hasMessageContaining("公式");
+    }
+
+    private Definition extension(String threshold, Hit hit) {
+        var rules = new DecisionTable(hit, List.of(
+                new Branch(List.of(new Rule("count", Operator.EQ, "1"), new Rule("days", Operator.GE, "1"),
+                        new Rule("days", Operator.LE, threshold)), "直接办理"),
+                new Branch(List.of(new Rule("days", Operator.GE, "1")), "主管审批")), "不允许");
+        var route = new Field("route", "办理方式", Kind.DECISION, false, List.of(), null, "", List.of(), null, null, null, rules);
+        var module = new Module("extension", "延期申请", List.of(
+                new Field("count", "次数", Kind.NUMBER, true, List.of(), null),
+                new Field("days", "天数", Kind.NUMBER, true, List.of(), null), route),
+                List.of("申请", "审批中", "已办理"), List.of(
+                new Action("直接延期", "申请", "已办理", "*", new Rule("route", Operator.EQ, "直接办理")),
+                new Action("送审", "申请", "审批中", "*", new Rule("route", Operator.EQ, "主管审批"),
+                        null, new Approval("已办理", List.of(new Step("主管", false, null))))),
+                "*", "*", Scope.ALL);
+        return new Definition(1, "延期规则", List.of(module));
+    }
+
+    private void verifyDecisions(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var original = extension("7", Hit.FIRST);
+        var id = store.save(admin, new Save(null, 0, original), true).id();
+        var input = Map.of("count", "1", "days", "4");
+        var item = runtime.execute(worker, id, "extension", create(input));
+        assertThat(item.actions()).containsExactly("直接延期");
+        for (var other : List.of(Map.of("count", "1", "days", "8"), Map.of("count", "2", "days", "1"))) {
+            assertThat(runtime.execute(worker, id, "extension", create(other)).actions()).containsExactly("送审");
+        }
+        assertThat(runtime.execute(worker, id, "extension", create(Map.of("count", "2", "days", "0"))).actions()).isEmpty();
+        assertThatThrownBy(() -> runtime.execute(worker, id, "extension",
+                create(Map.of("count", "2", "days", "8", "route", "直接办理")))).hasMessageContaining("判断结果");
+        var next = extension("3", Hit.FIRST);
+        var trial = store.compare(admin, new Platform.Trial(id, 1, next, "extension", "申请", worker.role(), input));
+        assertThat(trial.published()).contains("办理方式：直接办理");
+        assertThat(trial.draft()).contains("办理方式：主管审批");
+        store.save(admin, new Save(id, 1, next), true);
+        assertThatThrownBy(() -> runtime.execute(worker, id, "extension", new Command(UUID.randomUUID(), 2, Operation.ACTION,
+                item.id(), 1, Map.of(), "直接延期"))).hasMessageContaining("重新保存");
+        var revised = runtime.execute(worker, id, "extension", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                item.id(), 1, input, null));
+        assertThat(revised.actions()).containsExactly("送审");
+        var boundary = runtime.execute(worker, id, "extension", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                item.id(), 2, Map.of("days", "3"), null));
+        assertThat(boundary.actions()).containsExactly("直接延期");
+        var unique = store.save(admin, new Save(null, 0, extension("7", Hit.UNIQUE)), true).id();
+        assertThatThrownBy(() -> runtime.execute(worker, unique, "extension", create(input))).hasMessageContaining("同时命中");
+        assertThat(runtime.list(worker, unique, "extension", 1)).isEmpty();
     }
 
     private void verifyRecycle(Platform store, Records runtime, Platform.User admin, Platform.User worker) throws Exception {
