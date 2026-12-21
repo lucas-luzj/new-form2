@@ -10,7 +10,10 @@ export interface Field {
   formula?: { left: string; op: keyof typeof arithmetic; right: string } | null
 }
 export interface Rule { field: string; op: keyof typeof operators; value: string }
-export interface Ledger { resource: string; opening: string; quantity: string; unit: string; accounts: string[] }
+export interface Ledger {
+  resource: string; opening: string; quantity: string; unit: string; accounts: string[]
+  reservation?: { date: string | null; year: string | null } | null
+}
 export interface AllocationSide { reference: string; total: string; match: string | null }
 export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string }
 export interface Move { from: string; to: string; partial: boolean }
@@ -85,7 +88,10 @@ export function explain(module: Module, action: Action) {
   }
   if (action.approval) {
     const route = action.approval.steps.map(s => `${s.when ? `若${condition(module, s.when)}则` : ''}${s.role || '未填写岗位'}${s.all ? '会签' : '或签'}`).join(' → ')
-    return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。`
+    const ledger = module.ledger
+    const reservation = ledger?.reservation
+      ? `同时从「${ledger.accounts[0]}」冻结申请量至「${ledger.accounts[1]}」，全部通过后转至「${ledger.accounts[2]}」，退回或撤回时释放。` : ''
+    return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。${reservation}`
   }
   return `${start}，转为「${action.to}」。`
 }

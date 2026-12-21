@@ -38,12 +38,18 @@ final class LedgerBook {
         for (var m : definition.modules()) {
             var ledger = m.ledger();
             if (ledger == null || !m.field(ledger.resource()).target().equals(resource.id())) continue;
-            if (!input.containsKey(ledger.opening()) && previous != null) continue;
-            var amount = (BigDecimal) resource.field(ledger.opening()).parse(input.get(ledger.opening()));
-            require(amount.signum() >= 0, "期初量不能为负数");
-            if (previous != null && amount.compareTo(new BigDecimal(previous.get(ledger.opening()))) != 0) {
-                require(tx.fetchOne("select 1 from nf_posting where app_id=? and module_id=? and resource_id=? limit 1",
-                        app, m.id(), id) == null, "已有流水，不能改动期初量");
+            var year = ledger.reservation() == null ? null : ledger.reservation().year();
+            for (var key : new String[]{ledger.opening(), year}) {
+                if (key == null || previous != null && !input.containsKey(key)) continue;
+                var value = (BigDecimal) resource.field(key).parse(input.get(key));
+                if (key.equals(year)) {
+                    require(value.stripTrailingZeros().scale() <= 0 && value.compareTo(BigDecimal.valueOf(1000)) >= 0
+                            && value.compareTo(BigDecimal.valueOf(9999)) <= 0, "额度年度须为四位整数");
+                } else require(value.signum() >= 0, "期初量不能为负数");
+                if (previous != null && value.compareTo(new BigDecimal(previous.get(key))) != 0) {
+                    require(tx.fetchOne("select 1 from nf_posting where app_id=? and module_id=? and resource_id=? limit 1",
+                            app, m.id(), id) == null, "已有流水，不能改动期初量或年度");
+                }
             }
         }
     }
@@ -52,14 +58,17 @@ final class LedgerBook {
         return UUID.fromString(row.values().get(ledger.resource()));
     }
 
-    private BigDecimal available(DSLContext tx, UUID resourceId) {
-        var opening = field(name("f_" + ledger.opening()), BigDecimal.class);
-        var initial = tx.select(opening).from(Records.tableFor(app, resource))
-                .where(field(name("id"), UUID.class).eq(resourceId)).forUpdate().fetchSingle(opening);
+    private Record lockResource(DSLContext tx, UUID resourceId) {
+        return tx.select().from(Records.tableFor(app, resource))
+                .where(field(name("id"), UUID.class).eq(resourceId)).forUpdate().fetchSingle();
+    }
+
+    private BigDecimal available(DSLContext tx, Record locked) {
+        var initial = locked.get("f_" + ledger.opening(), BigDecimal.class);
         var delta = tx.fetchOne("""
                 select coalesce(sum(case when source=? then -amount when destination=? then amount else 0 end),0)
                 from nf_posting where app_id=? and module_id=? and resource_id=?
-                """, pool, pool, app, module.id(), resourceId).get(0, BigDecimal.class);
+                """, pool, pool, app, module.id(), locked.get("id")).get(0, BigDecimal.class);
         return initial.add(delta);
     }
 
@@ -79,7 +88,7 @@ final class LedgerBook {
 
     String move(DSLContext tx, Records.Row row, Definition.Action action, String input) {
         Move move = action.move();
-        var shared = available(tx, resourceId(row));
+        var shared = available(tx, lockResource(tx, resourceId(row)));
         boolean first = pool.equals(move.from());
         var balance = first ? shared : local(tx, row.id(), move.from());
         BigDecimal amount;
@@ -96,8 +105,35 @@ final class LedgerBook {
         return !first && amount.compareTo(balance) < 0 ? row.state() : action.to();
     }
 
+    void reserve(DSLContext tx, Records.Row row, String department) {
+        var locked = lockResource(tx, resourceId(row));
+        require(module.scope() != Definition.Scope.DEPARTMENT || department.equals(locked.get("department")),
+                "额度台账和申请的负责部门不一致");
+        var rule = ledger.reservation();
+        if (rule.date() != null) {
+            int year = java.time.LocalDate.parse(row.values().get(rule.date())).getYear();
+            require(locked.get("f_" + rule.year(), BigDecimal.class).compareTo(BigDecimal.valueOf(year)) == 0,
+                    "额度年度须与业务发生日期一致：" + year);
+        }
+        var amount = new BigDecimal(row.values().get(ledger.quantity()));
+        var remaining = available(tx, locked);
+        require(amount.signum() > 0 && amount.compareTo(remaining) <= 0,
+                "申请量须为正数且不能超过可用额度 " + decimal(remaining) + " " + ledger.unit());
+        append(tx, row, pool, ledger.accounts().get(1), amount, null);
+    }
+
+    void settle(DSLContext tx, Records.Row row, boolean approved) {
+        lockResource(tx, resourceId(row));
+        var frozen = ledger.accounts().get(1);
+        var amount = local(tx, row.id(), frozen);
+        require(amount.signum() > 0 && amount.compareTo(new BigDecimal(row.values().get(ledger.quantity()))) == 0,
+                "冻结余额与申请量不一致，不能结算");
+        append(tx, row, frozen, approved ? ledger.accounts().get(2) : pool, amount, null);
+    }
+
     String reverse(DSLContext tx, Records.Row row, int revision) {
-        BigDecimal shared = available(tx, resourceId(row));
+        require(ledger.reservation() == null, "审批占用不能单独冲销");
+        BigDecimal shared = available(tx, lockResource(tx, resourceId(row)));
         var original = tx.fetchOne("""
                 select * from nf_posting p where app_id=? and module_id=? and record_id=? and reverses is null
                 and not exists (select 1 from nf_posting r where r.app_id=p.app_id and r.module_id=p.module_id
@@ -147,7 +183,7 @@ final class LedgerBook {
                         : values.getOrDefault(account, BigDecimal.ZERO)));
             }
             var stack = active.get(row.id());
-            result.put(row.id(), new Position(balances, admin && stack != null ? stack.peek() : null));
+            result.put(row.id(), new Position(balances, admin && ledger.reservation() == null && stack != null ? stack.peek() : null));
         }
         return result;
     }

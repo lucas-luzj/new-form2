@@ -112,6 +112,7 @@ class PlatformTest {
                 verifyPostings(store, runtime, admin, worker);
                 verifyAllocations(store, runtime, admin, worker, other);
                 verifyApprovals(store, runtime, admin, worker, other);
+                verifyReservations(store, runtime, admin, worker);
                 verifyAssignments(store, runtime, admin, worker, other);
                 verifyRecycle(store, runtime, admin, worker);
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
@@ -350,6 +351,63 @@ class PlatformTest {
         assertThat(approved.pending()).isNull();
         assertThat(store.versions(admin, id).getLast().waiting()).isZero();
         assertThat(runtime.inbox(worker)).isEmpty();
+    }
+
+    private void verifyReservations(Platform store, Records runtime, Platform.User admin, Platform.User worker) throws Exception {
+        var budget = new Module("budget", "额度", List.of(
+                new Field("year", "年度", Kind.NUMBER, true, List.of(), null),
+                new Field("initial", "期初", Kind.NUMBER, true, List.of(), null)),
+                List.of("登记"), List.of(), "*", "*", Scope.DEPARTMENT);
+        var flow = new Approval("已批准", List.of(new Step("审核员", false, null), new Step("出纳", false, null)));
+        var order = new Module("bill", "申请", List.of(
+                new Field("date", "发生日期", Kind.DATE, true, List.of(), null),
+                new Field("budget", "额度", Kind.REFERENCE, true, List.of(), "budget"),
+                new Field("cost", "费用", Kind.NUMBER, true, List.of(), null)),
+                List.of("草稿", "审批中", "已批准"), List.of(new Action("提交", "草稿", "审批中", "*", null, null, flow)),
+                "*", "*", Scope.DEPARTMENT, new Ledger("budget", "initial", "cost", "元",
+                List.of("可用", "冻结", "已用"), new Reservation("date", "year")));
+        var definition = new Definition(1, "额度审批", List.of(budget, order));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        var old = runtime.execute(worker, id, "budget", create(Map.of("year", "2026", "initial", "5000")));
+        var next = runtime.execute(worker, id, "budget", create(Map.of("year", "2027", "initial", "5000")));
+        var bad = runtime.execute(worker, id, "bill", create(Map.of("budget", next.id().toString(),
+                "cost", "3000", "date", "2026-12-28")));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "bill", act(bad, "提交", null))).hasMessageContaining("年度");
+        var input = Map.of("budget", old.id().toString(), "cost", "3000", "date", "2026-12-28");
+        var one = runtime.execute(worker, id, "bill", create(input));
+        assertThatThrownBy(() -> runtime.execute(worker, id, "bill", act(one, "提交", null))).hasMessageContaining("审核员");
+        assertThat(store.db.fetchSingle("select count(*) from nf_posting where app_id=?", id).get(0, int.class)).isZero();
+        var reviewer = store.account(new Account("审核甲", UUID.randomUUID().toString(), worker.department(), "审核员"), false);
+        var cashier = store.account(new Account("出纳乙", UUID.randomUUID().toString(), worker.department(), "出纳"), false);
+        var two = runtime.execute(worker, id, "bill", create(input));
+        race(() -> runtime.execute(worker, id, "bill", act(one, "提交", null)),
+                () -> runtime.execute(worker, id, "bill", act(two, "提交", null)), "可用额度");
+        var rows = runtime.list(admin, id, "bill", 1);
+        var held = rows.stream().filter(r -> r.pending() != null).findFirst().orElseThrow();
+        assertThat(held.position().balances()).isEqualTo(Map.of("可用", "2000", "冻结", "3000", "已用", "0"));
+        assertThat(held.position().reversible()).isNull();
+        assertThat(rows.stream().filter(r -> r.id().equals(bad.id())).findFirst().orElseThrow()
+                .position().balances()).containsEntry("可用", "5000");
+        assertThatThrownBy(() -> runtime.execute(admin, id, "bill", new Command(UUID.randomUUID(), 1, Operation.REVERSE,
+                held.id(), held.revision(), Map.of(), null, Map.of(), null, held.revision()))).hasMessageContaining("单独冲销");
+        var withdrawn = runtime.execute(worker, id, "bill", decide(held, 1, Operation.WITHDRAW));
+        assertThat(withdrawn.position().balances()).containsEntry("可用", "5000").containsEntry("冻结", "0");
+        var resubmitted = runtime.execute(worker, id, "bill", act(withdrawn, "提交", null));
+        var reviewed = runtime.execute(reviewer, id, "bill", decide(resubmitted, 1, Operation.APPROVE));
+        assertThat(reviewed.position()).isEqualTo(held.position());
+        var rejected = runtime.execute(cashier, id, "bill", decide(reviewed, 1, Operation.REJECT));
+        assertThat(rejected.position()).isEqualTo(withdrawn.position());
+        var submitted = runtime.execute(worker, id, "bill", act(rejected, "提交", null));
+        var checked = runtime.execute(reviewer, id, "bill", decide(submitted, 1, Operation.APPROVE));
+        store.save(admin, new Save(id, 1, definition), true);
+        var finish = decide(checked, 2, Operation.APPROVE);
+        var approved = runtime.execute(cashier, id, "bill", finish);
+        assertThat(runtime.execute(cashier, id, "bill", finish)).isEqualTo(approved);
+        assertThat(approved.position().balances()).isEqualTo(Map.of("可用", "2000", "冻结", "0", "已用", "3000"));
+        assertThat(approved.state()).isEqualTo("已批准");
+        assertThat(runtime.history(worker, id, "bill", 2, approved.id()).getLast().entry().destination()).isEqualTo("已用");
+        assertThatThrownBy(() -> runtime.execute(worker, id, "budget", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
+                old.id(), 1, Map.of("year", "2027"), null))).hasMessageContaining("年度");
     }
 
     private void verifyAssignments(Platform store, Records runtime, Platform.User admin, Platform.User worker,

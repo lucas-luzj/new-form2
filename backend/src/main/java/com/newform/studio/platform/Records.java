@@ -320,6 +320,9 @@ class Records {
                     state = action.move() == null ? action.to() : new LedgerBook(app, definition, module).move(tx, current, action, cmd.amount);
                     if (module.allocation() != null) AllocationBook.apply(tx, app, definition, module, current, null);
                     if (action.approval() != null) {
+                        if (module.ledger() != null) {
+                            new LedgerBook(app, definition, module).reserve(tx, current, existing.get(DEPT));
+                        }
                         Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
                     }
                     operation = cmd.action;
@@ -336,6 +339,9 @@ class Records {
                     operation = "修改";
                 } else {
                     state = Approvals.decide(tx, app, module, current, user, cmd.operation);
+                    if (module.ledger() != null && !state.equals(current.state)) {
+                        new LedgerBook(app, definition, module).settle(tx, current, cmd.operation == Operation.APPROVE);
+                    }
                     operation = switch (cmd.operation) {
                         case APPROVE -> "审批通过";
                         case REJECT -> "审批退回";
@@ -366,6 +372,13 @@ class Records {
                         var linked = definition.module(f.target());
                         require(tx.fetchExists(tableFor(app, linked), scope(user, linked).and(ID.eq(target))),
                                 f.label() + "不存在或不可见");
+                        if (module.ledger() != null && module.scope() == Definition.Scope.DEPARTMENT
+                                && f.id().equals(module.ledger().resource())) {
+                            String department = cmd.operation == Operation.CREATE ? user.department()
+                                    : tx.select(DEPT).from(table).where(ID.eq(id)).fetchSingle(DEPT);
+                            require(tx.fetchExists(tableFor(app, linked), ID.eq(target).and(DEPT.eq(department))),
+                                    "额度台账和申请的负责部门不一致");
+                        }
                     }
                     changes.put(field(name("f_" + f.id()), type(f)), value);
                 }

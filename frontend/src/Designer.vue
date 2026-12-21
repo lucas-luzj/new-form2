@@ -84,14 +84,15 @@ function restore(version: Version) {
   tab.value = '字段'
   snapshots.value?.close()
 }
-function toggleLedger() {
+function toggleLedger(reserve = false) {
   if (mod.value.ledger) {
     if (!confirm('移除当前分账设置和动作的账户绑定？')) return
     mod.value.ledger = null
     mod.value.actions.forEach(a => a.move = null)
   } else {
-    mod.value.ledger = { resource: resources.value[0]?.id || '', opening: '', quantity: quantities.value[0]?.id || '', unit: '', accounts: ['可用', '占用'] }
-    mod.value.actions.forEach(a => a.move = { from: '', to: '', partial: false })
+    mod.value.ledger = { resource: resources.value[0]?.id || '', opening: '', quantity: quantities.value[0]?.id || '', unit: '',
+      accounts: reserve ? ['可用', '冻结', '已用'] : ['可用', '占用'], reservation: reserve ? { date: null, year: null } : null }
+    if (!reserve) mod.value.actions.forEach(a => a.move = { from: '', to: '', partial: false })
   }
 }
 
@@ -128,7 +129,7 @@ function renameState(i: number, value: string) {
 function addAction() {
   const states = mod.value.states
   if (states.length === 1) states.push('已完成')
-  const accounts = mod.value.ledger?.accounts
+  const accounts = mod.value.ledger?.reservation ? null : mod.value.ledger?.accounts
   mod.value.actions.push({ name: '', from: states[0], to: states[1], role: '', when: null,
     move: accounts ? { from: accounts[0], to: accounts[1], partial: false } : null })
 }
@@ -271,11 +272,11 @@ async function save(publish: boolean, migrate = false) {
             <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null})">+ 添加审批节点</button>
           </div>
           <div class="row-line">
-            <button v-if="!mod.ledger && !mod.allocation" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
             <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
           <p>{{ explain(mod,a) }}</p>
         </div>
-        <button class="link" :disabled="!!mod.allocation && !!mod.actions.length" @click="addAction"><Plus />添加动作</button>
+        <button class="link" :disabled="!!(mod.allocation || mod.ledger?.reservation) && !!mod.actions.length" @click="addAction"><Plus />添加动作</button>
       </template>
       <template v-else-if="tab==='需求与确认'">
         <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
@@ -323,10 +324,15 @@ async function save(publish: boolean, migrate = false) {
       </template>
       <template v-else-if="tab==='分账'">
         <h3>共享额度与单据余额</h3>
-        <p>先建立资源台账及必填数字期初量，再在本模块添加必填关联和数量。两个模块需使用相同查看岗位、全部记录范围；绑定字段不能另设可见岗位。</p>
-        <button :disabled="!!mod.allocation || mod.actions.some(a=>a.approval) || (!mod.ledger && (!resources.length || !quantities.length))" @click="toggleLedger">{{ mod.ledger ? '移除分账' : '启用分账' }}</button>
+        <p>先建立资源台账及必填数字期初量，再在本模块添加必填关联和数量。两个模块需使用相同查看岗位、全部记录范围；审批占用也可同为本部门。绑定字段不能另设可见岗位。</p>
+        <button v-if="mod.ledger" @click="toggleLedger()">移除分账</button>
+        <div v-else class="row-line">
+          <button :disabled="!!mod.allocation || !!mod.claim || mod.actions.some(a=>a.approval) || !resources.length || !quantities.length" @click="toggleLedger()">启用分账</button>
+          <button :disabled="!!mod.allocation || !!mod.claim || mod.actions.length!==1 || !mod.actions[0].approval || !resources.length || !quantities.length" @click="toggleLedger(true)">启用审批占用</button>
+          <p>启用审批占用前，请在“状态与动作”中设置一个发起审批的动作，不要添加其他动作。</p>
+        </div>
         <div v-if="mod.ledger" class="grid">
-          <label>资源关联<select v-model="mod.ledger.resource" @change="mod.ledger.opening=''">
+          <label>资源关联<select v-model="mod.ledger.resource" @change="mod.ledger.opening=''; if (mod.ledger.reservation) mod.ledger.reservation.year=null">
             <option v-for="f in resources" :key="f.id" :value="f.id">{{ f.label }}</option>
           </select></label>
           <label>台账期初量<select v-model="mod.ledger.opening">
@@ -339,7 +345,18 @@ async function save(publish: boolean, migrate = false) {
           <label class="full">账户（首项为共享余额，其余按单隔离）
             <input :value="mod.ledger.accounts.join('，')" @change="mod.ledger.accounts=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
           </label>
-          <p class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
+          <template v-if="mod.ledger.reservation">
+            <p class="full">三个账户依次为可用、冻结、已用。提交审批时冻结，全部通过后转为已用，退回或撤回时释放。可成对指定日期与年度，防止跨年占错额度。</p>
+            <label>业务发生日期<select v-model="mod.ledger.reservation.date">
+              <option :value="null">不限制年度</option>
+              <option v-for="f in dates.filter(f=>f.required && !f.visibleRole)" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <label>额度年度<select v-model="mod.ledger.reservation.year">
+              <option :value="null">不限制年度</option>
+              <option v-for="f in resource?.fields.filter(f=>f.type==='NUMBER' && f.required && !f.visibleRole && f.id!==mod.ledger?.opening)" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+          </template>
+          <p v-else class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
         </div>
       </template>
       <template v-else-if="tab==='跨单分配'">

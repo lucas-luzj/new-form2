@@ -140,7 +140,13 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
-    public record Ledger(String resource, String opening, String quantity, String unit, List<String> accounts) {}
+    public record Reservation(String date, String year) {}
+    public record Ledger(String resource, String opening, String quantity, String unit, List<String> accounts,
+                         Reservation reservation) {
+        public Ledger(String resource, String opening, String quantity, String unit, List<String> accounts) {
+            this(resource, opening, quantity, unit, accounts, null);
+        }
+    }
     public record Side(String reference, String total, String match) {}
     public record Allocation(Side demand, Side supply, String quantity, String unit) {}
     public record Move(String from, String to, boolean partial) {}
@@ -221,15 +227,28 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     && amount.required && amount.visibleRole.isEmpty(), "分账需要公开的必填关联和必填数量或明细合计");
             Module target = app.module(ref.target);
             Field opening = target.field(ledger.opening);
-            require(target.ledger == null && target.scope == Scope.ALL && scope == Scope.ALL
+            require(target.ledger == null && target.allocation == null && target.scope == scope
+                    && (scope == Scope.ALL || ledger.reservation != null && scope == Scope.DEPARTMENT)
                     && readRole.equals(target.readRole) && opening.type == Kind.NUMBER && opening.required
-                    && opening.visibleRole.isEmpty(), "资源台账须有公开的必填数字期初量，两个模块须同查看岗位且可见全部记录");
+                    && opening.visibleRole.isEmpty(), "资源台账须有公开的必填数字期初量，两个模块须同查看岗位、同为全部记录或审批占用时同为本部门");
             require(actions.stream().anyMatch(a -> states.getFirst().equals(a.from)), "分账单据需要首次转出动作");
+            var reservation = ledger.reservation;
+            if (reservation != null) {
+                require(ledger.accounts.size() == 3 && actions.size() == 1 && actions.getFirst().approval != null,
+                        "审批占用需要可用、冻结、已用三个账户，以及唯一的发起审批动作");
+                require((reservation.date == null) == (reservation.year == null), "请同时指定业务日期和额度年度");
+                if (reservation.date != null) {
+                    var date = binding(reservation.date);
+                    var year = target.binding(reservation.year);
+                    require(date.type == Kind.DATE && year.type == Kind.NUMBER && !year.id.equals(opening.id),
+                            "年度占用须绑定业务日期和不同于期初量的年度数字");
+                }
+            }
         }
 
         private Field binding(String key) {
             var f = field(key);
-            require(f.required && f.visibleRole.isEmpty(), name + "：分配绑定须为未另设可见岗位的必填字段");
+            require(f.required && f.visibleRole.isEmpty(), name + "：绑定须为未另设可见岗位的必填字段");
             return f;
         }
 
@@ -269,7 +288,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
 
         private void validateEffect(Action a) {
-            if (ledger != null) {
+            if (ledger != null && ledger.reservation == null) {
                 Move move = a.move;
                 require(move != null && a.approval == null && ledger.accounts.contains(move.from)
                         && ledger.accounts.contains(move.to) && !move.from.equals(move.to), a.name + "：请指定不同的来源和去向账户");
@@ -278,7 +297,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         && !a.to.equals(states.getFirst()), "仅首次办理可从共享账户全额转出，不能转回初始状态");
                 return;
             }
-            require(a.move == null, "请先配置分账账户");
+            require(a.move == null, "普通动作和审批不能手动指定账户转移");
             if (a.approval == null) return;
             Approval flow = a.approval;
             require(scope != Scope.OWN && a.from.equals(states.getFirst()) && flow.approved != null && states.contains(flow.approved)
@@ -414,6 +433,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         for (Module before : old.modules) {
             Module next = module(before.id);
             require(java.util.Objects.equals(before.ledger, next.ledger), "已发布模块不能直接改动分账绑定、账户或单位");
+            require(before.ledger == null || before.scope == next.scope, "已有分账不能直接改变记录可见范围");
             require(java.util.Objects.equals(before.allocation, next.allocation), "已发布模块不能直接改动分配双方、口径或单位");
             require(before.claim == null || next.claim != null, "已发布的领取规则不能直接移除");
             require(next.states.containsAll(before.states) && next.states.getFirst().equals(before.states.getFirst()),
