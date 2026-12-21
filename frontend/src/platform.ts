@@ -58,7 +58,8 @@ export interface ReportGroup { key: string | null; month: string | null }
 export interface Application { id: string | null; revision: number; active: number; definition: Definition; blockedCreates?: string[] }
 export interface Version { version: number; publisher: string; publishedAt: string; waiting: number; definition: Definition }
 export interface User { id: string; login: string; department: string; role: string; admin: boolean }
-export interface Sandbox { id: string; actor: User; members: User[]; app: Application | null; messages: number }
+export interface Sandbox { id: string; actor: User; members: User[]; app: Application | null; messages: number; clock: string; recycled: number }
+export interface Scenario { id: string; title: string; steps: number }
 export type Identity = Pick<User, 'department' | 'role'>
 export interface Todo { app: string; module: string; record: string; title: string; due: string | null }
 export type Details = Record<string, Record<string, string>[]>

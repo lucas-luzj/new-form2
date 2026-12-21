@@ -6,6 +6,7 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Function;
@@ -15,8 +16,9 @@ import static org.jooq.impl.DSL.name;
 import static org.springframework.http.HttpStatus.NOT_FOUND;
 
 final class Rehearsals {
-    record Session(UUID id, User actor, List<User> members, Platform.App app, int messages) {}
+    record Session(UUID id, User actor, List<User> members, Platform.App app, int messages, OffsetDateTime clock, int recycled) {}
     record Member(String login, String department, String role) {}
+    record Advance(OffsetDateTime from, int hours) {}
 
     private final Platform platform;
 
@@ -36,6 +38,10 @@ final class Rehearsals {
     }
 
     Session start(User owner, Definition definition) {
+        return start(owner, definition, null);
+    }
+
+    Session start(User owner, Definition definition, OffsetDateTime start) {
         owner.requireAdmin();
         definition.validate();
         definition.requireResolved();
@@ -58,15 +64,17 @@ final class Rehearsals {
                         var migration = new ClassPathResource("db/migration/" + script);
                         statement.execute(migration.getContentAsString(StandardCharsets.UTF_8));
                     }
+                    statement.execute(new ClassPathResource("db/rehearsal.sql").getContentAsString(StandardCharsets.UTF_8));
                 }
             });
+            tx.execute("insert into sim_clock(moment,hours) values(coalesce(?::timestamptz,current_timestamp),0)", start);
             var actor = insert(tx, new Member("彩排管理员", "模拟部门", "管理员"), true);
             isolated.save(actor, new Platform.Save(null, 0, definition), true);
             return snapshot(isolated, id, actor);
         });
     }
 
-    private static User insert(DSLContext tx, Member member, boolean admin) {
+    static User insert(DSLContext tx, Member member, boolean admin) {
         Definition.checkLabel(member.login);
         Definition.checkLabel(member.department);
         Definition.checkLabel(member.role);
@@ -85,7 +93,32 @@ final class Rehearsals {
                 """).into(User.class);
         var apps = isolated.apps(actor, false);
         int messages = isolated.db.fetchSingle("select count(*) from nf_outbox").get(0, int.class);
-        return new Session(id, actor, members, apps.isEmpty() ? null : apps.getFirst(), messages);
+        var time = isolated.db.fetchSingle("select moment,recycled from sim_clock order by seq desc limit 1");
+        return new Session(id, actor, members, apps.isEmpty() ? null : apps.getFirst(), messages,
+                time.get(0, OffsetDateTime.class), time.get(1, int.class));
+    }
+
+    static int advance(Platform isolated, Advance advance) {
+        require(advance.hours > 0 && advance.hours <= 8784, "每次快进 1 至 8784 小时");
+        var clock = isolated.db.fetchSingle("select moment from sim_clock order by seq desc limit 1").get(0, OffsetDateTime.class);
+        require(advance.from != null && clock.isEqual(advance.from), "模拟时间已变化，请刷新彩排");
+        var next = clock.plusHours(advance.hours);
+        var seq = isolated.db.fetchSingle("insert into sim_clock(moment,hours) values(?::timestamptz,?) returning seq", next, advance.hours).get(0);
+        int total = 0;
+        int count;
+        do {
+            count = Claims.recycle(isolated, next);
+            total += count;
+        } while (count == 100);
+        isolated.db.execute("update sim_clock set recycled=? where seq=?", total, seq);
+        return total;
+    }
+
+    Session advance(User owner, UUID id, UUID actor, Advance advance) {
+        return run(owner, id, isolated -> {
+            advance(isolated, advance);
+            return snapshot(isolated, id, isolated.user(actor));
+        });
     }
 
     <T> T run(User owner, UUID id, Function<Platform, T> task) {
@@ -93,7 +126,7 @@ final class Rehearsals {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
             if (tx.fetchOne("""
-                    select id from nf_rehearsal where id=? and owner_id=? and expires_at>current_timestamp for share
+                    select id from nf_rehearsal where id=? and owner_id=? and expires_at>current_timestamp for update
                     """, id, owner.id()) == null) throw new ResponseStatusException(NOT_FOUND, "彩排不存在或已到期");
             return task.apply(select(tx, id));
         });

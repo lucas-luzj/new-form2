@@ -657,7 +657,40 @@ class PlatformTest {
         var service = new Module("service", "维护", List.of(new Field("machine", "机器", Kind.REFERENCE, true, List.of(), "asset")),
                 List.of("待检", "完成"), List.of(new Action("巡检", "待检", "完成", "维修员", null),
                         new Action("取消", "待检", "完成", "*", null)), "*", "*", Scope.ALL);
-        var id = store.save(admin, new Save(null, 0, new Definition(1, "资产巡检", List.of(asset, service))), true).id();
+        var definition = new Definition(1, "资产巡检", List.of(asset, service));
+        var id = store.save(admin, new Save(null, 0, definition), true).id();
+        var rehearsals = new Rehearsals(store);
+        var scenarios = new Scenarios(store, rehearsals);
+        var sim = rehearsals.start(admin, definition);
+        Scenarios.Summary recorded;
+        try {
+            var actor = sim.actor();
+            var app = sim.app().id();
+            var machine = rehearsals.run(admin, sim.id(), p -> {
+                var records = new Records(p);
+                var row = records.execute(actor, app, "asset", create(Map.of("name","模拟机器")));
+                return records.execute(actor, app, "asset", decide(row, 1, Operation.CLAIM));
+            });
+            var advance = new Rehearsals.Advance(sim.clock(), 24 * 8);
+            var after = rehearsals.advance(admin, sim.id(), actor.id(), advance);
+            assertThatThrownBy(() -> rehearsals.advance(admin, sim.id(), actor.id(), advance)).hasMessageContaining("模拟时间已变化");
+            rehearsals.run(admin, sim.id(), p -> {
+                var records = new Records(p);
+                var check = records.execute(actor, app, "service", create(Map.of("machine", machine.id().toString())));
+                return records.execute(actor, app, "service", act(check, "巡检", null));
+            });
+            var boundary = rehearsals.advance(admin, sim.id(), actor.id(), new Rehearsals.Advance(after.clock(), 24 * 30));
+            assertThat(boundary.recycled()).isZero();
+            assertThat(rehearsals.advance(admin, sim.id(), actor.id(), new Rehearsals.Advance(boundary.clock(), 1)).recycled()).isOne();
+            recorded = scenarios.save(admin, sim.id(), new Scenarios.Save(id, "重新计算回收期限"));
+            assertThat(recorded.steps()).isEqualTo(7);
+            assertThatThrownBy(() -> scenarios.save(admin, sim.id(), new Scenarios.Save(id, recorded.title()))).hasMessageContaining("同名案例");
+        } finally {
+            rehearsals.close(admin, sim.id());
+        }
+        assertThatThrownBy(() -> scenarios.list(worker, id)).isInstanceOf(ResponseStatusException.class);
+        assertThat(scenarios.list(admin, id)).containsExactly(recorded);
+        assertThat(runtime.list(admin, id, "asset", 1)).isEmpty();
         var item = runtime.execute(worker, id, "asset", create(Map.of("name", "压缩机")));
         var held = runtime.execute(worker, id, "asset", decide(item, 1, Operation.CLAIM));
         var start = java.time.OffsetDateTime.parse("2020-01-01T00:00:00Z");
@@ -675,6 +708,11 @@ class PlatformTest {
         assertThat(Claims.recycle(store)).isZero();
         var disabled = new Module("asset", "资产", asset.fields(), asset.states(), asset.actions(),
                 "*", "*", Scope.ALL, null, null, new Claim("维修员", 5));
+        var comparison = scenarios.compare(admin, recorded.id(), new Scenarios.Compare(id, 1,
+                new Definition(1, "资产巡检", List.of(disabled, service))));
+        assertThat(comparison.published()).containsExactly("7 步与录制结果一致");
+        assertThat(comparison.draft()).anyMatch(line -> line.contains("自动回收 1 → 0"));
+        assertThat(store.db.fetchSingle("select count(*) from nf_rehearsal").get(0, int.class)).isZero();
         var removed = new Module("service", "维护", service.fields(), service.states(),
                 List.of(service.actions().getLast()), "*", "*", Scope.ALL);
         var invalid = new Definition(1, "资产巡检", List.of(disabled, removed));

@@ -7,6 +7,7 @@ import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
 import ReportEditor from './ReportEditor.vue'
 import Rehearsal from './Rehearsal.vue'
+import Scenarios from './Scenarios.vue'
 import Trial from './Trial.vue'
 
 const props = defineProps<{ initial: Application; signedIn: boolean }>()
@@ -188,13 +189,14 @@ async function save(publish: boolean, migrate = false) {
 </script>
 
 <template>
-  <Rehearsal v-if="sandbox" :initial="sandbox" @close="sandbox=undefined" />
+  <Rehearsal v-if="sandbox" :initial="sandbox" :app-id="app.id" @close="sandbox=undefined" />
   <template v-else>
   <div class="heading">
     <div><button class="link" @click="close"><Back />应用中心</button><h1>设计应用 <span class="badge">{{ dirty ? '未保存' : app.revision ? `修订 ${app.revision}` : '新建' }}</span></h1></div>
     <div class="actions">
       <button v-if="app.active" :disabled="busy" @click="showVersions">发布历史</button>
       <Trial v-if="signedIn && !busy" :key="mod.id" :app="app" :module="mod" />
+      <Scenarios v-if="signedIn && !busy && app.id" :app="app" />
       <button v-if="signedIn" :disabled="busy" @click="rehearse">发布前彩排</button>
       <button :disabled="busy" @click="role=''; projection=undefined; previewError=''; preview?.showModal()"><View />预览</button>
       <button @click="downloadDefinition(app.definition)"><Download />导出</button>

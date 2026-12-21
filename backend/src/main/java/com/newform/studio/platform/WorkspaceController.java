@@ -47,6 +47,7 @@ class WorkspaceController {
     private final Platform platform;
     private final Records records;
     private final Rehearsals rehearsals;
+    private final Scenarios scenarios;
     private final ModelDrafts model;
 
     WorkspaceController(@Value("${NEWFORM_DB_URL}") String url, @Value("${NEWFORM_DB_USER}") String user,
@@ -54,6 +55,7 @@ class WorkspaceController {
         this.platform = new Platform(url, user, password, mapper);
         this.records = new Records(platform);
         this.rehearsals = new Rehearsals(platform);
+        this.scenarios = new Scenarios(platform, rehearsals);
         this.model = model;
     }
 
@@ -275,6 +277,27 @@ class WorkspaceController {
     @GetMapping("/rehearsals/{sandbox}/{actor}")
     Rehearsals.Session actor(HttpSession session, @PathVariable UUID sandbox, @PathVariable UUID actor) {
         return rehearsals.as(current(session), sandbox, actor);
+    }
+
+    @PostMapping(value = "/rehearsals/{sandbox}/{actor}/advance", consumes = APPLICATION_JSON_VALUE)
+    Rehearsals.Session advance(HttpSession session, @PathVariable UUID sandbox, @PathVariable UUID actor,
+                               @RequestBody Rehearsals.Advance advance) {
+        return rehearsals.advance(current(session), sandbox, actor, advance);
+    }
+
+    @PostMapping(value = "/rehearsals/{sandbox}/scenarios", consumes = APPLICATION_JSON_VALUE)
+    Scenarios.Summary saveScenario(HttpSession session, @PathVariable UUID sandbox, @RequestBody Scenarios.Save input) {
+        return scenarios.save(current(session), sandbox, input);
+    }
+
+    @GetMapping("/scenarios/{app}")
+    List<Scenarios.Summary> scenarios(HttpSession session, @PathVariable UUID app) {
+        return scenarios.list(current(session), app);
+    }
+
+    @PostMapping(value = "/scenarios/{id}/compare", consumes = APPLICATION_JSON_VALUE)
+    Scenarios.Result compareScenario(HttpSession session, @PathVariable UUID id, @RequestBody Scenarios.Compare input) {
+        return scenarios.compare(current(session), id, input);
     }
 
     @PostMapping(value = "/rehearsals/{sandbox}/close", consumes = APPLICATION_JSON_VALUE)
