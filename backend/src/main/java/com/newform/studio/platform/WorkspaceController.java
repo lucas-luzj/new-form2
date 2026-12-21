@@ -48,6 +48,7 @@ class WorkspaceController {
     private final Records records;
     private final Rehearsals rehearsals;
     private final Scenarios scenarios;
+    private final ReleaseReview reviews;
     private final ModelDrafts model;
 
     WorkspaceController(@Value("${NEWFORM_DB_URL}") String url, @Value("${NEWFORM_DB_USER}") String user,
@@ -56,6 +57,7 @@ class WorkspaceController {
         this.records = new Records(platform);
         this.rehearsals = new Rehearsals(platform);
         this.scenarios = new Scenarios(platform, rehearsals);
+        this.reviews = new ReleaseReview(platform, scenarios);
         this.model = model;
     }
 
@@ -73,6 +75,7 @@ class WorkspaceController {
     @Scheduled(fixedDelay = 300000)
     void expireProposals() {
         platform.db.execute("delete from nf_proposal where expires_at<=current_timestamp");
+        platform.db.execute("delete from nf_release_review where expires_at<=clock_timestamp()");
     }
 
     @Scheduled(fixedDelay = 5000)
@@ -190,7 +193,19 @@ class WorkspaceController {
 
     @PostMapping(value = "/apps", consumes = APPLICATION_JSON_VALUE)
     Platform.App save(HttpSession session, @RequestBody Platform.Save save, @RequestParam(defaultValue = "false") boolean publish) {
-        return platform.save(current(session), save, publish);
+        var user = current(session);
+        require(!publish, "请先审阅发布内容，再确认发布");
+        return platform.save(user, save, false);
+    }
+
+    @PostMapping(value = "/release-reviews", consumes = APPLICATION_JSON_VALUE)
+    ReleaseReview.Report prepare(HttpSession session, @RequestBody Platform.Save candidate) {
+        return reviews.prepare(current(session), candidate);
+    }
+
+    @PostMapping(value = "/releases", consumes = APPLICATION_JSON_VALUE)
+    Platform.App approve(HttpSession session, @RequestBody ReleaseReview.Approval approval) {
+        return reviews.approve(current(session), approval);
     }
 
     @PostMapping(value = "/conversion", consumes = APPLICATION_JSON_VALUE)

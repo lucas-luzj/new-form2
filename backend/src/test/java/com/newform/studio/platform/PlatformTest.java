@@ -72,7 +72,23 @@ class PlatformTest {
                 assertThat(store.users(admin)).hasSize(3);
                 var draft = new Save(null, 0, repair("名称", Kind.TEXT));
                 assertThatThrownBy(() -> store.save(worker, draft, true)).isInstanceOf(ResponseStatusException.class);
-                var id = store.save(admin, draft, true).id();
+                var reviews = new ReleaseReview(store, new Scenarios(store, new Rehearsals(store)));
+                assertThatThrownBy(() -> reviews.prepare(worker, draft)).isInstanceOf(ResponseStatusException.class);
+                var candidate = reviews.prepare(admin, draft);
+                assertThat(store.apps(admin, true)).isEmpty();
+                var publish = new ReleaseReview.Approval(candidate.id(), "首次开放设备维修", false);
+                assertThatThrownBy(() -> reviews.approve(worker, publish)).isInstanceOf(ResponseStatusException.class);
+                assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(candidate.id(), " ", false)))
+                        .hasMessageContaining("发布原因");
+                var id = reviews.approve(admin, publish).id();
+                assertThatThrownBy(() -> reviews.approve(admin, publish)).hasMessageContaining("已使用");
+                var archived = store.versions(admin, id).getFirst();
+                assertThat(archived.review()).isEqualTo(candidate);
+                assertThat(archived.reason()).isEqualTo(publish.reason());
+                var expired = reviews.prepare(admin, draft);
+                store.db.execute("update nf_release_review set expires_at=current_timestamp where id=?", expired.id());
+                assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(expired.id(), "过期", false)))
+                        .hasMessageContaining("已过期");
                 assertThat(store.apps(worker, false)).hasSize(1);
                 var insert = create(Map.of("title", "一号机"));
                 var item = runtime.execute(worker, id, "equipment", insert);
@@ -98,7 +114,10 @@ class PlatformTest {
                 }
                 assertThat(runtime.history(worker, id, "job", 1, job.id())).hasSize(3);
                 assertThatThrownBy(() -> runtime.history(other, id, "job", 1, job.id())).isInstanceOf(ResponseStatusException.class);
+                var stale = reviews.prepare(admin, new Save(id, 1, repair("旧草稿", Kind.TEXT)));
                 store.save(admin, new Save(id, 1, repair("新名称", Kind.TEXT)), false);
+                assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(stale.id(), "改名", false)))
+                        .hasMessageContaining("草稿已变化");
                 assertThat(store.apps(admin, false).getFirst().definition().module("equipment").field("title").label()).isEqualTo("名称");
                 assertThatThrownBy(() -> store.save(admin, new Save(id, 2, repair("新名称", Kind.NUMBER)), true))
                         .isInstanceOf(IllegalArgumentException.class);
@@ -615,7 +634,12 @@ class PlatformTest {
         assertThat(comparison.published()).containsExactly("送审：主管会签 → 维修员或签 → 已批准");
         assertThat(comparison.draft()).containsExactly("送审：主管会签 → 已批准");
         assertThatThrownBy(() -> store.compare(worker, trial)).isInstanceOf(ResponseStatusException.class);
-        store.save(admin, new Save(id, 1, approval("10000")), true);
+        var reviews = new ReleaseReview(store, new Scenarios(store, new Rehearsals(store)));
+        var change = reviews.prepare(admin, new Save(id, 1, approval("10000")));
+        assertThat(change.waiting()).isOne();
+        assertThat(change.changes()).anySatisfy(line -> assertThat(line).contains("金额大于5000", "金额大于10000"));
+        reviews.approve(admin, new ReleaseReview.Approval(change.id(), "调整终审金额", false));
+        var stale = reviews.prepare(admin, new Save(id, 2, approval("20000")));
         assertThat(store.versions(admin, id).getLast().waiting()).isOne();
         var waiting = runtime.list(worker, id, "order", 2).getFirst();
         assertThat(waiting.pending().release()).isOne();
@@ -629,6 +653,8 @@ class PlatformTest {
         assertThat(approved.state()).isEqualTo("已批准");
         assertThat(approved.pending()).isNull();
         assertThat(store.versions(admin, id).getLast().waiting()).isZero();
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(stale.id(), "再次调整", false)))
+                .hasMessageContaining("在途数量已变化");
         assertThat(runtime.inbox(worker)).isEmpty();
     }
 
@@ -847,6 +873,8 @@ class PlatformTest {
         var id = store.save(admin, new Save(null, 0, definition), true).id();
         var rehearsals = new Rehearsals(store);
         var scenarios = new Scenarios(store, rehearsals);
+        var reviews = new ReleaseReview(store, scenarios);
+        var beforeRecording = reviews.prepare(admin, new Save(id, 1, definition));
         var sim = rehearsals.start(admin, definition);
         Scenarios.Summary recorded;
         try {
@@ -876,6 +904,8 @@ class PlatformTest {
         }
         assertThatThrownBy(() -> scenarios.list(worker, id)).isInstanceOf(ResponseStatusException.class);
         assertThat(scenarios.list(admin, id)).containsExactly(recorded);
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(beforeRecording.id(), "漏录案例", false)))
+                .hasMessageContaining("案例或在途数量已变化");
         assertThat(runtime.list(admin, id, "asset", 1)).isEmpty();
         var item = runtime.execute(worker, id, "asset", create(Map.of("name", "压缩机")));
         var held = runtime.execute(worker, id, "asset", decide(item, 1, Operation.CLAIM));
@@ -903,7 +933,13 @@ class PlatformTest {
                 List.of(service.actions().getLast()), "*", "*", Scope.ALL);
         var invalid = new Definition(1, "资产巡检", List.of(disabled, removed));
         assertThatThrownBy(() -> store.save(admin, new Save(id, 1, invalid), true)).hasMessageContaining("不能删除");
-        store.save(admin, new Save(id, 1, new Definition(1, "资产巡检", List.of(disabled, service))), true);
+        var report = reviews.prepare(admin, new Save(id, 1, new Definition(1, "资产巡检", List.of(disabled, service))));
+        assertThat(report.cases().getFirst().differences()).isEqualTo(comparison.draft());
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(report.id(), "关闭回收", false)))
+                .hasMessageContaining("回放差异");
+        assertThat(store.versions(admin, id)).hasSize(1);
+        reviews.approve(admin, new ReleaseReview.Approval(report.id(), "后续领取不再自动回收", true));
+        assertThat(store.versions(admin, id).getFirst().review()).isEqualTo(report);
         store.db.execute("update nf_claim set last_activity=?::timestamptz where app_id=?", start.plusDays(2), id);
         assertThat(Claims.recycle(store, start.plusDays(32))).isZero();
         try (var pool = Executors.newFixedThreadPool(2)) {

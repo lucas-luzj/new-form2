@@ -1,0 +1,182 @@
+package com.newform.studio.platform;
+
+import com.newform.studio.platform.Definition.Action;
+import com.newform.studio.platform.Definition.Module;
+import com.newform.studio.platform.Platform.User;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import static com.newform.studio.platform.Definition.require;
+
+final class ReleaseReview {
+    record Case(String title, int steps, List<String> differences) {}
+    record Report(UUID id, int active, int waiting, List<String> changes, List<Case> cases) {}
+    record Approval(UUID id, String reason, boolean acceptDifferences) {}
+
+    private final Platform platform;
+    private final Scenarios scenarios;
+
+    ReleaseReview(Platform platform, Scenarios scenarios) {
+        this.platform = platform;
+        this.scenarios = scenarios;
+    }
+
+    Report prepare(User user, Platform.Save candidate) {
+        user.requireAdmin();
+        var definition = candidate.definition();
+        require(definition != null, "缺少发布定义");
+        definition.validate();
+        definition.requireResolved();
+        int active = 0;
+        int waiting = 0;
+        Definition previous = null;
+        var cases = new ArrayList<Case>();
+        if (candidate.id() == null) {
+            require(candidate.revision() == 0 && candidate.conversion() == null, "新应用不能指定旧版本或迁移");
+        } else {
+            var current = platform.db.fetchOne("""
+                    select active, (select count(*) from nf_approval where app_id=a.id and outcome is null)
+                    from nf_app a where id=? and revision=?
+                    """, candidate.id(), candidate.revision());
+            require(current != null, "草稿已变化，请重新打开应用");
+            active = current.get(0, int.class);
+            waiting = current.get(1, int.class);
+            if (active > 0) {
+                previous = platform.release(platform.db, candidate.id(), active);
+                if (candidate.conversion() == null) definition.checkUpgrade(previous);
+                else Conversion.target(previous, definition);
+                Claims.checkBindings(platform.db, candidate.id(), definition);
+            } else require(candidate.conversion() == null, "未发布的应用不能迁移");
+            for (var row : platform.db.fetch("select title,scenario from nf_scenario where app_id=? order by recorded_at", candidate.id())) {
+                var scenario = platform.mapper.readValue(row.get(1).toString(), Scenarios.Scenario.class);
+                cases.add(new Case(row.get(0, String.class), scenario.steps().size(), scenarios.differences(user, definition, scenario)));
+            }
+        }
+        var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases);
+        platform.db.execute("insert into nf_release_review(id,reviewer,candidate,report) values(?,?,?::jsonb,?::jsonb)",
+                report.id, user.id(), platform.mapper.writeValueAsString(candidate), platform.mapper.writeValueAsString(report));
+        return report;
+    }
+
+    Platform.App approve(User user, Approval approval) {
+        user.requireAdmin();
+        require(approval.reason != null && !approval.reason.isBlank() && approval.reason.length() <= 500, "请填写发布原因，最多 500 字");
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var row = tx.fetchOne("""
+                    delete from nf_release_review where id=? and reviewer=? and expires_at>clock_timestamp()
+                    returning candidate,report
+                    """, approval.id, user.id());
+            require(row != null, "审阅已过期、已使用或不属于当前用户，请重新审阅");
+            var input = platform.mapper.readValue(row.get(0).toString(), Platform.Save.class);
+            var report = platform.mapper.readValue(row.get(1).toString(), Report.class);
+            require(approval.acceptDifferences || report.cases.stream().allMatch(test -> test.differences.isEmpty()),
+                    "存在回放差异，请确认后再发布");
+            if (input.id() != null) {
+                require(tx.fetchOne("select id from nf_app where id=? and active=? and revision=? for update",
+                        input.id(), report.active, input.revision()) != null, "审阅后草稿已变化，请重新打开应用");
+                var counts = tx.fetchSingle("""
+                        select (select count(*) from nf_scenario where app_id=?),
+                               (select count(*) from nf_approval where app_id=? and outcome is null)
+                        """, input.id(), input.id());
+                require(counts.get(0, int.class) == report.cases.size() && counts.get(1, int.class) == report.waiting,
+                        "审阅后案例或在途数量已变化，请重新审阅");
+            }
+            return new Platform(tx, platform.mapper).save(user, input, true, approval.reason.strip(), report);
+        });
+    }
+
+    private static String role(String role) {
+        return role.isEmpty() ? "仅管理员" : role.equals("*") ? "全部成员" : role;
+    }
+
+    private static String access(Module m) {
+        String scope = switch (m.scope()) {
+            case OWN -> "本人";
+            case DEPARTMENT -> "本部门";
+            case ALL -> "全部记录";
+        };
+        return "查看：" + role(m.readRole()) + "，填报：" + role(m.writeRole()) + "，范围：" + scope;
+    }
+
+    private static String condition(Module m, Definition.Rule rule) {
+        return rule == null ? "" : "，" + m.field(rule.field()).label() + switch (rule.op()) {
+            case EQ -> "等于";
+            case NE -> "不等于";
+            case GT -> "大于";
+            case GE -> "不小于";
+            case LT -> "小于";
+            case LE -> "不大于";
+        } + rule.value();
+    }
+
+    private static String describe(Module m, Action action) {
+        String description = role(action.role()) + "：" + action.from() + " → " + action.to() + condition(m, action.when())
+                + (action.aiExposed() ? "，开放办理助手" : "");
+        var approval = action.approval();
+        if (approval != null) {
+            for (var step : approval.steps()) {
+                description += " → " + role(step.role()) + (step.all() ? "会签" : "或签") + condition(m, step.when());
+            }
+            description += " → " + approval.approved() + (approval.partial() ? "，允许部分核准" : "");
+        }
+        if (action.move() != null) {
+            var move = action.move();
+            description += "，" + move.from() + " → " + move.to() + (move.partial() ? "（可分批）" : "（全额）");
+        }
+        for (var t : action.transitions()) {
+            description += "，" + m.field(t.field()).label() + "：" + t.from() + " → " + t.to();
+        }
+        return description;
+    }
+
+    private static List<String> changes(Definition previous, Definition next) {
+        var changes = new ArrayList<String>();
+        if (previous != null) {
+            if (!previous.name().equals(next.name())) changes.add("应用改名：" + previous.name() + " → " + next.name());
+            if (!previous.source().equals(next.source()) || !previous.decisions().equals(next.decisions())) changes.add("需求原文或确认结论有变化");
+        }
+        if (!next.reports().equals(previous == null ? List.of() : previous.reports())) changes.add("报表配置变化，现有 " + next.reports().size() + " 张");
+        for (var m : next.modules()) {
+            var old = previous == null ? null : previous.modules().stream().filter(x -> x.id().equals(m.id())).findFirst().orElse(null);
+            if (m.equals(old)) continue;
+            String prefix = m.name() + " · ";
+            if (old == null) changes.add(prefix + "新增模块，" + m.fields().size() + " 个字段");
+            else if (!m.name().equals(old.name())) changes.add(prefix + "原模块名：" + old.name());
+            if (old == null || !access(m).equals(access(old))) changes.add(prefix + (old == null ? "" : access(old) + " → ") + access(m));
+            for (var f : m.fields()) {
+                var before = old == null ? null : old.fields().stream().filter(x -> x.id().equals(f.id())).findFirst().orElse(null);
+                String item = prefix + f.label() + "：";
+                if (before == null && old != null) changes.add(item + "新增字段");
+                if (before != null && !f.equals(before)) {
+                    if (!before.label().equals(f.label())) changes.add(item + "原名称为“" + before.label() + "”");
+                    if (before.type() != f.type()) changes.add(item + "文本转数字，需要迁移和对账");
+                    if (!Objects.equals(before.decision(), f.decision())) changes.add(item + "判断表规则有变化");
+                    if (!before.options().equals(f.options())) changes.add(item + "选项或维度状态有变化");
+                }
+                String from = before == null ? "" : before.visibleRole();
+                if (!from.equals(f.visibleRole())) changes.add(item + "可见岗位 " + (from.isEmpty() ? "继承" : role(from))
+                        + " → " + (f.visibleRole().isEmpty() ? "继承" : role(f.visibleRole())));
+                if (before == null && f.snapshot() != null) changes.add(item + "首次“" + f.snapshot().action() + "”时锁定");
+            }
+            if (old != null) {
+                for (var a : old.actions()) {
+                    if (m.actions().stream().noneMatch(x -> x.name().equals(a.name()))) changes.add(prefix + "移除动作：" + a.name());
+                }
+            }
+            for (var a : m.actions()) {
+                var before = old == null ? null : old.actions().stream().filter(x -> x.name().equals(a.name())).findFirst().orElse(null);
+                if (a.equals(before)) continue;
+                changes.add(prefix + a.name() + "：" + (before == null ? "新增 " : describe(old, before) + " 改为 ") + describe(m, a));
+            }
+            if (!Objects.equals(old == null ? null : old.reminder(), m.reminder())) changes.add(prefix + "待办口径变化，存量待办将按新规则显示");
+            if (!Objects.equals(old == null ? null : old.claim(), m.claim())) changes.add(prefix + "领取或回收规则变化，请核对岗位与期限");
+            if (!Objects.equals(old == null ? null : old.ledger(), m.ledger())) changes.add(prefix + "分账或盘点权限变化");
+            if (old == null && m.allocation() != null) changes.add(prefix + "新增跨单分配");
+        }
+        return changes;
+    }
+}

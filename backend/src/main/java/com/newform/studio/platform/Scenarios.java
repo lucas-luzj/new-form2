@@ -99,13 +99,18 @@ final class Scenarios {
                 """, id, input.app);
         require(row != null && row.get(0, int.class) == input.active, "案例不存在或发布基线已变化，请重新打开应用");
         var scenario = platform.mapper.readValue(row.get(1).toString(), Scenario.class);
-        var draft = replay(owner, input.definition, scenario);
+        var draft = comparison(owner, input.definition, scenario);
         var published = input.active == 0 ? List.of("尚未发布")
-                : replay(owner, platform.release(platform.db, input.app, input.active), scenario);
+                : comparison(owner, platform.release(platform.db, input.app, input.active), scenario);
         return new Result(draft, published);
     }
 
-    private List<String> replay(User owner, Definition definition, Scenario scenario) {
+    private List<String> comparison(User owner, Definition definition, Scenario scenario) {
+        var changes = differences(owner, definition, scenario);
+        return changes.isEmpty() ? List.of(scenario.steps.size() + " 步与录制结果一致") : changes;
+    }
+
+    List<String> differences(User owner, Definition definition, Scenario scenario) {
         var session = rehearsals.start(owner, definition, scenario.start);
         try {
             return rehearsals.run(owner, session.id(), isolated -> {
@@ -150,7 +155,7 @@ final class Scenarios {
                     }
                 }
                 if (!scenario.notices.equals(notices(isolated))) differences.add("模拟通知的收件人、主题或数量变化");
-                return differences.isEmpty() ? List.of(index + " 步与录制结果一致") : differences;
+                return differences;
             });
         } finally {
             rehearsals.close(owner, session.id());

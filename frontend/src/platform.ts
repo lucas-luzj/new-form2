@@ -59,7 +59,14 @@ export interface Report {
 }
 export interface ReportGroup { key: string | null; month: string | null }
 export interface Application { id: string | null; revision: number; active: number; definition: Definition; blockedCreates?: string[] }
-export interface Version { version: number; publisher: string; publishedAt: string; waiting: number; definition: Definition }
+export interface ReleaseReview {
+  id: string; active: number; waiting: number; changes: string[]
+  cases: { title: string; steps: number; differences: string[] }[]
+}
+export interface Version {
+  version: number; publisher: string; publishedAt: string; waiting: number; definition: Definition
+  reason: string | null; review: ReleaseReview | null
+}
 export interface User { id: string; login: string; department: string; role: string; admin: boolean }
 export interface Sandbox { id: string; actor: User; members: User[]; app: Application | null; messages: number; clock: string; recycled: number }
 export interface Scenario { id: string; title: string; steps: number }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type Sandbox, type Version } from './platform'
+import { api, arithmetic, downloadDefinition, explain, field, formats, kinds, moduleOf, type Application, type Definition, type Field, type ReleaseReview, type Sandbox, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -9,6 +9,7 @@ import ReportEditor from './ReportEditor.vue'
 import Rehearsal from './Rehearsal.vue'
 import Scenarios from './Scenarios.vue'
 import Trial from './Trial.vue'
+import ReleaseReport from './ReleaseReport.vue'
 
 const props = defineProps<{ initial: Application; signedIn: boolean }>()
 const emit = defineEmits<{ close: []; saved: [app: Application, publish: boolean]; login: [] }>()
@@ -40,6 +41,12 @@ async function previewRole() {
 }
 const versions = ref<Version[]>([])
 const snapshots = ref<HTMLDialogElement>()
+const releaseDialog = ref<HTMLDialogElement>()
+const candidate = ref<ReleaseReview>()
+const reason = ref('')
+const acceptDifferences = ref(false)
+const hasDifferences = computed(() => candidate.value?.cases.some(item => item.differences.length))
+const releaseError = ref('')
 const migration = ref<HTMLDialogElement>()
 const review = ref<{ id: string; label: string; converted: number; empty: number; issues: {record:string; original:string}[] }>()
 const replacements = ref<Record<string,string>>({})
@@ -186,22 +193,44 @@ async function reviewConversion() {
 }
 async function save(publish: boolean, migrate = false) {
   if (!props.signedIn) { emit('login'); return }
-  if (publish && !confirm('确认发布当前定义？已授权人员将使用新版本。')) return
   busy.value = true
-  message.value = ''
+  message.value = publish ? '正在校验定义并回放已保存的案例…' : ''
+  migrationError.value = ''
   try {
     const { id, revision, definition } = app.value
     const conversion = migrate ? { review: review.value?.id, replacements: replacements.value } : undefined
-    app.value = await api<Application>(`apps?publish=${publish}`, { id, revision, definition, conversion })
+    if (publish) {
+      candidate.value = await api<ReleaseReview>('release-reviews', { id, revision, definition, conversion })
+      reason.value = releaseError.value = message.value = ''
+      acceptDifferences.value = false
+      releaseDialog.value?.showModal()
+      return
+    }
+    app.value = await api<Application>('apps', { id, revision, definition })
     saved.value = JSON.stringify(app.value)
-    message.value = publish ? '应用已发布' : '草稿已保存'
-    emit('saved', app.value, publish)
+    message.value = '草稿已保存'
+    emit('saved', app.value, false)
   } catch (e) {
-    if (migrate) migrationError.value = (e as Error).message
-    else message.value = (e as Error).message
+    if (migrate) {
+      message.value = ''
+      migrationError.value = (e as Error).message
+    } else message.value = (e as Error).message
   } finally {
     busy.value = false
   }
+}
+async function publishCandidate() {
+  if (!candidate.value || busy.value) return
+  busy.value = true
+  releaseError.value = ''
+  try {
+    const published = await api<Application>('releases', {
+      id: candidate.value.id, reason: reason.value, acceptDifferences: acceptDifferences.value,
+    })
+    emit('saved', published, true)
+  } catch (e) {
+    releaseError.value = (e as Error).message
+  } finally { busy.value = false }
 }
 </script>
 
@@ -218,7 +247,7 @@ async function save(publish: boolean, migrate = false) {
       <button :disabled="busy" @click="role=''; projection=undefined; previewError=''; preview?.showModal()"><View />预览</button>
       <button @click="downloadDefinition(app.definition)"><Download />导出</button>
       <button :disabled="busy" @click="save(false)"><Check />保存草稿</button>
-      <button class="primary" :disabled="busy" @click="save(true)"><VideoPlay />发布并运行</button>
+      <button class="primary" :disabled="busy" @click="save(true)"><VideoPlay />审阅发布</button>
     </div>
   </div>
   <p v-if="message" class="notice" role="alert">{{ message }}</p>
@@ -550,16 +579,38 @@ async function save(publish: boolean, migrate = false) {
         <p v-if="migrationError" role="alert" class="error">{{ migrationError }}</p>
         <div class="actions">
           <button @click="migration?.close()">关闭</button>
-          <button class="primary" :disabled="review.issues.some(i=>replacements[i.record]===undefined)" @click="save(true,true)">确认迁移并发布</button>
+          <button class="primary" :disabled="review.issues.some(i=>replacements[i.record]===undefined)" @click="save(true,true)">审阅迁移与发布</button>
         </div>
       </fieldset>
     </template>
   </dialog>
-  <dialog ref="snapshots">
+  <dialog ref="releaseDialog" class="wide" @cancel="busy && $event.preventDefault()">
+    <template v-if="candidate">
+      <h2>{{ app.definition.name }} · {{ candidate.active ? `v${candidate.active} → ` : '首次发布 ' }}v{{ candidate.active + 1 }}</h2>
+      <ReleaseReport :report="candidate" />
+      <p v-if="migration?.open" class="notice">确认后将按上一步的处理结论转换历史数据并发布。</p>
+      <fieldset :disabled="busy">
+        <label v-if="hasDifferences" class="row-line"><input type="checkbox" v-model="acceptDifferences">我已核对并接受以上回放差异</label>
+        <label>发布原因<input v-model="reason" maxlength="500" placeholder="说明业务变化及接受差异的原因"></label>
+        <p>审阅结果 30 分钟内有效。确认后，已授权人员将使用新版本。</p>
+        <p v-if="releaseError" role="alert" class="error">{{ releaseError }}</p>
+        <div class="actions">
+          <button @click="releaseDialog?.close()">返回修改</button>
+          <button class="primary" :disabled="!reason.trim() || (hasDifferences && !acceptDifferences)" @click="publishCandidate">确认发布并运行</button>
+        </div>
+      </fieldset>
+    </template>
+  </dialog>
+  <dialog ref="snapshots" class="wide">
     <h2>发布历史</h2>
     <section v-for="v in versions" :key="v.version" class="rule">
       <b>v{{ v.version }} · {{ v.definition.name }} · 在途 {{ v.waiting }} 笔</b>
       <p>{{ v.publisher }} · {{ v.publishedAt.slice(0,19) }}</p>
+      <p v-if="v.reason">发布原因：{{ v.reason }}</p>
+      <details v-if="v.review">
+        <summary>发布时的变更与回放结果</summary>
+        <ReleaseReport :report="v.review" />
+      </details>
       <details v-for="m in v.definition.modules" :key="m.id">
         <summary>{{ m.name }} · {{ m.fields.length }} 字段</summary>
         <p>{{ m.fields.map(f=>f.label).join('、') }}</p>

@@ -40,7 +40,8 @@ class Platform {
             this(id, revision, definition, null);
         }
     }
-    record Version(int version, String publisher, String publishedAt, int waiting, Definition definition) {}
+    record Version(int version, String publisher, String publishedAt, int waiting, Definition definition,
+                   String reason, ReleaseReview.Report review) {}
     record Trial(UUID app, int active, Definition definition, String module, String state, String role,
                  Map<String, String> values) {}
     record Comparison(List<String> draft, List<String> published) {}
@@ -166,10 +167,11 @@ class Platform {
         return db.fetch("""
                 select r.version,u.login,r.published_at::text,
                     (select count(*) from nf_approval p where p.app_id=r.app_id and p.release=r.version and p.outcome is null),
-                    r.definition
+                    r.definition,r.reason,r.review
                 from nf_release r join nf_user u on r.publisher=u.id where r.app_id=? order by r.version desc
                 """, app).map(r -> new Version(r.get(0, int.class), r.get(1, String.class), r.get(2, String.class),
-                r.get(3, int.class), mapper.readValue(r.get(4).toString(), Definition.class)));
+                r.get(3, int.class), mapper.readValue(r.get(4).toString(), Definition.class), r.get(5, String.class),
+                r.get(6) == null ? null : mapper.readValue(r.get(6).toString(), ReleaseReview.Report.class)));
     }
 
     Comparison compare(User admin, Trial trial) {
@@ -255,6 +257,10 @@ class Platform {
     }
 
     App save(User user, Save input, boolean publish) {
+        return save(user, input, publish, null, null);
+    }
+
+    App save(User user, Save input, boolean publish, String reason, ReleaseReview.Report report) {
         user.requireAdmin();
         require(input.definition != null, "缺少应用定义");
         require(input.conversion == null || publish && input.id != null, "迁移只能在发布已有应用时执行");
@@ -292,8 +298,10 @@ class Platform {
                     }
                 }
                 active++;
-                tx.execute("insert into nf_release(app_id, version, definition, publisher) values (?, ?, ?::jsonb, ?)",
-                        id, active, json, user.id);
+                tx.execute("""
+                        insert into nf_release(app_id, version, definition, publisher, reason, review)
+                        values (?, ?, ?::jsonb, ?, ?, ?::jsonb)
+                        """, id, active, json, user.id, reason, report == null ? null : mapper.writeValueAsString(report));
             }
             tx.execute("update nf_app set draft=?::jsonb, revision=revision+1, active=? where id=?", json, active, id);
             return new App(id, input.revision + 1, active, input.definition, List.of());
