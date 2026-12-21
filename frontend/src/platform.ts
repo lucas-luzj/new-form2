@@ -31,6 +31,7 @@ export interface Action {
   when: Rule | null
   move?: Move | null
   transitions?: { field: string; from: string; to: string }[]
+  aiExposed?: boolean
   approval?: { approved: string; steps: Step[]; partial?: boolean } | null
 }
 export interface Module {

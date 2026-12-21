@@ -207,9 +207,14 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     public record Transition(String field, String from, String to) {}
     public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
-                         List<Transition> transitions) {
+                         List<Transition> transitions, Boolean aiExposed) {
         public Action {
             if (transitions == null) transitions = List.of();
+            if (aiExposed == null) aiExposed = false;
+        }
+        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
+                      List<Transition> transitions) {
+            this(name, from, to, role, when, move, approval, transitions, false);
         }
         public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval) {
             this(name, from, to, role, when, move, approval, List.of());
@@ -378,6 +383,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
 
         private void validateEffect(Action a) {
+            require(!a.aiExposed || a.move == null && allocation == null && ledger == null,
+                    "办理助手仅支持普通流转或不涉及分账的发起审批");
             if (!a.transitions.isEmpty()) {
                 require(a.approval == null && ledger == null && allocation == null, "受控状态只能由非分账、非分配的普通动作修改");
                 unique(a.transitions, Transition::field, 1, 60, a.name + "的受控状态");

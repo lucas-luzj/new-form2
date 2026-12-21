@@ -3,6 +3,7 @@ import { computed, ref, onMounted } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
 import Reports from './Reports.vue'
+import Assistant from './Assistant.vue'
 import type { Metric, ReportGroup } from './platform'
 import { api, can, condition, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
@@ -201,6 +202,8 @@ async function showHistory(row: Row) {
     <div class="tabs">
       <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; search=''; status=''; assigned=false; focused=undefined; drill=undefined; refresh()">{{ m.name }}</button>
       <Reports :app="app" :prefix="prefix" @drill="openSource" />
+      <Assistant :key="mod.id" :module="mod" :rows="rows" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
+        @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event" />
     </div>
     <p v-if="drill" class="notice">报表来源：{{ drill.metric.name }} · {{ drill.group.month }} {{ drill.group.key }} {{ drill.metric.state }}
       <button class="link" @click="drill=undefined">清除报表筛选</button>

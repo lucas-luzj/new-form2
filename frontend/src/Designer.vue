@@ -296,6 +296,9 @@ async function save(publish: boolean, migrate = false) {
             <label>转为<select v-model="a.to"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
           </div>
           <RuleEditor v-model="a.when" :fields="mod.fields" />
+          <label v-if="a.aiExposed || (!mod.ledger && !mod.allocation)" class="check">
+            <input type="checkbox" v-model="a.aiExposed">向执行岗位开放办理助手（需手动确认）
+          </label>
           <div v-for="(t,n) in a.transitions" :key="n" class="row-line">
             <label>状态维度<select v-model="t.field" @change="t.from=optionsOf(t.field)[0]; t.to=optionsOf(t.field)[1]">
               <option v-for="d in dimensions" :key="d.id" :value="d.id">{{ d.label }}</option>

@@ -70,6 +70,11 @@ class WorkspaceController {
         Claims.recycle(platform);
     }
 
+    @Scheduled(fixedDelay = 300000)
+    void expireProposals() {
+        platform.db.execute("delete from nf_proposal where expires_at<=current_timestamp");
+    }
+
     @Scheduled(fixedDelay = 5000)
     void deliverNotices() {
         Notifications.dispatch(platform.db);
@@ -232,7 +237,7 @@ class WorkspaceController {
                     "模型不能代替用户确认制度或提供原文");
             require(definition.modules().stream().allMatch(m -> m.readRole().isEmpty() && m.writeRole().isEmpty()
                             && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null
-                            && m.actions().stream().allMatch(a -> a.role().isEmpty() && a.approval() == null && a.move() == null)
+                            && m.actions().stream().allMatch(a -> a.role().isEmpty() && !a.aiExposed() && a.approval() == null && a.move() == null)
                             && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty())),
                     "模型不能授予权限");
             return new Definition(definition.bdl(), definition.name(), definition.modules(), prompt.text, definition.decisions(), definition.reports());
@@ -325,6 +330,18 @@ class WorkspaceController {
     List<Records.Row> rows(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
                            @PathVariable String module, @RequestParam int release) {
         return withRecords(current(session), path, (runtime, user) -> runtime.list(user, app, module, release));
+    }
+
+    @PostMapping(value = {LIVE + "/proposals", SIM + "/proposals"}, consumes = APPLICATION_JSON_VALUE)
+    Records.Proposal proposeAction(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                                   @PathVariable String module, @RequestBody Records.Suggestion input) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.propose(user, app, module, input));
+    }
+
+    @PostMapping(value = {LIVE + "/proposals/{id}/confirm", SIM + "/proposals/{id}/confirm"}, consumes = APPLICATION_JSON_VALUE)
+    Records.Row confirm(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                        @PathVariable String module, @PathVariable UUID id) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.confirm(user, app, module, id));
     }
 
     @PostMapping(value = {LIVE, SIM}, consumes = APPLICATION_JSON_VALUE)

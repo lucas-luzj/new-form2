@@ -182,7 +182,7 @@ class PlatformTest {
         var send = new Transition("ship", "待发", "已发");
         var issue = new Transition("bill", "待开", "已开");
         var module = new Module("job", "订单", List.of(date, ship, bill), base.states(), List.of(
-                new Action("发货", "有效", "有效", "*", null, null, null, List.of(send)),
+                new Action("发货", "有效", "有效", "*", null, null, null, List.of(send), true),
                 new Action("开票", "有效", "有效", "*", null, null, null, List.of(issue)),
                 new Action("一并办理", "有效", "有效", "*", null, null, null, List.of(send, issue))),
                 "*", "*", Scope.ALL, null, new Reminder("day", "有效", calendar), null);
@@ -197,7 +197,20 @@ class PlatformTest {
                 old.id(), 1, Map.of("day", "2027-12-31"), null))).hasMessageContaining("未维护");
         assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.UPDATE,
                 old.id(), 1, Map.of("ship", "已发"), null))).hasMessageContaining("受控状态");
-        var sent = runtime.execute(other, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION, old.id(), 1, Map.of(), "发货"));
+        assertThatThrownBy(() -> runtime.propose(worker, id, "job", new Records.Suggestion(2, old.id(), 1, "开票")))
+                .isInstanceOf(ResponseStatusException.class);
+        var intent = new Records.Suggestion(2, old.id(), 1, "发货");
+        var proposal = runtime.propose(other, id, "job", intent);
+        assertThat(proposal.record().values()).doesNotContainKey("bill");
+        assertThatThrownBy(() -> runtime.confirm(worker, id, "job", proposal.id())).isInstanceOf(ResponseStatusException.class);
+        var expired = runtime.propose(other, id, "job", intent);
+        store.db.execute("update nf_proposal set expires_at=current_timestamp where id=?", expired.id());
+        assertThatThrownBy(() -> runtime.confirm(other, id, "job", expired.id())).hasMessageContaining("过期");
+        var stale = runtime.propose(other, id, "job", intent);
+        var sent = runtime.confirm(other, id, "job", proposal.id());
+        assertThat(runtime.confirm(other, id, "job", proposal.id())).isEqualTo(sent);
+        assertThatThrownBy(() -> runtime.confirm(other, id, "job", stale.id())).hasMessageContaining("记录已变化");
+        assertThat(runtime.history(other, id, "job", 2, old.id())).hasSize(2);
         assertThat(sent.state()).isEqualTo("有效");
         assertThatThrownBy(() -> runtime.execute(worker, id, "job", new Command(UUID.randomUUID(), 2, Operation.ACTION,
                 old.id(), 2, Map.of(), "一并办理"))).isInstanceOf(ResponseStatusException.class);

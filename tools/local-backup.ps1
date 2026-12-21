@@ -15,7 +15,7 @@ try {
     if (!$Restore) {
         if (!(Test-Path $folder)) { New-Item -ItemType Directory $folder | Out-Null }
         $file = Join-Path $folder "newform-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$suffix.dump"
-        & "$bin\pg_dump.exe" @pgArgs -d postgres -n public --exclude-table-data=public.nf_rehearsal -Fc -f "$file.partial"
+        & "$bin\pg_dump.exe" @pgArgs -d postgres -n public --exclude-table-data=public.nf_rehearsal --exclude-table-data=public.nf_proposal -Fc -f "$file.partial"
         if ($LASTEXITCODE) { throw 'Backup failed. Do not restore partial files.' }
         & "$bin\pg_restore.exe" --list "$file.partial" | Out-Null
         if ($LASTEXITCODE) { throw 'Cannot read the backup catalog.' }

@@ -47,6 +47,8 @@ class Records {
                Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files) {}
     record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
+    record Suggestion(int release, UUID record, int revision, String action) {}
+    record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
 
     private static final org.jooq.Field<UUID> ID = field(name("id"), UUID.class);
     private static final org.jooq.Field<UUID> OWNER = field(name("owner_id"), UUID.class);
@@ -205,6 +207,42 @@ class Records {
             }
             result.sort(java.util.Comparator.comparing(Todo::due, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder())));
             return result;
+        });
+    }
+
+    Proposal propose(User user, UUID app, String key, Suggestion input) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, input.release);
+            var module = definition.module(key).project(user, definition);
+            var action = module.actions().stream().filter(a -> a.aiExposed() && a.name().equals(input.action))
+                    .findFirst().orElseThrow(() -> new ResponseStatusException(FORBIDDEN, "未向办理助手开放该动作"));
+            var row = tx.select().from(tableFor(app, module)).where(scope(user, module).and(ID.eq(input.record))).forShare().fetchOne();
+            if (row == null) throw new ResponseStatusException(NOT_FOUND, "记录不存在或不可见");
+            var current = hydrate(tx, app, definition, module, List.of(projected(module, row)), user).getFirst();
+            require(current.revision == input.revision && current.actions.contains(input.action), "记录或可用动作已变化，请刷新后重新选择");
+            var id = UUID.randomUUID();
+            var expires = tx.fetchSingle("""
+                    insert into nf_proposal(id,actor,identity_context,app_id,release,module_id,record_id,revision,action_name)
+                    values(?,?,?::jsonb,?,?,?,?,?,?) returning expires_at::text
+                    """, id, user.id(), platform.mapper.writeValueAsString(user), app, input.release, key,
+                    input.record, input.revision, input.action).get(0, String.class);
+            return new Proposal(id, expires, current, action);
+        });
+    }
+
+    Row confirm(User user, UUID app, String key, UUID proposal) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var saved = tx.fetchOne("""
+                    select release,record_id,revision,action_name from nf_proposal
+                    where id=? and actor=? and identity_context=?::jsonb and app_id=? and module_id=?
+                      and expires_at>clock_timestamp() for share
+                    """, proposal, user.id(), platform.mapper.writeValueAsString(user), app, key);
+            if (saved == null) throw new ResponseStatusException(CONFLICT, "提议已过期或身份不匹配，请重新生成");
+            var cmd = new Command(proposal, saved.get(0, int.class), Operation.ACTION, saved.get(1, UUID.class),
+                    saved.get(2, int.class), Map.of(), saved.get(3, String.class));
+            return tx.transactionResult(command(user, app, key, cmd, Map.of()));
         });
     }
 
