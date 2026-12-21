@@ -216,8 +216,13 @@ class Records {
                            p.source,p.destination,p.amount,p.reverses
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
-                    where h.app_id=? and h.module_id=? and h.record_id=? order by h.revision
-                    """, app, key, id).map(r -> new Event(r.get(0, String.class), r.get(1, String.class),
+                    where h.app_id=? and h.module_id=? and h.record_id=?
+                    union all
+                    select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
+                           revision,release,occurred_at::text,null,null,null,null
+                    from nf_auto_release join nf_user u on former_holder=u.id
+                    where app_id=? and module_id=? and record_id=? order by revision
+                    """, app, key, id, app, key, id).map(r -> new Event(r.get(0, String.class), r.get(1, String.class),
                     r.get(2, int.class), r.get(3, int.class), r.get(4, String.class), LedgerBook.entry(r)));
         });
     }
@@ -296,7 +301,7 @@ class Records {
                 before = current.values;
                 if (current.revision != cmd.revision) throw new ResponseStatusException(CONFLICT, "记录已变化，请刷新后再操作");
                 boolean claiming = cmd.operation == Operation.CLAIM || cmd.operation == Operation.RELEASE;
-                if (claiming || module.claim() != null) Claims.apply(tx, app, module, current, user, cmd.operation);
+                if (claiming || module.claim() != null) Claims.apply(tx, app, module, current, user, cmd.operation, cmd.release);
                 if (cmd.operation == Operation.ACTION || writing) {
                     require(Approvals.load(tx, app, module, List.of(current), user).isEmpty(), "审批期间不能修改或执行其他动作");
                 }
@@ -382,6 +387,7 @@ class Records {
             }
             Row saved = projected(projected, tx.select().from(table).where(ID.eq(id)).fetchSingle());
             Row result = hydrate(tx, app, definition, projected, List.of(saved), user).getFirst();
+            if (cmd.operation == Operation.ACTION) Claims.activity(tx, app, projected, result, user, cmd.action);
             tx.execute("""
                     insert into nf_history(actor, request_id, app_id, release, module_id, record_id, revision, operation, payload, result,access_context)
                     values(?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)

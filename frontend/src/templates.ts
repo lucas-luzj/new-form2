@@ -7,9 +7,10 @@ export const templates: Definition[] = [
       { ...moduleOf('客户', [
         field('客户名称', 'TEXT', true, 'name'), field('联系人'), field('联系电话'),
         { ...field('客户等级', 'CHOICE'), options: ['重点', '普通', '潜在'] },
-      ], 'client'), readRole: '销售', writeRole: '销售', scope: 'DEPARTMENT', claim: { role: '销售', limit: 200 } },
+      ], 'client'), readRole: '销售', writeRole: '销售', scope: 'DEPARTMENT', claim: { role: '销售', limit: 200,
+        recycle: { holdDays: 7, idleDays: 30, source: 'visit', reference: 'customer', action: '完成跟进' } } },
       { ...moduleOf('跟进记录', [
-        field('主题', 'TEXT', true), { ...field('关联客户', 'REFERENCE', true), target: 'client' },
+        field('主题', 'TEXT', true), { ...field('关联客户', 'REFERENCE', true, 'customer'), target: 'client' },
         field('跟进内容', 'MEMO', true), field('下次联系', 'DATE', false, 'next'),
       ], 'visit'), readRole: '销售', writeRole: '销售', states: ['待跟进', '已完成'],
         reminder: { date: 'next', state: '待跟进' },

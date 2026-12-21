@@ -32,11 +32,18 @@ async function previewRole() {
 }
 const versions = ref<Version[]>([])
 const snapshots = ref<HTMLDialogElement>()
+const migration = ref<HTMLDialogElement>()
+const review = ref<{ id: string; label: string; converted: number; empty: number; issues: {record:string; original:string}[] }>()
+const replacements = ref<Record<string,string>>({})
+const migrationError = ref('')
 const resources = computed(() => mod.value.fields.filter(f => f.type === 'REFERENCE' && f.required && f.target && f.target !== mod.value.id && !f.visibleRole))
 const resource = computed(() => app.value.definition.modules.find(m => m.id === resources.value.find(f => f.id === mod.value.ledger?.resource)?.target))
 const quantities = computed(() => mod.value.fields.filter(f => f.required && !f.visibleRole && (f.type === 'NUMBER' || f.total)))
 const dates = computed(() => mod.value.fields.filter(f => f.type === 'DATE'))
 const operands = computed(() => mod.value.fields.filter(f => f.type === 'NUMBER' || f.total))
+const activitySources = computed(() => app.value.definition.modules.filter(m => m.id!==mod.value.id
+  && m.actions.length && m.fields.some(f=>f.target===mod.value.id)))
+const activity = computed(() => activitySources.value.find(m=>m.id===mod.value.claim?.recycle?.source))
 
 async function showVersions() {
   busy.value = true
@@ -103,19 +110,32 @@ function addAction() {
   mod.value.actions.push({ name: '', from: states[0], to: states[1], role: '', when: null,
     move: accounts ? { from: accounts[0], to: accounts[1], partial: false } : null })
 }
-async function save(publish: boolean) {
+async function reviewConversion() {
+  busy.value = true
+  message.value = migrationError.value = ''
+  try {
+    const { id, revision, definition } = app.value
+    review.value = await api('conversion', { id, revision, definition })
+    replacements.value = {}
+    migration.value?.showModal()
+  } catch (e) { message.value = (e as Error).message }
+  finally { busy.value = false }
+}
+async function save(publish: boolean, migrate = false) {
   if (!props.signedIn) { emit('login'); return }
   if (publish && !confirm('确认发布当前定义？已授权人员将使用新版本。')) return
   busy.value = true
   message.value = ''
   try {
     const { id, revision, definition } = app.value
-    app.value = await api<Application>(`apps?publish=${publish}`, { id, revision, definition })
+    const conversion = migrate ? { review: review.value?.id, replacements: replacements.value } : undefined
+    app.value = await api<Application>(`apps?publish=${publish}`, { id, revision, definition, conversion })
     saved.value = JSON.stringify(app.value)
     message.value = publish ? '应用已发布' : '草稿已保存'
     emit('saved', app.value, publish)
   } catch (e) {
-    message.value = (e as Error).message
+    if (migrate) migrationError.value = (e as Error).message
+    else message.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -191,6 +211,7 @@ async function save(publish: boolean) {
           </div>
         </div>
         <button class="link" @click="mod.fields.push(field())"><Plus />添加字段</button>
+        <button v-if="app.active" class="link" @click="reviewConversion">预览文本转数字迁移</button>
       </template>
       <template v-else-if="tab === '状态与动作'">
         <p>新建记录从第一个状态开始。只有初始状态可以修改字段。</p>
@@ -258,6 +279,24 @@ async function save(publish: boolean) {
         <div class="grid" v-if="mod.claim">
           <label>领取岗位<input v-model="mod.claim.role" maxlength="40"></label>
           <label>每人名额<input v-model.number="mod.claim.limit" type="number" min="1" max="100000"></label>
+          <p class="full">自动回收需要另一个模块关联本模块并配置有效活动动作。仅持有人成功办理该动作时重置空闲期，按 24 小时计一天。</p>
+          <button class="link" :disabled="!mod.claim.recycle && !activitySources.length"
+            @click="mod.claim.recycle=mod.claim.recycle?null:{holdDays:7,idleDays:30,source:activitySources[0].id,reference:'',action:''}">
+            {{ mod.claim.recycle ? '关闭后续领取的自动回收' : '启用自动回收' }}
+          </button>
+          <template v-if="mod.claim.recycle">
+            <label class="full">活动来源<select v-model="mod.claim.recycle.source" @change="mod.claim.recycle.reference=''; mod.claim.recycle.action=''">
+              <option v-for="source in activitySources" :key="source.id" :value="source.id">{{ source.name }}</option>
+            </select></label>
+            <label>关联字段<select v-model="mod.claim.recycle.reference">
+              <option v-for="f in activity?.fields.filter(f=>f.target===mod.id)" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <label>有效活动动作<select v-model="mod.claim.recycle.action">
+              <option v-for="a in activity?.actions" :key="a.name">{{ a.name }}</option>
+            </select></label>
+            <label>领取满多少天<input type="number" min="0" max="3650" v-model.number="mod.claim.recycle.holdDays"></label>
+            <label>且连续空闲超过多少天<input type="number" min="1" max="3650" v-model.number="mod.claim.recycle.idleDays"></label>
+          </template>
         </div>
       </template>
       <template v-else-if="tab==='分账'">
@@ -317,6 +356,26 @@ async function save(publish: boolean) {
     </template>
     <p v-else>此岗位无权查看本模块。</p>
     <button :disabled="busy" @click="preview?.close()">返回设计</button>
+  </dialog>
+  <dialog ref="migration" class="wide" @cancel="busy && $event.preventDefault()">
+    <template v-if="review">
+      <h2>{{ review.label }} · 文本转数字</h2>
+      <p>可转换 {{ review.converted }} 条，空值 {{ review.empty }} 条，异常 {{ review.issues.length }} 条。迁移会转换历史数据并发布全部草稿变更，请先备份。</p>
+      <fieldset :disabled="busy">
+        <div v-for="issue in review.issues" :key="issue.record" class="row-line">
+          <label>{{ issue.record.slice(0,8) }} · 原值：{{ issue.original }}
+            <input v-model="replacements[issue.record]" placeholder="填写替代数字" inputmode="decimal">
+          </label>
+          <button @click="replacements[issue.record]=''">确认为空</button>
+          <span v-if="replacements[issue.record]===''">清空</span>
+        </div>
+        <p v-if="migrationError" role="alert" class="error">{{ migrationError }}</p>
+        <div class="actions">
+          <button @click="migration?.close()">关闭</button>
+          <button class="primary" :disabled="review.issues.some(i=>replacements[i.record]===undefined)" @click="save(true,true)">确认迁移并发布</button>
+        </div>
+      </fieldset>
+    </template>
   </dialog>
   <dialog ref="snapshots">
     <h2>发布历史</h2>

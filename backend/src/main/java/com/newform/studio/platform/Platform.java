@@ -35,7 +35,11 @@ class Platform {
     record Identity(String department, String role) {}
     record Membership(UUID user, Identity identity, boolean remove) {}
     record App(UUID id, int revision, int active, Definition definition, List<String> blockedCreates) {}
-    record Save(UUID id, int revision, Definition definition) {}
+    record Save(UUID id, int revision, Definition definition, Conversion.Consent conversion) {
+        Save(UUID id, int revision, Definition definition) {
+            this(id, revision, definition, null);
+        }
+    }
     record Version(int version, String publisher, String publishedAt, int waiting, Definition definition) {}
     record Trial(UUID app, int active, Definition definition, String module, String state, String role,
                  Map<String, String> values) {}
@@ -221,9 +225,24 @@ class Platform {
         }
     }
 
+    Conversion.Preview review(User user, Save input) {
+        user.requireAdmin();
+        require(input.id != null && input.definition != null, "请选择已发布应用");
+        input.definition.validate();
+        input.definition.requireResolved();
+        return db.transactionResult(c -> {
+            var tx = c.dsl();
+            var row = tx.fetchOne("select active from nf_app where id=? and revision=? and active>0 for update", input.id, input.revision);
+            require(row != null, "未发布或草稿已变化，请重新打开应用");
+            int active = row.get(0, int.class);
+            return Conversion.review(tx, user, input, active, release(tx, input.id, active), mapper);
+        });
+    }
+
     App save(User user, Save input, boolean publish) {
         user.requireAdmin();
         require(input.definition != null, "缺少应用定义");
+        require(input.conversion == null || publish && input.id != null, "迁移只能在发布已有应用时执行");
         input.definition.validate();
         if (publish) input.definition.requireResolved();
         return db.transactionResult(c -> {
@@ -241,7 +260,11 @@ class Platform {
             int active = current.get(1, int.class);
             if (publish) {
                 Definition previous = active == 0 ? null : release(tx, id, active);
-                if (previous != null) input.definition.checkUpgrade(previous);
+                if (input.conversion != null) {
+                    require(previous != null, "没有可迁移的版本");
+                    Conversion.apply(tx, user, input, active, previous, mapper);
+                } else if (previous != null) input.definition.checkUpgrade(previous);
+                if (previous != null) Claims.checkBindings(tx, id, input.definition);
                 for (Module module : input.definition.modules()) {
                     Module before = previous == null ? null : previous.modules().stream()
                             .filter(m -> m.id().equals(module.id())).findFirst().orElse(null);

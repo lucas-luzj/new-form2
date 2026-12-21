@@ -9,6 +9,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.core.JacksonException;
@@ -23,6 +25,7 @@ import static org.springframework.http.HttpStatus.*;
 import static org.springframework.http.MediaType.APPLICATION_JSON_VALUE;
 
 @RestController
+@EnableScheduling
 @RequestMapping("/api/platform")
 @ConditionalOnProperty(name = "platform.enabled", matchIfMissing = true)
 class WorkspaceController {
@@ -46,6 +49,11 @@ class WorkspaceController {
         UUID id = (UUID) session.getAttribute("user");
         if (id == null) throw new ResponseStatusException(UNAUTHORIZED, "请先登录");
         return platform.as(id, (Platform.Identity) session.getAttribute("identity"));
+    }
+
+    @Scheduled(fixedDelay = 60000)
+    void recycleClaims() {
+        Claims.recycle(platform);
     }
 
     private User signIn(User user, HttpServletRequest request) {
@@ -130,6 +138,11 @@ class WorkspaceController {
     @PostMapping(value = "/apps", consumes = APPLICATION_JSON_VALUE)
     Platform.App save(HttpSession session, @RequestBody Platform.Save save, @RequestParam(defaultValue = "false") boolean publish) {
         return platform.save(current(session), save, publish);
+    }
+
+    @PostMapping(value = "/conversion", consumes = APPLICATION_JSON_VALUE)
+    Conversion.Preview conversion(HttpSession session, @RequestBody Platform.Save save) {
+        return platform.review(current(session), save);
     }
 
     @PostMapping(value = "/propose", consumes = APPLICATION_JSON_VALUE)

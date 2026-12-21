@@ -119,6 +119,15 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await click('关闭')
   for (const name of ['客户跟进', '费用申请', '物品借还']) {
     await page.getByRole('button', { name: new RegExp(name) }).click()
+    if (name === '客户跟进') {
+      await click('待办与领取')
+      await click('关闭后续领取的自动回收')
+      await click('启用自动回收')
+      await page.getByLabel('关联字段').selectOption({ label: '关联客户' })
+      await page.getByLabel('有效活动动作').selectOption({ label: '完成跟进' })
+      await expect(page.getByLabel('领取满多少天')).toHaveValue('7')
+      await expect(page.getByLabel('且连续空闲超过多少天')).toHaveValue('30')
+    }
     await click('发布并运行')
     await expect(page.getByRole('heading', { name: new RegExp(`${name}.*运行中`) })).toBeVisible()
     if (name === '费用申请') {
@@ -165,6 +174,24 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
     }
     await click('应用中心')
   }
+  await click('新建应用')
+  await page.getByLabel('应用名称').fill('预算迁移')
+  await page.getByLabel('模块名称').fill('预算表')
+  await page.getByLabel('字段名称').fill('预算值')
+  await click('发布并运行')
+  await click('新建预算表')
+  await page.getByLabel('预算值').fill('约三千')
+  await click('保存记录')
+  await expect(page.getByRole('cell', { name: '约三千' })).toBeVisible()
+  await click('应用中心')
+  await page.locator('article').filter({ hasText: '预算迁移' }).getByRole('button', { name: '设计' }).click()
+  await page.getByLabel('类型').selectOption('NUMBER')
+  await click('预览文本转数字迁移')
+  await expect(page.getByRole('dialog')).toContainText('异常 1 条')
+  await page.getByPlaceholder('填写替代数字').fill('3000.50')
+  await click('确认迁移并发布')
+  await expect(page.getByRole('cell', { name: '3000.5' })).toBeVisible()
+  await click('应用中心')
   await click('退出登录')
   await click('登录')
   await page.getByLabel('账号').fill('测试主管')

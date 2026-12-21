@@ -145,7 +145,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     public record Step(String role, boolean all, Rule when) {}
     public record Approval(String approved, List<Step> steps) {}
     public record Reminder(String date, String state) {}
-    public record Claim(String role, int limit) {}
+    public record Recycle(int holdDays, int idleDays, String source, String reference, String action) {}
+    public record Claim(String role, int limit, Recycle recycle) {
+        public Claim(String role, int limit) {
+            this(role, limit, null);
+        }
+    }
 
     public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval) {
         public Action(String name, String from, String to, String role, Rule when) {
@@ -286,6 +291,15 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 require(scope != Scope.OWN && ledger == null && actions.stream().noneMatch(a -> a.approval != null)
                         && validRole(claim.role) && !claim.role.isBlank() && (readRole.equals("*") || readRole.equals(claim.role))
                         && claim.limit > 0 && claim.limit <= 100000, "领取需要共享台账、可查看的领取岗位和 1 至 100000 的名额，不可同时启用分账或审批");
+                if (claim.recycle != null) {
+                    var rule = claim.recycle;
+                    require(rule.holdDays >= 0 && rule.holdDays <= 3650 && rule.idleDays > 0 && rule.idleDays <= 3650,
+                            "保护期为 0 至 3650 天，空闲期为 1 至 3650 天");
+                    var source = app.module(rule.source);
+                    require(!source.id.equals(id) && id.equals(source.field(rule.reference).target)
+                            && source.actions != null && source.actions.stream().anyMatch(a -> a != null && java.util.Objects.equals(a.name, rule.action)),
+                            "请绑定关联模块、指回本模块的字段及有效活动动作");
+                }
             }
             for (Action a : actions) {
                 require(a.from != null && a.to != null && states.contains(a.from) && states.contains(a.to) && !a.from.equals(a.to),
@@ -342,6 +356,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     void checkUpgrade(Definition old) {
+        checkUpgrade(old, null);
+    }
+
+    void checkUpgrade(Definition old, Conversion.Target conversion) {
         for (Module before : old.modules) {
             Module next = module(before.id);
             require(java.util.Objects.equals(before.ledger, next.ledger), "已发布模块不能直接改动分账绑定、账户或单位");
@@ -350,7 +368,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     "不能移除已发布状态或更换初始状态");
             for (Field field : before.fields) {
                 Field updated = next.field(field.id);
-                require(field.type == updated.type && java.util.Objects.equals(field.target, updated.target)
+                boolean converting = conversion != null && conversion.module().equals(before.id) && conversion.field().equals(field.id);
+                require((field.type == updated.type || converting) && java.util.Objects.equals(field.target, updated.target)
                         && updated.options.containsAll(field.options) && field.required == updated.required,
                         field.label + "：不支持改类型、改关联、删除选项或修改必填约束");
                 require(field.columns.equals(updated.columns) && java.util.Objects.equals(field.total, updated.total)

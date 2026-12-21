@@ -112,7 +112,9 @@ class PlatformTest {
                 verifyPostings(store, runtime, admin, worker);
                 verifyApprovals(store, runtime, admin, worker, other);
                 verifyAssignments(store, runtime, admin, worker, other);
+                verifyRecycle(store, runtime, admin, worker);
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
+                verifyConversion(store, runtime, admin, worker);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
             }
@@ -332,5 +334,103 @@ class PlatformTest {
         assertThat(saved.getLast().actions()).isEmpty();
         assertThatThrownBy(() -> runtime.execute(worker, id, "quotes",
                 create(Map.of("price", "1", "count", "6", "average", "3")))).hasMessageContaining("公式");
+    }
+
+    private void verifyRecycle(Platform store, Records runtime, Platform.User admin, Platform.User worker) throws Exception {
+        var timer = new Recycle(7, 30, "service", "machine", "巡检");
+        var asset = new Module("asset", "资产", List.of(new Field("name", "名称", Kind.TEXT, true, List.of(), null)),
+                List.of("在用"), List.of(), "*", "*", Scope.ALL, null, null, new Claim("维修员", 5, timer));
+        var service = new Module("service", "维护", List.of(new Field("machine", "机器", Kind.REFERENCE, true, List.of(), "asset")),
+                List.of("待检", "完成"), List.of(new Action("巡检", "待检", "完成", "维修员", null),
+                        new Action("取消", "待检", "完成", "*", null)), "*", "*", Scope.ALL);
+        var id = store.save(admin, new Save(null, 0, new Definition(1, "资产巡检", List.of(asset, service))), true).id();
+        var item = runtime.execute(worker, id, "asset", create(Map.of("name", "压缩机")));
+        var held = runtime.execute(worker, id, "asset", decide(item, 1, Operation.CLAIM));
+        var start = java.time.OffsetDateTime.parse("2020-01-01T00:00:00Z");
+        store.db.execute("update nf_claim set claimed_at=?::timestamptz where app_id=?", start, id);
+        assertThat(Claims.recycle(store, start.plusDays(8))).isZero();
+        assertThat(Claims.recycle(store, start.plusDays(30))).isZero();
+        var ref = Map.of("machine", item.id().toString());
+        var cancelled = runtime.execute(worker, id, "service", create(ref));
+        runtime.execute(worker, id, "service", act(cancelled, "取消", null));
+        var unrelated = runtime.execute(admin, id, "service", create(ref));
+        runtime.execute(admin, id, "service", act(unrelated, "巡检", null));
+        assertThat(store.db.fetchSingle("select last_activity is null from nf_claim where app_id=?", id).get(0, boolean.class)).isTrue();
+        var check = runtime.execute(worker, id, "service", create(ref));
+        runtime.execute(worker, id, "service", act(check, "巡检", null));
+        assertThat(Claims.recycle(store)).isZero();
+        var disabled = new Module("asset", "资产", asset.fields(), asset.states(), asset.actions(),
+                "*", "*", Scope.ALL, null, null, new Claim("维修员", 5));
+        var removed = new Module("service", "维护", service.fields(), service.states(),
+                List.of(service.actions().getLast()), "*", "*", Scope.ALL);
+        var invalid = new Definition(1, "资产巡检", List.of(disabled, removed));
+        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, invalid), true)).hasMessageContaining("不能删除");
+        store.save(admin, new Save(id, 1, new Definition(1, "资产巡检", List.of(disabled, service))), true);
+        store.db.execute("update nf_claim set last_activity=?::timestamptz where app_id=?", start.plusDays(2), id);
+        assertThat(Claims.recycle(store, start.plusDays(32))).isZero();
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var cutoff = start.plusDays(32).plusNanos(1000);
+            var first = pool.submit(() -> Claims.recycle(store, cutoff));
+            var second = pool.submit(() -> Claims.recycle(store, cutoff));
+            assertThat(first.get() + second.get()).isOne();
+        }
+        assertThat(Claims.recycle(store)).isZero();
+        var released = runtime.list(worker, id, "asset", 2).getFirst();
+        assertThat(released.revision()).isEqualTo(held.revision()+1);
+        assertThat(released.holder()).isNull();
+        var audit = runtime.history(worker, id, "asset", 2, item.id()).getLast();
+        assertThat(audit.login()).isEqualTo("系统");
+        assertThat(audit.release()).isEqualTo(2);
+        assertThat(audit.operation()).contains(worker.login(), "规则 v1");
+        runtime.execute(worker, id, "asset", decide(released, 2, Operation.CLAIM));
+        store.save(admin, new Save(id, 2, invalid), true);
+        assertThat(Claims.recycle(store, start.plusYears(100))).isZero();
+        var protectedAsset = new Module("asset", "资产", asset.fields(), asset.states(), asset.actions(),
+                "*", "*", Scope.ALL, null, null, new Claim("维修员", 5, new Recycle(7, 1, "service", "machine", "巡检")));
+        var secondId = store.save(admin, new Save(null, 0, new Definition(1, "保护期", List.of(protectedAsset, service))), true).id();
+        var another = runtime.execute(worker, secondId, "asset", create(Map.of("name", "发电机")));
+        runtime.execute(worker, secondId, "asset", decide(another, 1, Operation.CLAIM));
+        store.db.execute("update nf_claim set claimed_at=?::timestamptz where app_id=?", start, secondId);
+        assertThat(Claims.recycle(store, start.plusDays(7).minusNanos(1000))).isZero();
+        assertThat(Claims.recycle(store, start.plusDays(7))).isOne();
+    }
+
+    private Definition quotes(Kind type) {
+        return new Definition(1, "商机", List.of(new Module("offer", "报价",
+                List.of(new Field("value", "预计金额", type, false, List.of(), null)), List.of("登记"),
+                List.of(), "*", "*", Scope.ALL)));
+    }
+
+    private void verifyConversion(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var original = quotes(Kind.TEXT);
+        var id = store.save(admin, new Save(null, 0, original), true).id();
+        store.db.query("""
+                insert into {0}(id,owner_id,department,revision,state,f_value)
+                select gen_random_uuid(),{1},'一部',1,'登记',
+                    case n when 1 then '约5万' when 2 then '面议' when 3 then null else n::text end
+                from generate_series(1,1000) n
+                """, Records.tableFor(id, original.module("offer")), org.jooq.impl.DSL.val(worker.id())).execute();
+        var candidate = new Save(id, 1, quotes(Kind.NUMBER));
+        assertThatThrownBy(() -> store.save(admin, candidate, true)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.review(worker, candidate)).isInstanceOf(ResponseStatusException.class);
+        var preview = store.review(admin, candidate);
+        assertThat(preview.converted()).isEqualTo(997);
+        assertThat(preview.empty()).isOne();
+        assertThat(preview.issues()).extracting(Conversion.Issue::original).containsExactlyInAnyOrder("约5万", "面议");
+        var consent = new Conversion.Consent(preview.id(), Map.of());
+        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, candidate.definition(), consent), true))
+                .hasMessageContaining("逐条");
+        var changed = preview.issues().getFirst().record();
+        runtime.execute(worker, id, "offer", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                changed, 1, Map.of("value", "200"), null));
+        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, candidate.definition(), consent), true))
+                .hasMessageContaining("重新预览");
+        var fresh = store.review(admin, candidate);
+        var fix = new Conversion.Consent(fresh.id(), Map.of(fresh.issues().getFirst().record(), "300.50"));
+        store.save(admin, new Save(id, 1, candidate.definition(), fix), true);
+        var rows = runtime.list(worker, id, "offer", 2);
+        assertThat(rows).hasSize(1000);
+        assertThat(rows.stream().filter(r -> r.values().isEmpty())).hasSize(1);
+        assertThat(rows).extracting(r -> r.values().get("value")).contains("300.5", "1000");
     }
 }

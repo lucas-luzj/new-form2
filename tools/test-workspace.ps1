@@ -25,7 +25,7 @@ try {
         for ($n=0; $n -lt 60; $n++) {
             Start-Sleep -Milliseconds 500
             if ($service.HasExited) { throw 'Test service exited. Check .newform\e2e.log.' }
-            if ((Get-Content '.newform\e2e.log' -Tail 6) -match 'Started StudioApplication') { break }
+            if (Select-String -Path '.newform\e2e.log' -SimpleMatch 'Started StudioApplication' -Quiet) { break }
         }
         if ($n -eq 60) { throw 'Test service startup timed out.' }
         Push-Location frontend

@@ -24,7 +24,7 @@ export interface Module {
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
   reminder?: { date: string; state: string } | null
-  claim?: { role: string; limit: number } | null
+  claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
 }
 export interface Definition {
   bdl: 1; name: string; modules: Module[]
