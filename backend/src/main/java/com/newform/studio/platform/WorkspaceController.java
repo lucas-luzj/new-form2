@@ -238,7 +238,7 @@ class WorkspaceController {
             require(definition.modules().stream().allMatch(m -> m.readRole().isEmpty() && m.writeRole().isEmpty()
                             && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null
                             && m.actions().stream().allMatch(a -> a.role().isEmpty() && !a.aiExposed() && a.approval() == null && a.move() == null)
-                            && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty())),
+                            && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty() && f.snapshot() == null)),
                     "模型不能授予权限");
             return new Definition(definition.bdl(), definition.name(), definition.modules(), prompt.text, definition.decisions(), definition.reports());
         } catch (JacksonException | IllegalArgumentException e) {

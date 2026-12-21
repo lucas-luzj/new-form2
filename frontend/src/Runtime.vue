@@ -21,6 +21,7 @@ function matchesGroup(row: Row) {
   if (!drill.value) return true
   const { metric, group } = drill.value
   return (!metric.state || metric.state===row.state)
+    && (!metric.value || row.values[metric.value]!=null)
     && (!metric.group || (row.values[metric.group] ?? null)===group.key)
     && (!metric.date || (row.values[metric.date]?.slice(0,7) ?? null)===group.month)
 }
@@ -48,7 +49,7 @@ const details = ref<Details>({})
 const uploads = ref<Record<string, File[]>>({})
 const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
-const regular = computed(() => mod.value.fields.filter(f => !['DETAIL','FORMULA','FILE','DECISION','STATE'].includes(f.type)))
+const regular = computed(() => mod.value.fields.filter(f => !f.snapshot && !['DETAIL','FORMULA','FILE','DECISION','STATE'].includes(f.type)))
 const decisions = computed(() => mod.value.fields.filter(f => f.decision))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
@@ -97,7 +98,7 @@ function edit(row?: Row) {
   uploads.value = {}
   editing.value = row
   values.value = { ...row?.values }
-  for (const f of mod.value.fields) if (f.formula || f.decision || f.type==='STATE') delete values.value[f.id]
+  for (const f of mod.value.fields) if (f.formula || f.decision || f.snapshot || f.type==='STATE') delete values.value[f.id]
   details.value = {}
   for (const f of lines.value) {
     delete values.value[f.id]

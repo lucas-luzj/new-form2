@@ -47,11 +47,17 @@ const migrationError = ref('')
 const resources = computed(() => mod.value.fields.filter(f => f.type === 'REFERENCE' && f.required && f.target && f.target !== mod.value.id && !f.visibleRole))
 const resource = computed(() => app.value.definition.modules.find(m => m.id === resources.value.find(f => f.id === mod.value.ledger?.resource)?.target))
 const quantities = computed(() => mod.value.fields.filter(f => f.required && !f.visibleRole && (f.type === 'NUMBER' || f.total)))
-const dates = computed(() => mod.value.fields.filter(f => f.type === 'DATE'))
+const dates = computed(() => mod.value.fields.filter(f => f.type === 'DATE' && !f.snapshot))
+const snapshotActions = computed(() => mod.value.actions.filter(a => a.name && !a.approval && !a.move && !mod.value.allocation))
+function snapshotInputs(output: Field) {
+  return mod.value.fields.filter(f => f!==output && !f.snapshot && (f.type===output.type
+    || (output.type==='TEXT' && ['CHOICE','DECISION'].includes(f.type))
+    || (output.type==='NUMBER' && (f.type==='FORMULA' || f.total))))
+}
 const origins = computed(() => mod.value.fields.filter(f=>f.type==='REFERENCE' && f.required && f.target && f.target!==mod.value.id))
 const originStates = computed(() => app.value.definition.modules.find(m=>m.id===origins.value.find(f=>
   f.id===mod.value.reminder?.origin?.reference)?.target)?.states ?? [])
-const operands = computed(() => mod.value.fields.filter(f => f.type === 'NUMBER' || f.total))
+const operands = computed(() => mod.value.fields.filter(f => !f.snapshot && (f.type === 'NUMBER' || f.total)))
 const activitySources = computed(() => app.value.definition.modules.filter(m => m.id!==mod.value.id
   && m.actions.length && m.fields.some(f=>f.target===mod.value.id)))
 const activity = computed(() => activitySources.value.find(m=>m.id===mod.value.claim?.recycle?.source))
@@ -132,6 +138,7 @@ function removeModule() {
   index.value = 0
 }
 function changeType(f: Field) {
+  f.snapshot = null
   f.options = []
   f.target = null
   f.columns = f.type === 'DETAIL' ? [field('项目', 'TEXT', true), field('金额', 'NUMBER', true)] : []
@@ -240,7 +247,7 @@ async function save(publish: boolean, migrate = false) {
           <label>类型<select v-model="f.type" @change="changeType(f)">
             <option v-for="(label,type) in kinds" :key="type" :value="type">{{ label }}</option>
           </select></label>
-          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision || f.type==='STATE')" v-model="f.required">必填</label>
+          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision || f.snapshot || f.type==='STATE')" v-model="f.required">必填</label>
           <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="mod.fields.splice(i,1)"><Delete /></button>
           <label v-if="f.type === 'CHOICE' || f.type === 'STATE'" class="full">{{ f.type==='STATE' ? '维度状态，用逗号隔开，首项为初始值。请在「状态与动作」中配置流转。' : '选项，用逗号隔开' }}
             <input :value="f.options.join('，')" @change="f.options=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
@@ -251,6 +258,23 @@ async function save(publish: boolean, migrate = false) {
             </select>
           </label>
           <DecisionEditor v-if="f.decision" v-model="f.decision" :fields="mod.fields" />
+          <div v-if="f.snapshot || (snapshotActions.length && ['TEXT','NUMBER','DATE'].includes(f.type))" class="full">
+            <button class="link" @click="f.snapshot=f.snapshot?null:{action:snapshotActions[0].name,source:''}; f.required=false">
+              {{ f.snapshot ? '取消动作快照' : '设为动作快照' }}
+            </button>
+            <div v-if="f.snapshot" class="row-line">
+              <label>快照动作<select v-model="f.snapshot.action">
+                <option v-for="a in snapshotActions" :key="a.name">{{ a.name }}</option>
+              </select></label>
+              <label>快照来源<select v-model="f.snapshot.source">
+                <option value="" disabled>请选择</option>
+                <option v-if="f.type==='TEXT'" value="$actor">办理人账号</option>
+                <option v-if="f.type==='TEXT'" value="$department">办理时所在部门</option>
+                <option v-for="input in snapshotInputs(f)" :key="input.id" :value="input.id">{{ input.label }}</option>
+              </select></label>
+              <p>首次办理时写入，来源为空则不能办理。此后即使重新办理也不会覆盖。</p>
+            </div>
+          </div>
           <div v-if="f.file" class="full rule">
             <div class="row-line">
               <label v-for="(extensions,format) in formats" :key="format" class="check">

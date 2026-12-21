@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { key, measures, type Definition, type Metric, type Report } from './platform'
+import { key, measures, type Definition, type Field, type Metric, type Report } from './platform'
 
 const props = defineProps<{ definition: Definition }>()
 function source(m: Metric) {
@@ -7,6 +7,9 @@ function source(m: Metric) {
 }
 function fields(m: Metric) {
   return source(m)?.fields ?? []
+}
+function caption(f: Field) {
+  return f.snapshot ? `${f.label}（${f.snapshot.action}快照）` : f.label
 }
 function metric(): Metric {
   return { name:'', module:props.definition.modules[0].id, measure:'COUNT', value:null, group:null, date:null, state:null, unit:'条' }
@@ -48,19 +51,20 @@ function toggleGroup(report: Report) {
           <option v-for="(label,id) in measures" :key="id" :value="id">{{ label }}</option>
         </select></label>
         <label v-if="m.measure!=='COUNT'">统计字段<select v-model="m.value">
-          <option v-for="f in fields(m).filter(f=>f.total || ['NUMBER','FORMULA'].includes(f.type) || (m.measure==='DISTINCT' && !['FILE','REFERENCE','DETAIL'].includes(f.type)))" :key="f.id" :value="f.id">{{ f.label }}</option>
+          <option v-for="f in fields(m).filter(f=>f.total || ['NUMBER','FORMULA'].includes(f.type) || (m.measure==='DISTINCT' && !['FILE','REFERENCE','DETAIL'].includes(f.type)))" :key="f.id" :value="f.id">{{ caption(f) }}</option>
         </select></label>
         <label>指标单位<input v-model.trim="m.unit" maxlength="40"></label>
         <label>仅统计状态<select v-model="m.state">
           <option :value="null">全部状态</option><option v-for="s in source(m)?.states" :key="s">{{ s }}</option>
         </select></label>
         <label v-if="report.dimension!==null">分组字段<select v-model="m.group">
-          <option v-for="f in fields(m).filter(f=>['TEXT','CHOICE','STATE','DECISION'].includes(f.type))" :key="f.id" :value="f.id">{{ f.label }}</option>
+          <option v-for="f in fields(m).filter(f=>['TEXT','CHOICE','STATE','DECISION'].includes(f.type))" :key="f.id" :value="f.id">{{ caption(f) }}</option>
         </select></label>
         <label v-if="report.monthly">归期日期<select v-model="m.date">
-          <option v-for="f in fields(m).filter(f=>f.type==='DATE')" :key="f.id" :value="f.id">{{ f.label }}</option>
+          <option v-for="f in fields(m).filter(f=>f.type==='DATE')" :key="f.id" :value="f.id">{{ caption(f) }}</option>
         </select></label>
       </div>
+      <p v-if="fields(m).some(f=>f.snapshot)">历史指标请选择同一动作的快照字段，状态选“全部状态”。尚未产生快照的记录不计入。</p>
     </div>
     <button class="link" :disabled="report.metrics.length>=12" @click="report.metrics.push(metric())">+ 添加指标</button>
     <div v-if="report.metrics.length>=2" class="row-line">

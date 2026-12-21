@@ -126,6 +126,7 @@ class PlatformTest {
                 verifyDimensionsAndDeadlines(store, runtime, admin, worker, other);
                 verifyLinkedReminders(store, runtime, admin, worker);
                 verifyReports(store, runtime, admin, worker, other);
+                verifyFrozenReports(store, runtime, admin, worker, other);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
             }
@@ -199,6 +200,51 @@ class PlatformTest {
         assertThat(runtime.report(worker, app, "totals", 1).getFirst().cells()).containsExactly("4","2","13.575");
         assertThatThrownBy(() -> runtime.report(other, app, "targets", 1)).isInstanceOf(ResponseStatusException.class);
         assertThatThrownBy(() -> runtime.report(worker, app, "regional", 2)).isInstanceOf(ResponseStatusException.class);
+    }
+
+    private Field capture(String id, Kind kind, String source, String role) {
+        return new Field(id, id, kind, false, List.of(), null, role, List.of(), null, null, null, null, new Snapshot("赢单", source));
+    }
+
+    private void verifyFrozenReports(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
+        var fields = List.of(new Field("day", "业务日期", Kind.DATE, false, List.of(), null),
+                new Field("owner", "负责人", Kind.TEXT, true, List.of(), null),
+                new Field("amount", "金额", Kind.NUMBER, true, List.of(), null, worker.role(), List.of(), null),
+                capture("won", Kind.DATE, "day", ""), capture("rep", Kind.TEXT, "owner", ""),
+                capture("income", Kind.NUMBER, "amount", worker.role()), capture("department", Kind.TEXT, "$department", ""),
+                capture("operator", Kind.TEXT, "$actor", ""));
+        var sales = new Module("sales", "订单", fields, List.of("洽谈", "已成交"), List.of(
+                new Action("赢单", "洽谈", "已成交", worker.role(), null),
+                new Action("重新洽谈", "已成交", "洽谈", "*", null)), "*", "*", Scope.ALL);
+        var actual = new Report.Metric("首次成交", "sales", Report.Measure.SUM, "income", "rep", "won", null, "元");
+        var report = new Report("wins", "按人统计", "人员", true, List.of(actual), null);
+        var definition = new Definition(1, "业绩归属", List.of(sales), "", List.of(), List.of(report));
+        var app = store.save(admin, new Save(null, 0, definition), true).id();
+        var row = runtime.execute(worker, app, "sales", create(Map.of("owner", "甲", "amount", "3600")));
+        assertThatThrownBy(() -> runtime.execute(worker, app, "sales", act(row, "赢单", null))).hasMessageContaining("来源为空");
+        assertThat(runtime.report(worker, app, "wins", 1)).isEmpty();
+        var ready = runtime.execute(worker, app, "sales", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), 1, Map.of("day", "2027-03-01"), null));
+        var won = runtime.execute(worker, app, "sales", act(ready, "赢单", null));
+        assertThat(won.values()).containsEntry("department", worker.department()).containsEntry("operator", worker.login());
+        var reopened = runtime.execute(worker, app, "sales", act(won, "重新洽谈", null));
+        assertThatThrownBy(() -> runtime.execute(worker, app, "sales", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), reopened.revision(), Map.of("income", "0"), null))).hasMessageContaining("动作快照");
+        var changed = runtime.execute(worker, app, "sales", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                row.id(), reopened.revision(), Map.of("day", "2027-04-01", "owner", "乙", "amount", "4000"), null));
+        runtime.execute(admin, app, "sales", act(changed, "赢单", null));
+        var extra = runtime.execute(worker, app, "sales", create(Map.of("owner", "甲", "day", "2027-03-05", "amount", "680")));
+        runtime.execute(worker, app, "sales", act(extra, "赢单", null));
+        runtime.execute(worker, app, "sales", create(Map.of("owner", "甲", "day", "2027-03-05", "amount", "100")));
+        assertThat(runtime.report(worker, app, "wins", 1)).containsExactly(
+                new Report.Row(new Report.Group("2027-03", "甲"), List.of("4280")));
+        assertThat(runtime.list(other, app, "sales", 1)).allSatisfy(r -> assertThat(r.values()).doesNotContainKeys("income", "amount"));
+        assertThatThrownBy(() -> runtime.report(other, app, "wins", 1)).isInstanceOf(ResponseStatusException.class);
+        var mixed = new Report.Metric("混用", "sales", Report.Measure.SUM, "income", "owner", "won", null, "元");
+        assertThatThrownBy(() -> mixed.validate(definition, report)).hasMessageContaining("同一动作");
+        var invalid = new Module("sales", "订单", List.of(sales.field("amount"), capture("leak", Kind.NUMBER, "amount", "")),
+                sales.states(), sales.actions(), "*", "*", Scope.ALL);
+        assertThatThrownBy(() -> new Definition(1, "错误归属", List.of(invalid)).validate()).hasMessageContaining("可见范围");
     }
 
     private void verifyDimensionsAndDeadlines(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {

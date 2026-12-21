@@ -25,7 +25,8 @@ function describe(m: Metric) {
   const source = props.app.definition.modules.find(s => s.id===m.module)
   if (!source || !m.measure) return ''
   const label = (id: string | null) => source.fields.find(f => f.id===id)?.label
-  return [source.name, m.state, label(m.value), measures[m.measure], label(m.group), label(m.date)].filter(Boolean).join(' · ')
+  const snapshot = source.fields.find(f => [m.value,m.group,m.date].includes(f.id))?.snapshot
+  return [source.name, snapshot && `首次${snapshot.action}快照`, m.state, label(m.value), measures[m.measure], label(m.group), label(m.date)].filter(Boolean).join(' · ')
 }
 </script>
 

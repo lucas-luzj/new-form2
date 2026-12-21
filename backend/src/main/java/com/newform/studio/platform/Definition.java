@@ -70,8 +70,15 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
+    public record Snapshot(String action, String source) {}
+
     public record Field(String id, String label, Kind type, boolean required, List<String> options, String target,
-                        String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file, DecisionTable decision) {
+                        String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
+                        DecisionTable decision, Snapshot snapshot) {
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                     String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file, DecisionTable decision) {
+            this(id, label, type, required, options, target, visibleRole, columns, total, formula, file, decision, null);
+        }
         public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                      String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file) {
             this(id, label, type, required, options, target, visibleRole, columns, total, formula, file, null);
@@ -109,7 +116,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 checkId(column.id);
                 require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE)
                         && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.target == null
-                        && column.total == null && column.formula == null && column.file == null && column.decision == null
+                        && column.total == null && column.formula == null && column.file == null && column.decision == null && column.snapshot == null
                         && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
             }
             require(total == null || columns.stream().anyMatch(c -> c.id.equals(total) && c.type == Kind.NUMBER),
@@ -125,7 +132,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             try {
                 return switch (type) {
                     case NUMBER, DETAIL, FORMULA -> {
-                        require(value.matches(type == Kind.NUMBER ? "-?\\d{1,16}(\\.\\d{1,6})?" : "-?\\d{1,18}(\\.\\d{1,6})?"),
+                        require(value.matches(type == Kind.NUMBER && snapshot == null ? "-?\\d{1,16}(\\.\\d{1,6})?" : "-?\\d{1,18}(\\.\\d{1,6})?"),
                                 label + "请输入有效数字，单项最多 16 位整数、6 位小数");
                         yield new BigDecimal(value);
                     }
@@ -299,13 +306,38 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     require(rule != null, "判断表条件不能为空");
                     validateRule(rule);
                     var input = field(rule.field);
-                    require(input.decision == null && input.type != Kind.STATE && (input.visibleRole.isEmpty() || input.visibleRole.equals("*")
+                    require(input.decision == null && input.type != Kind.STATE && input.snapshot == null
+                                    && (input.visibleRole.isEmpty() || input.visibleRole.equals("*")
                                     || input.visibleRole.equals(output.visibleRole)),
-                            output.label + "：不能引用受控状态、其他判断表或可见范围更窄的输入");
+                            output.label + "：不能引用受控状态、动作快照、其他判断表或可见范围更窄的输入");
                 }
                 var conditions = Set.copyOf(row.conditions);
                 require(conditions.size() == row.conditions.size() && seen.add(conditions), output.label + "：存在重复条件或重复行");
             }
+        }
+
+        private void validateSnapshot(Field output) {
+            var binding = output.snapshot;
+            var action = actions.stream().filter(a -> a.name.equals(binding.action)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException(output.label + "：请选择快照动作"));
+            require(!output.required && action.approval == null && ledger == null && allocation == null,
+                    output.label + "：动作快照只读，仅支持普通流转");
+            if ("$actor".equals(binding.source) || "$department".equals(binding.source)) {
+                require(output.type == Kind.TEXT, "办理人和办理部门快照须使用单行文本");
+                return;
+            }
+            var input = field(binding.source);
+            boolean compatible = switch (output.type) {
+                case TEXT -> input.type == Kind.TEXT || input.type == Kind.CHOICE || input.type == Kind.DECISION;
+                case NUMBER -> input.type == Kind.NUMBER || input.type == Kind.FORMULA || input.total != null;
+                case DATE -> input.type == Kind.DATE;
+                default -> false;
+            };
+            require(compatible && input.snapshot == null, output.label + "：快照来源类型不匹配或引用了另一快照");
+            require(input.visibleRole.isEmpty() || input.visibleRole.equals("*")
+                            || input.visibleRole.equals(output.visibleRole)
+                            && (action.role == null || action.role.isEmpty() || input.visibleRole.equals(action.role)),
+                    output.label + "：快照不能扩大来源字段的可见范围，执行岗位也须可读");
         }
 
         private void validateRule(Rule rule) {
@@ -441,6 +473,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 require(field.type != null, "请选择字段类型");
                 require(validRole(field.visibleRole), "字段岗位格式不正确");
                 field.validateDetail();
+                if (field.snapshot != null) validateSnapshot(field);
                 require((field.type == Kind.DECISION) == (field.decision != null), field.label + "：判断字段须配置判断表");
                 if (field.decision != null) validateDecision(field);
                 require((field.type == Kind.FILE) == (field.file != null), field.label + "：附件须配置文件限制");
@@ -454,7 +487,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     require(!field.required && formula.op != null, "计算字段只读且必须选择运算符");
                     for (String key : new String[]{formula.left, formula.right}) {
                         Field source = field(key);
-                        require((source.type == Kind.NUMBER || source.type == Kind.DETAIL && source.total != null)
+                        require(source.snapshot == null && (source.type == Kind.NUMBER || source.type == Kind.DETAIL && source.total != null)
                                 && (source.visibleRole.isEmpty() || source.visibleRole.equals("*")
                                 || source.visibleRole.equals(field.visibleRole)), "公式只能引用有权读取的数字和明细合计");
                     }
@@ -475,7 +508,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             }
             if (ledger != null) validateLedger(app);
             if (reminder != null) {
-                require(field(reminder.date).type == Kind.DATE && reminder.state != null && states.contains(reminder.state),
+                require(field(reminder.date).type == Kind.DATE && field(reminder.date).snapshot == null
+                                && reminder.state != null && states.contains(reminder.state),
                         "待办需要有效的日期字段和状态");
                 if (reminder.calendar != null) reminder.calendar.validate();
                 if (reminder.origin != null) {
@@ -586,6 +620,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     "不能移除已发布状态或更换初始状态");
             for (Field field : before.fields) {
                 Field updated = next.field(field.id);
+                require(java.util.Objects.equals(field.snapshot, updated.snapshot),
+                        field.label + "：已发布字段不能改变快照绑定");
                 require(field.type != Kind.STATE || updated.type == Kind.STATE && field.options.getFirst().equals(updated.options.getFirst()),
                         field.label + "：不能更换已发布维度的初始状态");
                 boolean converting = conversion != null && conversion.module().equals(before.id) && conversion.field().equals(field.id);
@@ -597,6 +633,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         field.label + "：修改已发布明细结构、合计、公式或附件限制需要专门迁移");
             }
             for (Field field : next.fields) {
+                if (field.snapshot != null && before.fields.stream().noneMatch(f -> f.id.equals(field.id))) {
+                    require(before.fields.stream().noneMatch(f -> f.snapshot != null && f.snapshot.action.equals(field.snapshot.action)),
+                            "已发布的同一动作快照不能追加字段，以免混用不同办理时间的数据");
+                }
                 require(!field.required && field.type != Kind.FORMULA && field.type != Kind.DECISION
                                 || before.fields.stream().anyMatch(f -> f.id.equals(field.id)),
                         "已发布模块新增字段必须可选且不能为公式或判断表");

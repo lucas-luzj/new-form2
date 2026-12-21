@@ -14,7 +14,7 @@ const text = ref('')
 const error = ref('')
 const busy = ref(false)
 const numeric = computed(() => props.module.fields.filter(f => f.type==='NUMBER' || f.type==='FORMULA' || f.total))
-const writable = computed(() => props.module.fields.filter(f => !['REFERENCE', 'FORMULA', 'DETAIL', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
+const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !['REFERENCE', 'FORMULA', 'DETAIL', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
 const canImport = computed(() => props.canCreate && writable.value.length && !props.module.fields.some(f => f.required && !writable.value.includes(f)))
 const groups = computed(() => props.module.states.map(state => {
   const rows = props.rows.filter(row => row.state===state)

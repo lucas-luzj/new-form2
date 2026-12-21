@@ -46,6 +46,13 @@ public record Report(String id, String name, String dimension, boolean monthly, 
             }
             if (date != null) require(source.field(date).type() == Kind.DATE, name + "：请选择业务日期");
             require(state == null || source.states().contains(state), name + "：筛选状态不存在");
+            var inputs = Stream.of(value, group, date).filter(java.util.Objects::nonNull).map(source::field).toList();
+            var captures = inputs.stream().map(Field::snapshot).filter(java.util.Objects::nonNull).toList();
+            if (!captures.isEmpty()) {
+                require(captures.size() == inputs.size() && captures.stream().map(Snapshot::action).distinct().count() == 1
+                                && state == null,
+                        name + "：历史指标只能使用同一动作的快照字段，不能按当前状态筛选");
+            }
         }
 
         boolean visible(List<Module> modules) {
@@ -85,6 +92,11 @@ public record Report(String id, String name, String dimension, boolean monthly, 
             var source = projected.module(m.module);
             var where = Records.scope(user, source);
             if (m.state != null) where = where.and(field(DSL.name("state"), String.class).eq(m.state));
+            for (var key : new String[]{m.value, m.group, m.date}) {
+                if (key != null && source.field(key).snapshot() != null) {
+                    where = where.and(field(DSL.name("f_" + key)).isNotNull());
+                }
+            }
             var group = m.group == null ? inline((String) null) : field(DSL.name("f_" + m.group), String.class);
             var month = m.date == null ? inline((String) null) : field("to_char({0}, 'YYYY-MM')", String.class,
                     field(DSL.name("f_" + m.date), LocalDate.class));

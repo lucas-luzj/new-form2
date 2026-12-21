@@ -12,6 +12,7 @@ export interface Field {
   formula?: { left: string; op: keyof typeof arithmetic; right: string } | null
   file?: { accept: (keyof typeof formats)[]; maxSizeKB: number; multiple: boolean } | null
   decision?: DecisionTable | null
+  snapshot?: { action: string; source: string } | null
 }
 export interface Rule { field: string; op: keyof typeof operators; value: string }
 export interface DecisionTable { hit: 'FIRST' | 'UNIQUE'; rows: { conditions: Rule[]; result: string }[]; fallback: string }
@@ -118,7 +119,8 @@ export function explain(module: Module, action: Action) {
     return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。${reservation}`
   }
   const changes = action.transitions?.map(t => `${module.fields.find(f=>f.id===t.field)?.label || '未选择维度'}：${t.from} → ${t.to}`)
-  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}。`
+  const captures = module.fields.filter(f => f.snapshot?.action===action.name).map(f => f.label)
+  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}。`
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {

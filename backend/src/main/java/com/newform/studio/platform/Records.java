@@ -68,7 +68,7 @@ class Records {
     static DataType<?> type(Field f) {
         return switch (f.type()) {
             case DATE -> SQLDataType.LOCALDATE;
-            case NUMBER -> SQLDataType.NUMERIC(22, 6);
+            case NUMBER -> SQLDataType.NUMERIC(f.snapshot() == null ? 22 : 24, 6);
             case FORMULA -> SQLDataType.NUMERIC(24, 6);
             case DETAIL -> SQLDataType.NUMERIC(24, 6).defaultValue(BigDecimal.ZERO);
             case REFERENCE -> SQLDataType.UUID;
@@ -440,6 +440,17 @@ class Records {
                     for (var change : action.transitions()) {
                         changes.put(field(name("f_" + change.field()), String.class), change.to());
                     }
+                    for (var output : module.fields()) {
+                        var snapshot = output.snapshot();
+                        if (snapshot == null || !snapshot.action().equals(cmd.action) || existing.get("f_" + output.id()) != null) continue;
+                        var value = switch (snapshot.source()) {
+                            case "$actor" -> user.login();
+                            case "$department" -> user.department();
+                            default -> existing.get("f_" + snapshot.source());
+                        };
+                        require(value != null, output.label() + "：快照来源为空，请先补全记录");
+                        changes.put(field(name("f_" + output.id()), type(output)), value);
+                    }
                     if (module.allocation() != null) AllocationBook.apply(tx, app, definition, module, current, null);
                     if (action.approval() != null) {
                         if (module.ledger() != null) {
@@ -476,6 +487,7 @@ class Records {
                 LedgerBook.checkOpening(tx, app, definition, module, id, cmd.values, before);
                 for (String field : cmd.values.keySet()) {
                     var f = projected.field(field);
+                    require(f.snapshot() == null, "不能直接修改动作快照");
                     require(f.type() != Definition.Kind.STATE, "受控状态只能通过动作修改");
                     require(f.type() != DETAIL && f.formula() == null && f.decision() == null, "不能直接修改合计、公式或判断结果");
                 }
@@ -488,7 +500,8 @@ class Records {
                         require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
                         continue;
                     }
-                    if (f.type() == DETAIL || f.type() == FILE || f.type() == Definition.Kind.STATE || f.formula() != null || f.decision() != null) continue;
+                    if (f.type() == DETAIL || f.type() == FILE || f.type() == Definition.Kind.STATE
+                            || f.formula() != null || f.decision() != null || f.snapshot() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
                     Object value = f.parse(cmd.values.get(f.id()));
                     if (value instanceof UUID target) {
