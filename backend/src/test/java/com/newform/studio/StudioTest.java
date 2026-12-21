@@ -25,7 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"studio.model.url=", "studio.model.name=", "studio.model.key="})
+        properties = {"studio.model.url=", "studio.model.name=", "studio.model.key=", "platform.enabled=false"})
 class StudioTest {
     private static final String R2 = """
             {"pattern":"borrow-return@1","name":"样品借还","borrower":"客户","item":"灯具",

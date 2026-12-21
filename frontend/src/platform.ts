@@ -1,0 +1,103 @@
+export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA'
+export const kinds: Record<Kind, string> = {
+  TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果',
+}
+export const arithmetic = { ADD: '加', SUBTRACT: '减', MULTIPLY: '乘', DIVIDE: '除以' }
+export const operators = { EQ: '等于', NE: '不等于', GT: '大于', GE: '不小于', LT: '小于', LE: '不大于' }
+export interface Field {
+  id: string; label: string; type: Kind; required: boolean; options: string[]; target: string | null
+  visibleRole: string; columns: Field[]; total: string | null
+  formula?: { left: string; op: keyof typeof arithmetic; right: string } | null
+}
+export interface Rule { field: string; op: keyof typeof operators; value: string }
+export interface Ledger { resource: string; opening: string; quantity: string; unit: string; accounts: string[] }
+export interface Move { from: string; to: string; partial: boolean }
+export interface Step { role: string; all: boolean; when: Rule | null }
+export interface Action {
+  name: string; from: string; to: string; role: string
+  when: Rule | null
+  move?: Move | null
+  approval?: { approved: string; steps: Step[] } | null
+}
+export interface Module {
+  id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
+  readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
+  ledger?: Ledger | null
+  reminder?: { date: string; state: string } | null
+  claim?: { role: string; limit: number } | null
+}
+export interface Definition {
+  bdl: 1; name: string; modules: Module[]
+  source?: string; decisions?: { question: string; answer: string }[]
+}
+export interface Application { id: string | null; revision: number; active: number; definition: Definition; blockedCreates?: string[] }
+export interface Version { version: number; publisher: string; publishedAt: string; waiting: number; definition: Definition }
+export interface User { id: string; login: string; department: string; role: string; admin: boolean }
+export type Identity = Pick<User, 'department' | 'role'>
+export interface Todo { app: string; module: string; record: string; title: string; due: string | null }
+export type Details = Record<string, Record<string, string>[]>
+export interface Row {
+  id: string; revision: number; state: string; values: Record<string, string>; actions: string[]; details: Details
+  position: { balances: Record<string, string>; reversible: number | null } | null
+  pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean } | null
+  holder: { login: string; mine: boolean; since: string } | null
+}
+export interface HistoryItem {
+  login: string; operation: string; revision: number; release: number; time: string
+  entry: { source: string; destination: string; amount: string; reverses: number | null } | null
+}
+
+export function field(label = '', type: Kind = 'TEXT', required = false, id = key()): Field {
+  return { id, label, type, required, options: [], target: null, visibleRole: '', columns: [], total: null }
+}
+export function moduleOf(name = '', fields = [field('名称', 'TEXT', true)], id = key()): Module {
+  return { name, id, fields, states: ['已登记'], actions: [], readRole: '', writeRole: '', scope: 'OWN' }
+}
+function key() {
+  return 'k' + crypto.randomUUID().replaceAll('-', '').slice(0, 16)
+}
+export function fresh(definition?: Definition): Application {
+  return { id: null, active: 0, revision: 0, definition: definition ? JSON.parse(JSON.stringify(definition)) :
+    { bdl: 1, name: '', modules: [moduleOf()] } }
+}
+export function can(user: User, role: string) {
+  return user.admin || role === '*' || user.role === role
+}
+function condition(module: Module, check: Rule) {
+  const field = module.fields.find(f => f.id === check.field)
+  return `${field?.label || '未选择字段'}${field?.total ? '合计' : ''}${operators[check.op]}「${check.value}」`
+}
+export function explain(module: Module, action: Action) {
+  const when = action.when ? `，且${condition(module, action.when)}` : ''
+  const start = `当状态为「${action.from}」${when}时，${action.role === '*' ? '所有有权查看者' : action.role || '管理员'}可执行「${action.name}」`
+  if (action.move) {
+    const m = action.move
+    return `${start}，从「${m.from}」${m.partial ? '按输入量' : '全额'}转至「${m.to}」，${m.partial ? '来源清零后' : ''}转为「${action.to}」。`
+  }
+  if (action.approval) {
+    const route = action.approval.steps.map(s => `${s.when ? `若${condition(module, s.when)}则` : ''}${s.role || '未填写岗位'}${s.all ? '会签' : '或签'}`).join(' → ')
+    return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。`
+  }
+  return `${start}，转为「${action.to}」。`
+}
+
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const response = await fetch('/api/platform/' + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('无法连接平台服务')
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.message || `操作失败 (${response.status})`)
+  return data
+}
+
+export function downloadDefinition(definition: Definition) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(definition, null, 2)], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${definition.name || '应用'}.bdl.json`
+  link.click()
+  URL.revokeObjectURL(url)
+}

@@ -1,0 +1,238 @@
+<script setup lang="ts">
+import { computed, ref, onMounted } from 'vue'
+import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
+import RecordTools from './RecordTools.vue'
+import { api, can, explain, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
+
+const props = defineProps<{ app: Application; user: User; focus?: Todo }>()
+defineEmits<{ close: [] }>()
+const modules = props.app.definition.modules
+const mod = ref(modules.find(m=>m.id===props.focus?.module) ?? modules[0])
+const focused = ref(props.focus?.record)
+const rows = ref<Row[]>([])
+const related = ref<Record<string, Row[]>>({})
+const search = ref('')
+const status = ref('')
+const busy = ref(false)
+const error = ref('')
+const form = ref<HTMLDialogElement>()
+const transfer = ref<HTMLDialogElement>()
+const partial = ref<{ row: Row; action: string; source: string; amount: string }>()
+const assigned = ref(false)
+const timeline = ref<HTMLDialogElement>()
+const history = ref<HistoryItem[]>([])
+const editing = ref<Row>()
+const values = ref<Record<string, string>>({})
+const details = ref<Details>({})
+const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
+const regular = computed(() => mod.value.fields.filter(f => f.type !== 'DETAIL' && f.type !== 'FORMULA'))
+const canWrite = computed(() => can(props.user, mod.value.writeRole))
+const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
+const path = (key: string) => `apps/${props.app.id}/${key}`
+const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
+const visible = computed(() => rows.value.filter(row =>
+  (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned) && (!status.value || row.state === status.value) && mod.value.fields.some(f =>
+    display(f, row).toLowerCase().includes(search.value.trim().toLowerCase()))))
+
+function caption(id: string, row: Row) {
+  const label = modules.find(m => m.id === id)?.fields.find(f => f.type !== 'REFERENCE')
+  return (label && row.values[label.id]) || row.id.slice(0, 8)
+}
+function display(f: Field, row: Row) {
+  const raw = row.values[f.id]
+  if (f.type === 'DETAIL') return `${row.details[f.id].length} 行${f.total ? ` · 合计 ${raw}` : ''}`
+  if (f.type !== 'REFERENCE' || !raw || !f.target) return raw ?? ''
+  const linked = related.value[f.target]?.find(r => r.id === raw)
+  return linked ? caption(f.target, linked) : '关联记录不可见'
+}
+async function refresh() {
+  busy.value = true
+  error.value = ''
+  rows.value = []
+  related.value = {}
+  try {
+    rows.value = await load(mod.value.id)
+    const targets = new Set(mod.value.fields.map(f => f.target).filter((id): id is string => !!id))
+    for (const id of targets) {
+      if (modules.some(m => m.id === id)) related.value[id] = await load(id)
+    }
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+onMounted(refresh)
+
+function edit(row?: Row) {
+  editing.value = row
+  values.value = { ...row?.values }
+  for (const f of mod.value.fields) if (f.formula) delete values.value[f.id]
+  details.value = {}
+  for (const f of lines.value) {
+    delete values.value[f.id]
+    details.value[f.id] = row ? row.details[f.id].map(line => ({ ...line })) : f.required ? [{}] : []
+  }
+  error.value = ''
+  form.value?.showModal()
+}
+function act(row: Row, action: string) {
+  const move = mod.value.actions.find(a => a.name === action)?.move
+  if (move?.partial) {
+    error.value = ''
+    partial.value = { row, action, source: move.from, amount: '' }
+    transfer.value?.showModal()
+  } else execute(row, action)
+}
+const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池' }
+let lastRequest: { key: string; id: string } | undefined
+async function execute(row?: Row, action?: string, special?: keyof typeof operations, amount?: string) {
+  const label = special ? operations[special] : action
+  if (busy.value || (label && !confirm(`确认执行「${label}」${amount ? ` ${amount} ${mod.value.ledger?.unit}` : ''}？`))) return
+  busy.value = true
+  error.value = ''
+  try {
+    const command = {
+      release: props.app.active, operation: special ?? (action ? 'ACTION' : row ? 'UPDATE' : 'CREATE'),
+      action: action ?? null, values: label ? {} : values.value, id: row?.id ?? null, revision: row?.revision ?? 0,
+      details: label ? {} : details.value, amount, reverses: special === 'REVERSE' ? row?.position?.reversible : undefined,
+    }
+    const key = mod.value.id + JSON.stringify(command)
+    if (lastRequest?.key !== key) lastRequest = { key, id: crypto.randomUUID() }
+    await api<Row>(path(mod.value.id), { ...command, requestId: lastRequest.id })
+    lastRequest = undefined
+    form.value?.close()
+    transfer.value?.close()
+    search.value = ''
+    status.value = ''
+    await refresh()
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+async function showHistory(row: Row) {
+  error.value = ''
+  busy.value = true
+  try {
+    history.value = await api<HistoryItem[]>(`${path(mod.value.id)}/${row.id}/history?release=${props.app.active}`)
+    timeline.value?.showModal()
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="heading">
+    <div><button class="link" @click="$emit('close')"><Back />应用中心</button>
+      <h1>{{ app.definition.name }} <span class="badge">运行中 · v{{ app.active }}</span></h1>
+    </div>
+    <button v-if="canCreate" class="primary" :disabled="busy" @click="edit()"><Plus />新建{{ mod.name }}</button>
+  </div>
+  <fieldset :disabled="busy" class="card runtime">
+    <div class="tabs">
+      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; search=''; status=''; assigned=false; focused=undefined; refresh()">{{ m.name }}</button>
+    </div>
+    <div class="filters">
+      <input v-model="search" placeholder="搜索记录" aria-label="搜索记录">
+      <select v-model="status" aria-label="筛选状态">
+        <option value="">全部状态</option><option v-for="s in mod.states" :key="s">{{ s }}</option>
+      </select>
+      <button @click="refresh"><Refresh />刷新</button>
+      <button v-if="focused" @click="focused=undefined">显示全部记录</button>
+      <button v-if="assigned || rows.some(r=>r.pending)" :aria-pressed="assigned" @click="assigned=!assigned">待我审批 · {{ rows.filter(r=>r.pending?.assigned).length }}</button>
+      <RecordTools :key="mod.id" :module="mod" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"
+        @filter="status=$event" @imported="focused=undefined; assigned=false; search=''; status=''; refresh()" />
+      <small>{{ visible.length }} 条记录</small>
+    </div>
+    <p v-if="error && !form?.open && !transfer?.open" class="error" role="alert">{{ error }}</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th v-for="f in mod.fields" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody><tr v-for="row in visible" :key="row.id">
+          <td v-for="f in mod.fields" :key="f.id" :data-label="f.label">
+            <details v-if="f.type==='DETAIL' && row.details[f.id].length">
+              <summary>{{ display(f,row) }}</summary>
+              <p v-for="(line,n) in row.details[f.id]" :key="n">{{ f.columns.map(c=>`${c.label}：${line[c.id] || '—'}`).join(' · ') }}</p>
+            </details>
+            <template v-else>{{ display(f,row) || '—' }}</template>
+          </td>
+          <td v-if="mod.ledger && row.position" :data-label="`余额（${mod.ledger.unit}）`">
+            <div v-for="(account,n) in mod.ledger.accounts" :key="account">{{ account }}{{ n ? '' : '（共享）' }}：{{ row.position.balances[account] }}</div>
+          </td>
+          <td data-label="状态"><span class="badge">{{ row.state }}</span>
+            <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}</p>
+            <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}` : '共享池' }}</p>
+          </td>
+          <td><div class="tabs">
+            <button v-if="canWrite && !row.pending && (!row.holder || row.holder.mine || user.admin) && row.state===mod.states[0]" class="link" @click="edit(row)"><EditPen />修改</button>
+            <button v-if="mod.claim && !row.holder && can(user,mod.claim.role)" @click="execute(row,undefined,'CLAIM')">领取</button>
+            <button v-if="row.holder && (row.holder.mine || user.admin)" @click="execute(row,undefined,'RELEASE')">退回共享池</button>
+            <button v-for="action in row.actions" :key="action" @click="act(row,action)">{{ action }}</button>
+            <template v-if="row.pending?.assigned">
+              <button class="primary" @click="execute(row,undefined,'APPROVE')">审批通过</button>
+              <button @click="execute(row,undefined,'REJECT')">审批退回</button>
+            </template>
+            <button v-if="row.pending?.withdrawable" @click="execute(row,undefined,'WITHDRAW')">撤回申请</button>
+            <button v-if="row.position?.reversible" @click="execute(row,undefined,'REVERSE')">冲销第 {{ row.position.reversible }} 版流水</button>
+            <button class="link" @click="showHistory(row)"><Clock />历史</button>
+          </div></td>
+        </tr></tbody>
+      </table>
+    </div>
+    <div v-if="!visible.length && !error" class="empty">{{ busy ? '正在加载…' : search || status ? '没有匹配的记录' : '暂无记录' }}</div>
+    <details v-if="mod.actions.length"><summary>查看业务规则</summary>
+      <p v-for="a in mod.actions" :key="a.name">{{ explain(mod,a) }}</p>
+    </details>
+  </fieldset>
+  <dialog ref="form" :class="{wide:lines.length}" @cancel="busy && $event.preventDefault()" @close="error=''">
+    <form @submit.prevent="execute(editing)">
+      <h2>{{ editing ? '修改' : '新建' }}{{ mod.name }}</h2>
+      <fieldset :disabled="busy" class="grid">
+        <label v-for="f in regular" :key="f.id" :class="{full:f.type==='MEMO'}">
+          {{ f.label }}{{ f.required ? ' *' : '' }}
+          <textarea v-if="f.type==='MEMO'" v-model="values[f.id]" :required="f.required" maxlength="4000"></textarea>
+          <select v-else-if="f.type==='CHOICE'" v-model="values[f.id]" :required="f.required">
+            <option value="">请选择</option><option v-for="o in f.options" :key="o">{{ o }}</option>
+          </select>
+          <select v-else-if="f.type==='REFERENCE' && f.target" v-model="values[f.id]" :required="f.required">
+            <option value="">请选择</option>
+            <option v-for="r in related[f.target]" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}</option>
+          </select>
+          <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
+        </label>
+        <section class="full" v-for="f in lines" :key="f.id">
+          <h3>{{ f.label }}{{ f.required ? ' *' : '' }}</h3>
+          <div class="row-line" v-for="(line,n) in details[f.id]" :key="n">
+            <label v-for="c in f.columns" :key="c.id">{{ c.label }}{{ c.required ? ' *' : '' }}
+              <input v-model="line[c.id]" :required="c.required" :type="c.type==='DATE' ? 'date' : 'text'" :inputmode="c.type==='NUMBER'?'decimal':'text'">
+            </label>
+            <button type="button" class="link" @click="details[f.id].splice(n,1)">移除</button>
+          </div>
+          <button class="link" type="button" :disabled="details[f.id]?.length>=100" @click="(details[f.id] ??= []).push({})"><Plus />添加一行</button>
+        </section>
+      </fieldset>
+      <p v-if="error" role="alert" class="error">{{ error }}</p>
+      <div class="actions"><button type="button" :disabled="busy" @click="form?.close()">取消</button><button :disabled="busy" class="primary">保存记录</button></div>
+    </form>
+  </dialog>
+  <dialog ref="transfer" @cancel="busy && $event.preventDefault()" @close="error=''; partial=undefined">
+    <form v-if="partial" @submit.prevent="execute(partial.row,partial.action,undefined,partial.amount)">
+      <h2>{{ partial.action }}</h2>
+      <p>{{ partial.source }}余额：{{ partial.row.position?.balances[partial.source] }} {{ mod.ledger?.unit }}</p>
+      <label>办理数量<input v-model="partial.amount" required inputmode="decimal" maxlength="25"></label>
+      <p v-if="error" role="alert" class="error">{{ error }}</p>
+      <div class="actions"><button type="button" :disabled="busy" @click="transfer?.close()">取消</button><button :disabled="busy" class="primary">确认办理</button></div>
+    </form>
+  </dialog>
+  <dialog ref="timeline"><h2>操作历史</h2>
+    <p v-for="event in history" :key="event.revision"><b>{{ event.login }} · {{ event.operation }}</b><br>
+      <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
+      {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}</p>
+    <button @click="timeline?.close()">关闭</button>
+  </dialog>
+</template>

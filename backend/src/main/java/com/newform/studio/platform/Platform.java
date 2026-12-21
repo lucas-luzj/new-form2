@@ -1,0 +1,264 @@
+package com.newform.studio.platform;
+
+import com.newform.studio.platform.Definition.Module;
+import org.flywaydb.core.Flyway;
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.postgresql.ds.PGSimpleDataSource;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static com.newform.studio.platform.Definition.require;
+import static org.springframework.http.HttpStatus.*;
+
+class Platform {
+    record User(UUID id, String login, String department, String role, boolean admin) {
+        boolean allows(String granted) {
+            return admin || "*".equals(granted) || role.equals(granted);
+        }
+
+        void requireAdmin() {
+            if (!admin) throw new ResponseStatusException(FORBIDDEN, "仅管理员可操作");
+        }
+    }
+
+    record Account(String login, String password, String department, String role) {}
+    record Identity(String department, String role) {}
+    record Membership(UUID user, Identity identity, boolean remove) {}
+    record App(UUID id, int revision, int active, Definition definition, List<String> blockedCreates) {}
+    record Save(UUID id, int revision, Definition definition) {}
+    record Version(int version, String publisher, String publishedAt, int waiting, Definition definition) {}
+    record Trial(UUID app, int active, Definition definition, String module, String state, String role,
+                 Map<String, String> values) {}
+    record Comparison(List<String> draft, List<String> published) {}
+
+    final DSLContext db;
+    final JsonMapper mapper;
+    private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
+
+    Platform(String url, String user, String password, JsonMapper mapper) {
+        var source = new PGSimpleDataSource();
+        source.setURL(url);
+        source.setUser(user);
+        source.setPassword(password);
+        Flyway.configure().dataSource(source).load().migrate();
+        this.db = DSL.using(source, SQLDialect.POSTGRES);
+        this.mapper = mapper;
+    }
+
+    boolean empty() {
+        return !db.fetchExists(DSL.table("nf_user"));
+    }
+
+    User account(Account account, boolean first) {
+        Definition.checkLabel(account.login);
+        Definition.checkLabel(account.department);
+        Definition.checkLabel(account.role);
+        require(!account.role.equals("*"), "岗位不能为通配符");
+        require(account.password != null && !account.password.isBlank() && account.password.length() >= 8
+                && account.password.getBytes(StandardCharsets.UTF_8).length <= 72, "密码至少 8 个字符，最多 72 字节");
+        var hash = passwords.encode(account.password);
+        return db.transactionResult(c -> {
+            var tx = c.dsl();
+            if (first) {
+                tx.execute("lock table nf_user in exclusive mode");
+                if (tx.fetchExists(DSL.table("nf_user"))) throw new ResponseStatusException(CONFLICT, "管理员已创建");
+            }
+            var id = UUID.randomUUID();
+            int created = tx.execute("""
+                    insert into nf_user(id, login, password_hash, department, role_name, administrator)
+                    values(?, ?, ?, ?, ?, ?) on conflict (login) do nothing
+                    """, id, account.login, hash, account.department, account.role, first);
+            require(created == 1, "账号已存在");
+            return new User(id, account.login, account.department, account.role, first);
+        });
+    }
+
+    User login(String login, String password) {
+        var row = db.fetchOne("select id, password_hash from nf_user where login = ?", login);
+        if (row == null || password == null || password.getBytes(StandardCharsets.UTF_8).length > 72
+                || !passwords.matches(password, row.get("password_hash", String.class))) {
+            throw new ResponseStatusException(UNAUTHORIZED, "账号或密码错误");
+        }
+        return user(row.get("id", UUID.class));
+    }
+
+    User user(UUID id) {
+        var row = db.fetchOne("select id, login, department, role_name, administrator from nf_user where id = ?", id);
+        if (row == null) throw new ResponseStatusException(UNAUTHORIZED, "请重新登录");
+        return row.into(User.class);
+    }
+
+    User as(UUID id, Identity identity) {
+        var primary = user(id);
+        if (identity == null) return primary;
+        if (!identities(id).contains(identity)) throw new ResponseStatusException(FORBIDDEN, "该身份未授权或已撤销，请重新登录");
+        return new User(id, primary.login, identity.department, identity.role, primary.admin);
+    }
+
+    List<Identity> identities(UUID id) {
+        return db.fetch("select department,role_name from nf_identity where id=? order by department,role_name", id).into(Identity.class);
+    }
+
+    List<Identity> membership(User admin, Membership change) {
+        admin.requireAdmin();
+        require(change.user != null && change.identity != null, "请选择成员和身份");
+        var target = user(change.user);
+        var identity = change.identity;
+        Definition.checkLabel(identity.department);
+        Definition.checkLabel(identity.role);
+        require(!identity.role.equals("*") && !target.admin && !identity.equals(new Identity(target.department, target.role)),
+                "不能修改主身份、管理员或使用通配符");
+        int count = change.remove
+                ? db.execute("delete from nf_membership where user_id=? and department=? and role_name=?",
+                    target.id, identity.department, identity.role)
+                : db.execute("insert into nf_membership values(?,?,?) on conflict do nothing",
+                    target.id, identity.department, identity.role);
+        require(count == 1, change.remove ? "身份不存在" : "身份已存在");
+        return identities(target.id);
+    }
+
+    List<User> users(User user) {
+        user.requireAdmin();
+        return db.fetch("select id, login, department, role_name, administrator from nf_user order by login").into(User.class);
+    }
+
+    List<App> apps(User user, boolean design) {
+        if (design) user.requireAdmin();
+        var rows = design ? db.fetch("select id, revision, active, draft from nf_app order by draft->>'name'")
+                : db.fetch("""
+                select a.id, a.active, a.active, r.definition from nf_app a
+                join nf_release r on a.id=r.app_id and a.active=r.version order by r.definition->>'name'
+                """);
+        return rows.stream().map(row -> {
+            var original = mapper.readValue(row.get(3).toString(), Definition.class);
+            var def = original;
+            List<String> blocked = List.of();
+            if (!design) {
+                def = original.project(user);
+                blocked = def.modules().stream().filter(m -> original.module(m.id()).fields().stream()
+                        .anyMatch(f -> f.required() && !m.fields().contains(f))).map(Module::id).toList();
+            }
+            return new App(row.get(0, UUID.class), row.get(1, Integer.class), row.get(2, Integer.class), def, blocked);
+        }).filter(app -> !app.definition.modules().isEmpty()).toList();
+    }
+
+    List<Version> versions(User user, UUID app) {
+        user.requireAdmin();
+        return db.fetch("""
+                select r.version,u.login,r.published_at::text,
+                    (select count(*) from nf_approval p where p.app_id=r.app_id and p.release=r.version and p.outcome is null),
+                    r.definition
+                from nf_release r join nf_user u on r.publisher=u.id where r.app_id=? order by r.version desc
+                """, app).map(r -> new Version(r.get(0, int.class), r.get(1, String.class), r.get(2, String.class),
+                r.get(3, int.class), mapper.readValue(r.get(4).toString(), Definition.class)));
+    }
+
+    Comparison compare(User admin, Trial trial) {
+        admin.requireAdmin();
+        require(trial.definition != null && trial.values != null && trial.role != null && !trial.role.equals("*"),
+                "请填写有效试算条件");
+        trial.definition.validate();
+        trial.definition.requireResolved();
+        if (!trial.role.isEmpty()) Definition.checkLabel(trial.role);
+        User actor = trial.role.isEmpty() ? admin : new User(admin.id, admin.login, admin.department, trial.role, false);
+        var draft = simulate(trial.definition, trial, actor);
+        if (trial.app == null || trial.active == 0) return new Comparison(draft, List.of("尚未发布"));
+        var row = db.fetchOne("select active from nf_app where id=?", trial.app);
+        require(row != null && row.get(0, int.class) == trial.active, "发布基线已变化，请重新打开应用");
+        return new Comparison(draft, simulate(release(db, trial.app, trial.active), trial, actor));
+    }
+
+    private List<String> simulate(Definition definition, Trial trial, User actor) {
+        try {
+            var module = definition.module(trial.module).project(actor, definition);
+            if (!module.readable(actor)) return List.of("该岗位不可见");
+            if (trial.state == null || !module.states().contains(trial.state)) return List.of("此版本没有所选状态");
+            var values = new LinkedHashMap<String, String>();
+            var lines = new ArrayList<String>();
+            for (var field : module.fields()) {
+                if (field.target() != null || field.formula() != null || field.type() == Definition.Kind.DETAIL && field.total() == null) continue;
+                var input = trial.values.get(field.id());
+                if (field.parse(input) != null) values.put(field.id(), input);
+            }
+            for (var field : module.fields()) {
+                if (field.formula() == null) continue;
+                var result = field.formula().evaluate(values);
+                if (result != null) {
+                    var number = result.stripTrailingZeros().toPlainString();
+                    values.put(field.id(), number);
+                    lines.add(field.label() + "：" + number);
+                }
+            }
+            var available = module.available(trial.state, values);
+            if (available.isEmpty()) lines.add("没有可用动作");
+            for (var action : available) {
+                String effect = action.to();
+                if (action.approval() != null) {
+                    var route = action.approval().steps().stream()
+                            .filter(s -> s.when() == null || s.when().matches(module, values))
+                            .map(s -> s.role() + (s.all() ? "会签" : "或签")).toList();
+                    effect = route.isEmpty() ? "未命中审批节点，不能提交"
+                            : String.join(" → ", route) + " → " + action.approval().approved();
+                } else if (action.move() != null) {
+                    var move = action.move();
+                    effect = move.from() + " → " + move.to() + (move.partial() ? "，清零后" : "，全额后") + action.to();
+                }
+                lines.add(action.name() + "：" + effect);
+            }
+            return lines;
+        } catch (IllegalArgumentException e) {
+            return List.of("无法试算：" + e.getMessage());
+        }
+    }
+
+    App save(User user, Save input, boolean publish) {
+        user.requireAdmin();
+        require(input.definition != null, "缺少应用定义");
+        input.definition.validate();
+        if (publish) input.definition.requireResolved();
+        return db.transactionResult(c -> {
+            var tx = c.dsl();
+            var id = input.id == null ? UUID.randomUUID() : input.id;
+            String json = mapper.writeValueAsString(input.definition);
+            if (input.id == null) {
+                require(input.revision == 0, "新建应用不能指定旧版本");
+                tx.execute("insert into nf_app(id, draft, revision) values (?, ?::jsonb, 0)", id, json);
+            }
+            var current = tx.fetchOne("select revision, active from nf_app where id=? for update", id);
+            if (current == null || current.get(0, int.class) != input.revision) {
+                throw new ResponseStatusException(CONFLICT, "草稿已变更，请刷新后重新打开");
+            }
+            int active = current.get(1, int.class);
+            if (publish) {
+                Definition previous = active == 0 ? null : release(tx, id, active);
+                if (previous != null) input.definition.checkUpgrade(previous);
+                for (Module module : input.definition.modules()) {
+                    Module before = previous == null ? null : previous.modules().stream()
+                            .filter(m -> m.id().equals(module.id())).findFirst().orElse(null);
+                    Records.migrate(tx, id, module, before);
+                }
+                active++;
+                tx.execute("insert into nf_release(app_id, version, definition, publisher) values (?, ?, ?::jsonb, ?)",
+                        id, active, json, user.id);
+            }
+            tx.execute("update nf_app set draft=?::jsonb, revision=revision+1, active=? where id=?", json, active, id);
+            return new App(id, input.revision + 1, active, input.definition, List.of());
+        });
+    }
+
+    Definition release(DSLContext tx, UUID app, int version) {
+        var row = tx.fetchOne("select definition from nf_release where app_id=? and version=?", app, version);
+        if (row == null) throw new ResponseStatusException(NOT_FOUND, "应用尚未发布");
+        return mapper.readValue(row.get(0).toString(), Definition.class);
+    }
+}

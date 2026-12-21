@@ -1,0 +1,335 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
+import { api, arithmetic, downloadDefinition, explain, field, kinds, moduleOf, type Application, type Definition, type Field, type Version } from './platform'
+import RuleEditor from './RuleEditor.vue'
+import Trial from './Trial.vue'
+
+const props = defineProps<{ initial: Application; signedIn: boolean }>()
+const emit = defineEmits<{ close: []; saved: [app: Application, publish: boolean]; login: [] }>()
+const app = ref<Application>(JSON.parse(JSON.stringify(props.initial)))
+const index = ref(0)
+const mod = computed(() => app.value.definition.modules[index.value])
+const tab = ref('字段')
+const message = ref('')
+const busy = ref(false)
+const saved = ref(JSON.stringify(app.value))
+const dirty = computed(() => JSON.stringify(app.value) !== saved.value)
+const preview = ref<HTMLDialogElement>()
+const role = ref('')
+const projection = ref<Definition>()
+const previewError = ref('')
+const previewModule = computed(() => projection.value ? projection.value.modules.find(m=>m.id===mod.value.id) : mod.value)
+const openQuestions = computed(() => app.value.definition.decisions?.filter(d=>!d.answer.trim()).length ?? 0)
+async function previewRole() {
+  busy.value = true
+  previewError.value = ''
+  try {
+    projection.value = role.value ? await api<Definition>('preview', { definition: app.value.definition, role: role.value }) : undefined
+  } catch (e) {
+    previewError.value = (e as Error).message
+  } finally { busy.value = false }
+}
+const versions = ref<Version[]>([])
+const snapshots = ref<HTMLDialogElement>()
+const resources = computed(() => mod.value.fields.filter(f => f.type === 'REFERENCE' && f.required && f.target && f.target !== mod.value.id && !f.visibleRole))
+const resource = computed(() => app.value.definition.modules.find(m => m.id === resources.value.find(f => f.id === mod.value.ledger?.resource)?.target))
+const quantities = computed(() => mod.value.fields.filter(f => f.required && !f.visibleRole && (f.type === 'NUMBER' || f.total)))
+const dates = computed(() => mod.value.fields.filter(f => f.type === 'DATE'))
+const operands = computed(() => mod.value.fields.filter(f => f.type === 'NUMBER' || f.total))
+
+async function showVersions() {
+  busy.value = true
+  message.value = ''
+  try {
+    versions.value = await api<Version[]>(`versions/${app.value.id}`)
+    snapshots.value?.showModal()
+  } catch (e) {
+    message.value = (e as Error).message
+  } finally { busy.value = false }
+}
+function restore(version: Version) {
+  if (!confirm('用此快照替换当前编辑内容？只影响未保存的草稿，不会回退数据或在途审批。')) return
+  app.value.definition = JSON.parse(JSON.stringify(version.definition))
+  index.value = 0
+  tab.value = '字段'
+  snapshots.value?.close()
+}
+function toggleLedger() {
+  if (mod.value.ledger) {
+    if (!confirm('移除当前分账设置和动作的账户绑定？')) return
+    mod.value.ledger = null
+    mod.value.actions.forEach(a => a.move = null)
+  } else {
+    mod.value.ledger = { resource: resources.value[0]?.id || '', opening: '', quantity: quantities.value[0]?.id || '', unit: '', accounts: ['可用', '占用'] }
+    mod.value.actions.forEach(a => a.move = { from: '', to: '', partial: false })
+  }
+}
+
+function close() {
+  if (!dirty.value || confirm('尚有修改未保存，确定离开？')) emit('close')
+}
+function addModule() {
+  index.value = app.value.definition.modules.push(moduleOf()) - 1
+  tab.value = '字段'
+}
+function removeModule() {
+  if (!confirm('从草稿移除此模块？已发布的模块不能在新版本中删除。')) return
+  app.value.definition.modules.splice(index.value, 1)
+  index.value = 0
+}
+function changeType(f: Field) {
+  f.options = []
+  f.target = null
+  f.columns = f.type === 'DETAIL' ? [field('项目', 'TEXT', true), field('金额', 'NUMBER', true)] : []
+  f.total = f.columns[1]?.id ?? null
+  f.formula = f.type === 'FORMULA' ? { left: '', op: 'MULTIPLY', right: '' } : null
+  if (f.formula) f.required = false
+}
+function renameState(i: number, value: string) {
+  const old = mod.value.states[i]
+  if (mod.value.reminder?.state === old) mod.value.reminder.state = value
+  for (const action of mod.value.actions) {
+    if (action.from === old) action.from = value
+    if (action.to === old) action.to = value
+    if (action.approval?.approved === old) action.approval.approved = value
+  }
+  mod.value.states[i] = value
+}
+function addAction() {
+  const states = mod.value.states
+  if (states.length === 1) states.push('已完成')
+  const accounts = mod.value.ledger?.accounts
+  mod.value.actions.push({ name: '', from: states[0], to: states[1], role: '', when: null,
+    move: accounts ? { from: accounts[0], to: accounts[1], partial: false } : null })
+}
+async function save(publish: boolean) {
+  if (!props.signedIn) { emit('login'); return }
+  if (publish && !confirm('确认发布当前定义？已授权人员将使用新版本。')) return
+  busy.value = true
+  message.value = ''
+  try {
+    const { id, revision, definition } = app.value
+    app.value = await api<Application>(`apps?publish=${publish}`, { id, revision, definition })
+    saved.value = JSON.stringify(app.value)
+    message.value = publish ? '应用已发布' : '草稿已保存'
+    emit('saved', app.value, publish)
+  } catch (e) {
+    message.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="heading">
+    <div><button class="link" @click="close"><Back />应用中心</button><h1>设计应用 <span class="badge">{{ dirty ? '未保存' : app.revision ? `修订 ${app.revision}` : '新建' }}</span></h1></div>
+    <div class="actions">
+      <button v-if="app.active" :disabled="busy" @click="showVersions">发布历史</button>
+      <Trial v-if="signedIn && !busy" :key="mod.id" :app="app" :module="mod" />
+      <button :disabled="busy" @click="role=''; projection=undefined; previewError=''; preview?.showModal()"><View />预览</button>
+      <button @click="downloadDefinition(app.definition)"><Download />导出</button>
+      <button :disabled="busy" @click="save(false)"><Check />保存草稿</button>
+      <button class="primary" :disabled="busy" @click="save(true)"><VideoPlay />发布并运行</button>
+    </div>
+  </div>
+  <p v-if="message" class="notice" role="alert">{{ message }}</p>
+  <p v-if="openQuestions" class="notice">还有 {{ openQuestions }} 项业务口径需要确认，暂不能发布。<button class="link" @click="tab='需求与确认'">查看问题</button></p>
+  <fieldset class="builder" :disabled="busy">
+    <section class="card side">
+      <label>应用名称<input v-model="app.definition.name" placeholder="例如：设备维修" maxlength="40"></label>
+      <h3>业务模块</h3>
+      <button v-for="(m,i) in app.definition.modules" :key="m.id" :aria-pressed="index === i" @click="index=i">
+        {{ m.name || '未命名模块' }} <small>{{ m.fields.length }} 字段</small>
+      </button>
+      <button class="link" @click="addModule"><Plus />添加模块</button>
+    </section>
+    <section class="card design-panel">
+      <div class="row-line">
+        <label>模块名称<input v-model="mod.name" maxlength="40" placeholder="例如：维修工单"></label>
+        <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />移除模块</button>
+      </div>
+      <div class="examples">
+        <button v-for="v in ['字段','状态与动作','岗位权限','待办与领取','分账','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
+      </div>
+      <template v-if="tab === '字段'">
+        <p>每个字段都是表单中的一项，也会显示为列表的一列。</p>
+        <div v-for="(f,i) in mod.fields" :key="f.id" class="field-row">
+          <label>字段名称<input v-model="f.label" maxlength="40" placeholder="请输入名称"></label>
+          <label>类型<select v-model="f.type" @change="changeType(f)">
+            <option v-for="(label,type) in kinds" :key="type" :value="type">{{ label }}</option>
+          </select></label>
+          <label class="check"><input type="checkbox" :disabled="!!f.formula" v-model="f.required">必填</label>
+          <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="mod.fields.splice(i,1)"><Delete /></button>
+          <label v-if="f.type === 'CHOICE'" class="full">选项，用逗号隔开
+            <input :value="f.options.join('，')" @change="f.options=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
+          </label>
+          <label v-if="f.type === 'REFERENCE'" class="full">关联到
+            <select v-model="f.target"><option :value="null">请选择模块</option>
+              <option v-for="m in app.definition.modules" :key="m.id" :value="m.id">{{ m.name }}</option>
+            </select>
+          </label>
+          <div v-if="f.formula" class="full row-line">
+            <label>左侧数值<select v-model="f.formula.left"><option v-for="o in operands" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
+            <label>运算<select v-model="f.formula.op"><option v-for="(label,k) in arithmetic" :key="k" :value="k">{{ label }}</option></select></label>
+            <label>右侧数值<select v-model="f.formula.right"><option v-for="o in operands" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
+          </div>
+          <div v-if="f.type==='DETAIL'" class="full rule">
+            <div class="row-line" v-for="(col,n) in f.columns" :key="col.id">
+              <label>明细列名<input v-model="col.label" maxlength="40"></label>
+              <label>类型<select v-model="col.type"><option value="TEXT">文本</option><option value="NUMBER">数字</option><option value="DATE">日期</option></select></label>
+              <label class="check"><input type="checkbox" v-model="col.required">必填</label>
+              <button :disabled="f.columns.length===1" @click="f.columns.splice(n,1)" :aria-label="'删除明细列 '+col.label"><Delete /></button>
+            </div>
+            <div class="row-line">
+              <button class="link" @click="f.columns.push(field())"><Plus />添加明细列</button>
+              <label>汇总列<select v-model="f.total"><option :value="null">不汇总</option>
+                <option v-for="col in f.columns.filter(c=>c.type==='NUMBER')" :key="col.id" :value="col.id">{{ col.label }}</option>
+              </select></label>
+            </div>
+          </div>
+        </div>
+        <button class="link" @click="mod.fields.push(field())"><Plus />添加字段</button>
+      </template>
+      <template v-else-if="tab === '状态与动作'">
+        <p>新建记录从第一个状态开始。只有初始状态可以修改字段。</p>
+        <div class="states">
+          <label v-for="(state,i) in mod.states" :key="i">{{ i ? `状态 ${i+1}` : '初始状态' }}
+            <input :value="state" maxlength="40" @change="renameState(i,($event.target as HTMLInputElement).value.trim())">
+            <button v-if="i" class="link" @click="mod.states.splice(i,1)">移除</button>
+          </label>
+          <button @click="mod.states.push('状态'+(mod.states.length+1))"><Plus />添加状态</button>
+        </div>
+        <div v-for="(a,i) in mod.actions" :key="i" class="rule">
+          <div class="grid">
+            <label>动作名称<input v-model="a.name" placeholder="例如：提交审核" maxlength="40"></label>
+            <label>执行岗位<input v-model="a.role" placeholder="留空仅管理员，* 表示全部" maxlength="40"></label>
+            <label>从<select v-model="a.from"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
+            <label>转为<select v-model="a.to"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
+          </div>
+          <RuleEditor v-model="a.when" :fields="mod.fields" />
+          <div v-if="a.move && mod.ledger" class="row-line">
+            <label>来源账户<select v-model="a.move.from"><option v-for="s in mod.ledger.accounts" :key="s">{{ s }}</option></select></label>
+            <label>去向账户<select v-model="a.move.to"><option v-for="s in mod.ledger.accounts" :key="s">{{ s }}</option></select></label>
+            <label><input type="checkbox" v-model="a.move.partial">允许分批</label>
+          </div>
+          <div v-if="a.approval">
+            <label>全部通过后转为<select v-model="a.approval.approved"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
+            <p>从初始状态发起，退回时恢复初始状态。发起人不能自审；没有合格审批人时无法提交。</p>
+            <div v-for="(step,n) in a.approval.steps" :key="n" class="approval-step">
+              <div class="row-line">
+                <label>第 {{ n+1 }} 步审批岗位<input v-model="step.role" maxlength="40"></label>
+                <label>办理方式<select v-model="step.all"><option :value="false">任一人通过</option><option :value="true">全员会签</option></select></label>
+                <button :disabled="a.approval.steps.length===1" @click="a.approval.steps.splice(n,1)">移除节点</button>
+              </div>
+              <RuleEditor v-model="step.when" :fields="mod.fields" />
+            </div>
+            <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null})">+ 添加审批节点</button>
+          </div>
+          <div class="row-line">
+            <button v-if="!mod.ledger" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
+          <p>{{ explain(mod,a) }}</p>
+        </div>
+        <button class="link" @click="addAction"><Plus />添加动作</button>
+      </template>
+      <template v-else-if="tab==='需求与确认'">
+        <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
+        <label>原始需求<textarea v-model="app.definition.source" maxlength="4000" rows="5"></textarea></label>
+        <div class="rule" v-for="(item,n) in app.definition.decisions" :key="n">
+          <label>问题 {{ n+1 }}<input v-model="item.question" maxlength="300"></label>
+          <label>确认结论<textarea v-model="item.answer" maxlength="1000" placeholder="未答复不能发布"></textarea></label>
+          <button class="link" @click="app.definition.decisions?.splice(n,1)">移除问题</button>
+        </div>
+        <button class="link" @click="(app.definition.decisions ??= []).push({question:'',answer:''})">+ 添加待确认项</button>
+      </template>
+      <template v-else-if="tab==='待办与领取'">
+        <h3>日期待办</h3>
+        <p>记录在指定状态且填写日期时，创建人的待办箱会显示该记录。改期自动更新，离开该状态后移除。</p>
+        <button :disabled="!dates.length && !mod.reminder" @click="mod.reminder=mod.reminder?null:{date:dates[0].id,state:mod.states[0]}">{{ mod.reminder ? '关闭待办' : '启用日期待办' }}</button>
+        <div class="grid" v-if="mod.reminder">
+          <label>截止日期<select v-model="mod.reminder.date"><option v-for="f in dates" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
+          <label>待办状态<select v-model="mod.reminder.state"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
+        </div>
+        <h3>共享池领取</h3>
+        <p>面向本部门或全部记录。领取后只有持有人和管理员可以办理；退回共享池后释放名额。</p>
+        <button :disabled="!!mod.ledger || mod.actions.some(a=>a.approval)" @click="mod.claim=mod.claim?null:{role:mod.writeRole,limit:200}">{{ mod.claim ? '关闭领取' : '启用领取' }}</button>
+        <div class="grid" v-if="mod.claim">
+          <label>领取岗位<input v-model="mod.claim.role" maxlength="40"></label>
+          <label>每人名额<input v-model.number="mod.claim.limit" type="number" min="1" max="100000"></label>
+        </div>
+      </template>
+      <template v-else-if="tab==='分账'">
+        <h3>共享额度与单据余额</h3>
+        <p>先建立资源台账及必填数字期初量，再在本模块添加必填关联和数量。两个模块需使用相同查看岗位、全部记录范围；绑定字段不能另设可见岗位。</p>
+        <button :disabled="mod.actions.some(a=>a.approval) || (!mod.ledger && (!resources.length || !quantities.length))" @click="toggleLedger">{{ mod.ledger ? '移除分账' : '启用分账' }}</button>
+        <div v-if="mod.ledger" class="grid">
+          <label>资源关联<select v-model="mod.ledger.resource" @change="mod.ledger.opening=''">
+            <option v-for="f in resources" :key="f.id" :value="f.id">{{ f.label }}</option>
+          </select></label>
+          <label>台账期初量<select v-model="mod.ledger.opening">
+            <option v-for="f in resource?.fields.filter(f=>f.type==='NUMBER' && f.required && !f.visibleRole)" :key="f.id" :value="f.id">{{ f.label }}</option>
+          </select></label>
+          <label>单据数量或合计<select v-model="mod.ledger.quantity">
+            <option v-for="f in quantities" :key="f.id" :value="f.id">{{ f.label }}</option>
+          </select></label>
+          <label>单位<input v-model="mod.ledger.unit" maxlength="40" placeholder="件、元、小时…"></label>
+          <label class="full">账户（首项为共享余额，其余按单隔离）
+            <input :value="mod.ledger.accounts.join('，')" @change="mod.ledger.accounts=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
+          </label>
+          <p class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
+        </div>
+      </template>
+      <template v-else>
+        <p>填写与成员一致的岗位名称。留空仅管理员可用，* 表示所有登录成员。填报和执行动作也需要查看权限。</p>
+        <div class="grid">
+          <label>可查看岗位<input v-model="mod.readRole" maxlength="40"></label>
+          <label>可新建及修改岗位<input v-model="mod.writeRole" maxlength="40"></label>
+          <label class="full">可见记录<select v-model="mod.scope">
+            <option value="OWN">本人创建</option><option value="DEPARTMENT">本部门</option><option value="ALL">全部记录</option>
+          </select></label>
+        </div>
+        <p>管理员可查看全部记录。各动作的执行岗位在“状态与动作”中配置。</p>
+        <h3>字段可见岗位</h3>
+        <p>留空继承模块权限。指定岗位后，其他普通成员不能查看或填写该字段。</p>
+        <div class="grid">
+          <label v-for="f in mod.fields" :key="f.id">{{ f.label }}<input v-model="f.visibleRole" maxlength="40" placeholder="继承模块权限"></label>
+        </div>
+      </template>
+    </section>
+  </fieldset>
+  <dialog ref="preview">
+    <h2>{{ app.definition.name }} / {{ mod.name }} · 表单预览</h2>
+    <div v-if="signedIn" class="row-line">
+      <label>模拟岗位<input v-model.trim="role" maxlength="40" placeholder="留空预览管理员视图"></label>
+      <button :disabled="busy" @click="previewRole">查看岗位视图</button>
+    </div>
+    <p v-if="previewError" class="error">{{ previewError }}</p>
+    <template v-else-if="previewModule">
+      <div class="grid">
+        <label v-for="f in previewModule.fields" :key="f.id">{{ f.label }}{{ f.required ? ' *' : '' }}
+          <input disabled :placeholder="f.type==='CHOICE' ? f.options.join(' / ') : kinds[f.type]">
+        </label>
+      </div>
+      <p>新记录的初始状态为「{{ previewModule.states[0] }}」。</p>
+      <p v-for="a in previewModule.actions" :key="a.name">{{ explain(previewModule,a) }}</p>
+    </template>
+    <p v-else>此岗位无权查看本模块。</p>
+    <button :disabled="busy" @click="preview?.close()">返回设计</button>
+  </dialog>
+  <dialog ref="snapshots">
+    <h2>发布历史</h2>
+    <section v-for="v in versions" :key="v.version" class="rule">
+      <b>v{{ v.version }} · {{ v.definition.name }} · 在途 {{ v.waiting }} 笔</b>
+      <p>{{ v.publisher }} · {{ v.publishedAt.slice(0,19) }}</p>
+      <details v-for="m in v.definition.modules" :key="m.id">
+        <summary>{{ m.name }} · {{ m.fields.length }} 字段</summary>
+        <p>{{ m.fields.map(f=>f.label).join('、') }}</p>
+        <p v-for="a in m.actions" :key="a.name">{{ explain(m,a) }}</p>
+      </details>
+      <div class="actions"><button class="link" @click="downloadDefinition(v.definition)">导出快照</button><button class="link" @click="restore(v)">载入为草稿</button></div>
+    </section>
+    <button @click="snapshots?.close()">关闭</button>
+  </dialog>
+</template>

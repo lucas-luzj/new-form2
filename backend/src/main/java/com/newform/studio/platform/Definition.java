@@ -1,0 +1,395 @@
+package com.newform.studio.platform;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
+
+public record Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions) {
+    public record Decision(String question, String answer) {}
+
+    public Definition(int bdl, String name, List<Module> modules) {
+        this(bdl, name, modules, "", List.of());
+    }
+
+    public Definition {
+        if (source == null) source = "";
+        if (decisions == null) decisions = List.of();
+    }
+
+    public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA }
+    public enum Scope { OWN, DEPARTMENT, ALL }
+    public enum Operator { EQ, NE, GT, GE, LT, LE }
+    public enum Arithmetic { ADD, SUBTRACT, MULTIPLY, DIVIDE }
+
+    public record Formula(String left, Arithmetic op, String right) {
+        BigDecimal evaluate(Map<String, String> values) {
+            if (!values.containsKey(left) || !values.containsKey(right)) return null;
+            var a = new BigDecimal(values.get(left));
+            var b = new BigDecimal(values.get(right));
+            var result = switch (op) {
+                case ADD -> a.add(b);
+                case SUBTRACT -> a.subtract(b);
+                case MULTIPLY -> a.multiply(b);
+                case DIVIDE -> {
+                    require(b.signum() != 0, "公式除数不能为零");
+                    yield a.divide(b, 6, RoundingMode.HALF_UP);
+                }
+            };
+            result = result.setScale(6, RoundingMode.HALF_UP);
+            require(result.precision() <= 24, "计算结果超出 18 位整数范围");
+            return result;
+        }
+    }
+
+    public record Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                        String visibleRole, List<Field> columns, String total, Formula formula) {
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target) {
+            this(id, label, type, required, options, target, "", List.of(), null);
+        }
+
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                     String visibleRole, List<Field> columns, String total) {
+            this(id, label, type, required, options, target, visibleRole, columns, total, null);
+        }
+
+        public Field {
+            if (visibleRole == null) visibleRole = "";
+            if (columns == null) columns = List.of();
+        }
+
+        boolean visible(Platform.User user) {
+            return visibleRole.isEmpty() || user.allows(visibleRole);
+        }
+
+        void validateDetail() {
+            if (type != Kind.DETAIL) {
+                require(columns.isEmpty() && total == null, "只有明细字段能定义子列和合计");
+                return;
+            }
+            unique(columns, Field::id, 1, 20, "明细列标识");
+            unique(columns, Field::label, 1, 20, "明细列名");
+            for (Field column : columns) {
+                checkId(column.id);
+                require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE)
+                        && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.target == null
+                        && column.total == null && column.formula == null && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
+            }
+            require(total == null || columns.stream().anyMatch(c -> c.id.equals(total) && c.type == Kind.NUMBER),
+                    label + "：合计必须引用数字列");
+        }
+
+        Object parse(String value) {
+            if (value == null || value.isBlank()) {
+                require(!required, label + "必须填写");
+                return null;
+            }
+            require(value.length() <= (type == Kind.MEMO ? 4000 : 300), label + "内容过长");
+            try {
+                return switch (type) {
+                    case NUMBER, DETAIL, FORMULA -> {
+                        require(value.matches(type == Kind.NUMBER ? "-?\\d{1,16}(\\.\\d{1,6})?" : "-?\\d{1,18}(\\.\\d{1,6})?"),
+                                label + "请输入有效数字，单项最多 16 位整数、6 位小数");
+                        yield new BigDecimal(value);
+                    }
+                    case DATE -> {
+                        require(value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") && !value.startsWith("0000"), label + "日期无效");
+                        yield LocalDate.parse(value);
+                    }
+                    case CHOICE -> {
+                        require(options.contains(value), label + "不在可选范围内");
+                        yield value;
+                    }
+                    case REFERENCE -> {
+                        require(value.matches("[0-9a-f-]{36}"), label + "需要选择关联记录");
+                        yield UUID.fromString(value);
+                    }
+                    default -> value;
+                };
+            } catch (DateTimeParseException e) {
+                throw new IllegalArgumentException(label + "日期无效");
+            }
+        }
+    }
+
+    public record Rule(String field, Operator op, String value) {
+        boolean matches(Module module, Map<String, String> values) {
+            Field f = module.field(field);
+            Object actual = f.parse(values.get(field));
+            if (actual == null) return false;
+            Object expected = f.parse(value);
+            int diff = switch (f.type) {
+                case NUMBER, DETAIL, FORMULA -> ((BigDecimal) actual).compareTo((BigDecimal) expected);
+                case DATE -> ((LocalDate) actual).compareTo((LocalDate) expected);
+                default -> actual.equals(expected) ? 0 : 1;
+            };
+            return switch (op) {
+                case EQ -> diff == 0;
+                case NE -> diff != 0;
+                case GT -> diff > 0;
+                case GE -> diff >= 0;
+                case LT -> diff < 0;
+                case LE -> diff <= 0;
+            };
+        }
+    }
+
+    public record Ledger(String resource, String opening, String quantity, String unit, List<String> accounts) {}
+    public record Move(String from, String to, boolean partial) {}
+    public record Step(String role, boolean all, Rule when) {}
+    public record Approval(String approved, List<Step> steps) {}
+    public record Reminder(String date, String state) {}
+    public record Claim(String role, int limit) {}
+
+    public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval) {
+        public Action(String name, String from, String to, String role, Rule when) {
+            this(name, from, to, role, when, null, null);
+        }
+    }
+
+    public record Module(String id, String name, List<Field> fields, List<String> states,
+                         List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
+                         Reminder reminder, Claim claim) {
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, null);
+        }
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, ledger, null, null);
+        }
+
+        Field field(String key) {
+            return fields.stream().filter(f -> f.id.equals(key)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException(name + "：字段不存在或已删除"));
+        }
+
+        boolean readable(Platform.User user) {
+            return user.allows(readRole) && fields.stream().anyMatch(f -> f.visible(user));
+        }
+
+        Module project(Platform.User user, Definition app) {
+            var allowed = fields.stream().filter(f -> f.visible(user)
+                    && (f.target == null || app.module(f.target).readable(user))).toList();
+            return new Module(id, name, allowed, states, actions.stream()
+                    .filter(a -> user.allows(a.role) && (a.when == null || field(a.when.field).visible(user))
+                            && (a.approval == null || a.approval.steps.stream()
+                            .allMatch(s -> s.when == null || field(s.when.field).visible(user)))).toList(),
+                    readRole, writeRole, scope, ledger,
+                    reminder != null && field(reminder.date).visible(user) ? reminder : null, claim);
+        }
+
+        List<Action> available(String state, Map<String, String> values) {
+            return actions.stream().filter(a -> a.from.equals(state)
+                    && (a.when == null || a.when.matches(this, values))).toList();
+        }
+
+        private void validateRule(Rule rule) {
+            if (rule == null) return;
+            Field f = field(rule.field);
+            require(rule.op != null && f.type != Kind.REFERENCE && (f.type != Kind.DETAIL || f.total != null)
+                            && f.parse(rule.value) != null, name + "：条件值不能为空或使用关联字段");
+            require(f.type == Kind.NUMBER || f.type == Kind.DATE || f.type == Kind.DETAIL || f.type == Kind.FORMULA ||
+                    rule.op == Operator.EQ || rule.op == Operator.NE, name + "：非数字和日期只支持等于或不等于");
+        }
+
+        private void validateLedger(Definition app) {
+            checkLabel(ledger.unit);
+            unique(ledger.accounts, Function.identity(), 2, 12, "账户");
+            Field ref = field(ledger.resource);
+            Field amount = field(ledger.quantity);
+            require(ref.type == Kind.REFERENCE && ref.required && ref.visibleRole.isEmpty()
+                    && (amount.type == Kind.NUMBER || amount.type == Kind.DETAIL && amount.total != null)
+                    && amount.required && amount.visibleRole.isEmpty(), "分账需要公开的必填关联和必填数量或明细合计");
+            Module target = app.module(ref.target);
+            Field opening = target.field(ledger.opening);
+            require(target.ledger == null && target.scope == Scope.ALL && scope == Scope.ALL
+                    && readRole.equals(target.readRole) && opening.type == Kind.NUMBER && opening.required
+                    && opening.visibleRole.isEmpty(), "资源台账须有公开的必填数字期初量，两个模块须同查看岗位且可见全部记录");
+            require(actions.stream().anyMatch(a -> states.getFirst().equals(a.from)), "分账单据需要首次转出动作");
+        }
+
+        private void validateEffect(Action a) {
+            if (ledger != null) {
+                Move move = a.move;
+                require(move != null && a.approval == null && ledger.accounts.contains(move.from)
+                        && ledger.accounts.contains(move.to) && !move.from.equals(move.to), a.name + "：请指定不同的来源和去向账户");
+                boolean initial = a.from.equals(states.getFirst());
+                require(initial == move.from.equals(ledger.accounts.getFirst()) && (!initial || !move.partial)
+                        && !a.to.equals(states.getFirst()), "仅首次办理可从共享账户全额转出，不能转回初始状态");
+                return;
+            }
+            require(a.move == null, "请先配置分账账户");
+            if (a.approval == null) return;
+            Approval flow = a.approval;
+            require(scope != Scope.OWN && a.from.equals(states.getFirst()) && flow.approved != null && states.contains(flow.approved)
+                    && !a.from.equals(flow.approved) && !a.to.equals(flow.approved),
+                    "审批须允许同部门或全部记录可见，从初始状态发起，并指定不同的等待、通过状态");
+            require(actions.stream().noneMatch(other -> a.to.equals(other.from)
+                    || other.approval == null && a.to.equals(other.to)
+                    || other.approval != null && a.to.equals(other.approval.approved)), "等待审批状态不能用于其他普通流转");
+            require(flow.steps != null && !flow.steps.isEmpty() && flow.steps.size() <= 12, "请配置 1 至 12 个审批节点");
+            for (Step step : flow.steps) {
+                require(step != null && validRole(step.role) && !step.role.isBlank() && !step.role.equals("*")
+                        && (readRole.equals("*") || readRole.equals(step.role)), "请指定有查看权的审批岗位，不能为通配符");
+                validateRule(step.when);
+            }
+        }
+
+        void validate(Definition app) {
+            checkId(id);
+            checkLabel(name);
+            require(scope != null && validRole(readRole) && validRole(writeRole), name + "：请检查权限范围");
+            unique(fields, Field::id, 1, 60, name + "字段标识");
+            unique(fields, Field::label, 1, 60, name + "字段名称");
+            unique(states, Function.identity(), 1, 30, name + "状态");
+            unique(actions, Action::name, 0, 60, name + "动作");
+            for (Field field : fields) {
+                checkId(field.id);
+                require(field.type != null, "请选择字段类型");
+                require(validRole(field.visibleRole), "字段岗位格式不正确");
+                field.validateDetail();
+                require((field.type == Kind.FORMULA) == (field.formula != null), field.label + "：计算字段需要公式");
+                if (field.formula != null) {
+                    var formula = field.formula;
+                    require(!field.required && formula.op != null, "计算字段只读且必须选择运算符");
+                    for (String key : new String[]{formula.left, formula.right}) {
+                        Field source = field(key);
+                        require((source.type == Kind.NUMBER || source.type == Kind.DETAIL && source.total != null)
+                                && (source.visibleRole.isEmpty() || source.visibleRole.equals("*")
+                                || source.visibleRole.equals(field.visibleRole)), "公式只能引用有权读取的数字和明细合计");
+                    }
+                }
+                if (field.type == Kind.CHOICE) {
+                    unique(field.options, Function.identity(), 1, 100, field.label + "选项");
+                } else {
+                    require(field.options != null && field.options.isEmpty(), field.label + "不能配置选项");
+                }
+                if (field.type == Kind.REFERENCE) {
+                    app.module(field.target);
+                } else {
+                    require(field.target == null, field.label + "不能配置关联模块");
+                }
+            }
+            if (ledger != null) validateLedger(app);
+            if (reminder != null) {
+                require(field(reminder.date).type == Kind.DATE && reminder.state != null && states.contains(reminder.state),
+                        "待办需要有效的日期字段和状态");
+            }
+            if (claim != null) {
+                require(scope != Scope.OWN && ledger == null && actions.stream().noneMatch(a -> a.approval != null)
+                        && validRole(claim.role) && !claim.role.isBlank() && (readRole.equals("*") || readRole.equals(claim.role))
+                        && claim.limit > 0 && claim.limit <= 100000, "领取需要共享台账、可查看的领取岗位和 1 至 100000 的名额，不可同时启用分账或审批");
+            }
+            for (Action a : actions) {
+                require(a.from != null && a.to != null && states.contains(a.from) && states.contains(a.to) && !a.from.equals(a.to),
+                        a.name + "：必须选择两个不同的有效状态");
+                require(validRole(a.role), a.name + "：请检查岗位");
+                validateRule(a.when);
+                validateEffect(a);
+            }
+            Set<String> reachable = new HashSet<>();
+            reachable.add(states.getFirst());
+            int size;
+            do {
+                size = reachable.size();
+                for (Action action : actions) {
+                    if (reachable.contains(action.from)) {
+                        reachable.add(action.to);
+                        if (action.approval != null) reachable.add(action.approval.approved);
+                    }
+                }
+            } while (reachable.size() > size);
+            for (String state : states) require(reachable.contains(state), name + "：没有动作能到达「" + state + "」");
+        }
+    }
+
+    Module module(String id) {
+        return modules.stream().filter(m -> m.id.equals(id)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("找不到关联或目标模块"));
+    }
+
+    void validate() {
+        require(bdl == 1, "仅支持 BDL 1");
+        checkLabel(name);
+        require(source.length() <= 4000 && decisions.size() <= 40, "原始需求最多 4000 字，待确认项最多 40 条");
+        for (var d : decisions) {
+            require(d != null && d.question != null && !d.question.isBlank() && d.question.length() <= 300
+                    && d.answer != null && d.answer.length() <= 1000, "请填写问题，问题限 300 字，答复限 1000 字");
+        }
+        unique(modules, Module::id, 1, 24, "模块标识");
+        unique(modules, Module::name, 1, 24, "模块名称");
+        modules.forEach(m -> m.validate(this));
+        var resources = new HashSet<String>();
+        for (var m : modules) {
+            if (m.ledger != null) require(resources.add(m.field(m.ledger.resource).target), "同一资源台账只能绑定一个分账模块");
+        }
+    }
+
+    void requireResolved() {
+        for (var d : decisions) require(!d.answer.isBlank(), "E050：尚未确认「" + d.question + "」");
+    }
+
+    Definition project(Platform.User user) {
+        return new Definition(bdl, name, modules.stream().filter(m -> m.readable(user))
+                .map(m -> m.project(user, this)).filter(m -> !m.fields.isEmpty()).toList());
+    }
+
+    void checkUpgrade(Definition old) {
+        for (Module before : old.modules) {
+            Module next = module(before.id);
+            require(java.util.Objects.equals(before.ledger, next.ledger), "已发布模块不能直接改动分账绑定、账户或单位");
+            require(before.claim == null || next.claim != null, "已发布的领取规则不能直接移除");
+            require(next.states.containsAll(before.states) && next.states.getFirst().equals(before.states.getFirst()),
+                    "不能移除已发布状态或更换初始状态");
+            for (Field field : before.fields) {
+                Field updated = next.field(field.id);
+                require(field.type == updated.type && java.util.Objects.equals(field.target, updated.target)
+                        && updated.options.containsAll(field.options) && field.required == updated.required,
+                        field.label + "：不支持改类型、改关联、删除选项或修改必填约束");
+                require(field.columns.equals(updated.columns) && java.util.Objects.equals(field.total, updated.total)
+                                && java.util.Objects.equals(field.formula, updated.formula),
+                        field.label + "：修改已发布明细结构、合计或公式需要专门迁移");
+            }
+            for (Field field : next.fields) {
+                require(!field.required && field.type != Kind.FORMULA || before.fields.stream().anyMatch(f -> f.id.equals(field.id)),
+                        "已发布模块新增字段必须可选且不能为公式");
+            }
+        }
+    }
+
+    private static <T> void unique(List<T> list, Function<T, String> key, int min, int max, String label) {
+        require(list != null && list.size() >= min && list.size() <= max,
+                label + "数量必须在 " + min + " 至 " + max + " 之间");
+        var used = new HashSet<String>();
+        for (T item : list) {
+            require(item != null, label + "不能为空");
+            String value = key.apply(item);
+            checkLabel(value);
+            require(used.add(value), label + "重复：" + value);
+        }
+    }
+
+    private static boolean validRole(String value) {
+        return value != null && value.length() <= 40 && value.equals(value.strip());
+    }
+
+    static void checkLabel(String value) {
+        require(value != null && !value.isBlank() && value.equals(value.strip()) && value.length() <= 40,
+                "名称、岗位和选项必须填写，不能有首尾空格，最多 40 字");
+    }
+
+    private static void checkId(String id) {
+        require(id.matches("[a-z][a-z0-9_]{0,19}"), "标识须以小写字母开头，最多 20 位小写字母、数字或下划线");
+    }
+
+    static void require(boolean valid, String message) {
+        if (!valid) throw new IllegalArgumentException(message);
+    }
+}

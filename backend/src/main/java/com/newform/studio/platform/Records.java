@@ -1,0 +1,393 @@
+package com.newform.studio.platform;
+
+import com.newform.studio.platform.Definition.Field;
+import com.newform.studio.platform.Definition.Module;
+import com.newform.studio.platform.Platform.User;
+import org.jooq.Condition;
+import org.jooq.DSLContext;
+import org.jooq.DataType;
+import org.jooq.Record;
+import org.jooq.Table;
+import org.jooq.TransactionalCallable;
+import org.jooq.impl.SQLDataType;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static com.newform.studio.platform.Definition.require;
+import static com.newform.studio.platform.Definition.Kind.DETAIL;
+import static org.jooq.impl.DSL.*;
+import static org.springframework.http.HttpStatus.*;
+
+class Records {
+    enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, CLAIM, RELEASE }
+    record Command(UUID requestId, int release, Operation operation, UUID id, int revision,
+                   Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
+                   String amount, Integer reverses) {
+        Command {
+            if (details == null) details = Map.of();
+        }
+        Command(UUID requestId, int release, Operation operation, UUID id, int revision, Map<String, String> values, String action) {
+            this(requestId, release, operation, id, revision, values, action, Map.of());
+        }
+        Command(UUID requestId, int release, Operation operation, UUID id, int revision, Map<String, String> values,
+                String action, Map<String, List<Map<String, String>>> details) {
+            this(requestId, release, operation, id, revision, values, action, details, null, null);
+        }
+    }
+    record Row(UUID id, int revision, String state, Map<String, String> values, List<String> actions,
+               Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
+               Claims.Holder holder) {}
+    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry) {}
+    record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
+
+    private static final org.jooq.Field<UUID> ID = field(name("id"), UUID.class);
+    private static final org.jooq.Field<UUID> OWNER = field(name("owner_id"), UUID.class);
+    private static final org.jooq.Field<String> DEPT = field(name("department"), String.class);
+    private static final org.jooq.Field<Integer> REV = field(name("revision"), Integer.class);
+    private static final org.jooq.Field<String> STATE = field(name("state"), String.class);
+    private final Platform platform;
+
+    Records(Platform platform) {
+        this.platform = platform;
+    }
+
+    static Table<Record> tableFor(UUID app, Module module) {
+        return table(name("biz_" + app.toString().replace("-", "") + "_" + module.id()));
+    }
+
+    static DataType<?> type(Field f) {
+        return switch (f.type()) {
+            case DATE -> SQLDataType.LOCALDATE;
+            case NUMBER -> SQLDataType.NUMERIC(22, 6);
+            case FORMULA -> SQLDataType.NUMERIC(24, 6);
+            case DETAIL -> SQLDataType.NUMERIC(24, 6).defaultValue(BigDecimal.ZERO);
+            case REFERENCE -> SQLDataType.UUID;
+            default -> SQLDataType.VARCHAR;
+        };
+    }
+
+    static void migrate(DSLContext tx, UUID app, Module module, Module before) {
+        var table = tableFor(app, module);
+        if (before == null) {
+            tx.createTable(table).column(ID).column(OWNER)
+                    .column(DEPT).column(REV).column(STATE).primaryKey(ID).execute();
+        }
+        for (Field f : module.fields()) {
+            if (before == null || before.fields().stream().noneMatch(old -> old.id().equals(f.id()))) {
+                if (f.type() == DETAIL) DetailLines.create(tx, app, module, f, table);
+                if (f.type() == DETAIL && f.total() == null) continue;
+                var dataType = type(f).nullable(!f.required());
+                tx.alterTable(table).addColumn(name("f_" + f.id()), dataType).execute();
+            }
+        }
+    }
+
+    private static Condition scope(User user, Module module) {
+        if (!module.readable(user)) {
+            throw new ResponseStatusException(FORBIDDEN, "无权查看此模块");
+        }
+        if (user.admin()) return trueCondition();
+        return switch (module.scope()) {
+            case OWN -> OWNER.eq(user.id());
+            case DEPARTMENT -> DEPT.eq(user.department());
+            case ALL -> trueCondition();
+        };
+    }
+
+    private Definition active(DSLContext tx, UUID app, int release) {
+        var current = tx.fetchOne("select active from nf_app where id=? for share", app);
+        if (current == null || current.get(0, int.class) != release || release < 1) {
+            throw new ResponseStatusException(CONFLICT, "应用版本已变化，请重新打开");
+        }
+        return platform.release(tx, app, release);
+    }
+
+    static Map<String, String> values(List<Field> fields, Record row) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (Field f : fields) {
+            if (f.type() == DETAIL && f.total() == null) continue;
+            Object value = row.get("f_" + f.id());
+            if (value != null) {
+                values.put(f.id(), value instanceof BigDecimal n ? n.stripTrailingZeros().toPlainString() : value.toString());
+            }
+        }
+        return values;
+    }
+
+    private static Row projected(Module module, Record row) {
+        var values = values(module.fields(), row);
+        var actions = module.available(row.get(STATE), values).stream().map(Definition.Action::name).toList();
+        return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(), null, null, null);
+    }
+
+    private static List<Row> hydrate(DSLContext tx, UUID app, Definition definition, Module module, List<Row> rows, User user) {
+        if (rows.isEmpty()) return rows;
+        for (Field detail : module.fields()) {
+            if (detail.type() == Definition.Kind.REFERENCE) {
+                var target = definition.module(detail.target());
+                var ids = rows.stream().map(r -> r.values.get(detail.id())).filter(java.util.Objects::nonNull)
+                        .map(UUID::fromString).distinct().toList();
+                var allowed = tx.select(ID).from(tableFor(app, target)).where(scope(user, target).and(ID.in(ids))).fetchSet(ID);
+                for (Row row : rows) {
+                    String ref = row.values.get(detail.id());
+                    if (ref != null && !allowed.contains(UUID.fromString(ref))) row.values.remove(detail.id());
+                }
+            }
+            if (detail.type() != DETAIL) continue;
+            var byParent = DetailLines.load(tx, app, module, detail, rows.stream().map(Row::id).toList());
+            for (Row row : rows) row.details.put(detail.id(), byParent.getOrDefault(row.id(), List.of()));
+        }
+        Map<UUID, LedgerBook.Position> balances = module.ledger() == null ? Map.of()
+                : new LedgerBook(app, definition, module).load(tx, rows, user.admin());
+        var pending = Approvals.load(tx, app, module, rows, user);
+        var holders = Claims.load(tx, app, module, rows, user);
+        return rows.stream().map(r -> new Row(r.id, r.revision, r.state, r.values,
+                pending.containsKey(r.id) || holders.containsKey(r.id) && !holders.get(r.id).mine() && !user.admin()
+                        ? List.of() : r.actions, r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id))).toList();
+    }
+
+    List<Todo> inbox(User user) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var result = new ArrayList<Todo>();
+            var waiting = tx.fetch("""
+                    select p.app_id,p.module_id,p.record_id from nf_approval p join nf_task t
+                    on t.process_id=p.id and t.step=p.current_step
+                    where p.outcome is null and t.decision is null and t.assignee=? and t.role_name=?
+                    """, user.id(), user.role());
+            for (var a : tx.fetch("select id, active from nf_app where active>0 order by id for share")) {
+                var app = a.get(0, UUID.class);
+                var definition = platform.release(tx, app, a.get(1, int.class));
+                for (var original : definition.modules()) {
+                    var m = original.project(user, definition);
+                    if (!m.readable(user)) continue;
+                    var ids = waiting.stream().filter(r -> r.get(0).equals(app) && r.get(1).equals(m.id()))
+                            .map(r -> r.get(2, UUID.class)).toList();
+                    var reminder = m.reminder();
+                    if (ids.isEmpty() && reminder == null) continue;
+                    var date = reminder == null ? inline((LocalDate) null, LocalDate.class)
+                            : field(name("f_" + reminder.date()), LocalDate.class);
+                    var due = reminder == null ? falseCondition()
+                            : OWNER.eq(user.id()).and(STATE.eq(reminder.state())).and(date.isNotNull());
+                    var title = m.fields().stream().filter(f -> f.type() == Definition.Kind.TEXT)
+                            .findFirst().map(f -> field(name("f_" + f.id()), String.class)).orElse(inline(m.name()));
+                    var rows = tx.select(ID, title, date, due).from(tableFor(app, m))
+                            .where(scope(user, m).and(ID.in(ids).or(due))).fetch();
+                    for (var row : rows) {
+                        var label = row.value2() == null ? m.name() : row.value2();
+                        if (ids.contains(row.value1())) result.add(new Todo(app, m.id(), row.value1(), label, null));
+                        if (row.value4()) result.add(new Todo(app, m.id(), row.value1(), label, row.value3()));
+                    }
+                }
+            }
+            result.sort(java.util.Comparator.comparing(Todo::due, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder())));
+            return result;
+        });
+    }
+
+    List<Row> list(User user, UUID app, String key, int release) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            Definition definition = active(tx, app, release);
+            Module module = definition.module(key).project(user, definition);
+            var rows = tx.select().from(tableFor(app, module)).where(scope(user, module)).orderBy(ID).forShare()
+                    .fetch(row -> projected(module, row));
+            return hydrate(tx, app, definition, module, rows, user);
+        });
+    }
+
+    List<Event> history(User user, UUID app, String key, int release, UUID id) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            Definition definition = active(tx, app, release);
+            Module module = definition.module(key).project(user, definition);
+            if (!tx.fetchExists(tableFor(app, module), scope(user, module).and(ID.eq(id)))) {
+                throw new ResponseStatusException(NOT_FOUND, "记录不存在或不可见");
+            }
+            return tx.fetch("""
+                    select u.login, h.operation, h.revision, h.release, h.occurred_at::text,
+                           p.source,p.destination,p.amount,p.reverses
+                    from nf_history h join nf_user u on h.actor=u.id
+                    left join nf_posting p using (app_id,module_id,record_id,revision)
+                    where h.app_id=? and h.module_id=? and h.record_id=? order by h.revision
+                    """, app, key, id).map(r -> new Event(r.get(0, String.class), r.get(1, String.class),
+                    r.get(2, int.class), r.get(3, int.class), r.get(4, String.class), LedgerBook.entry(r)));
+        });
+    }
+
+    List<Row> batch(User user, UUID app, String key, List<Command> commands) {
+        require(commands != null && !commands.isEmpty() && commands.size() <= 100, "每批只能导入 1 至 100 行");
+        return platform.db.transactionResult(c -> {
+            var result = new ArrayList<Row>();
+            var ids = new java.util.HashSet<UUID>();
+            for (var cmd : commands) {
+                require(cmd != null && cmd.operation == Operation.CREATE && cmd.details.isEmpty() && ids.add(cmd.requestId),
+                        "批量操作仅支持请求号唯一的普通新建记录");
+                try {
+                    result.add(c.dsl().transactionResult(command(user, app, key, cmd)));
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("第 " + (result.size() + 1) + " 行：" + e.getMessage(), e);
+                }
+            }
+            return result;
+        });
+    }
+
+    Row execute(User user, UUID app, String key, Command cmd) {
+        return platform.db.transactionResult(command(user, app, key, cmd));
+    }
+
+    private TransactionalCallable<Row> command(User user, UUID app, String key, Command cmd) {
+        require(cmd.requestId != null && cmd.operation != null && cmd.values != null, "请求号、操作和数据不能为空");
+        boolean writing = cmd.operation == Operation.CREATE || cmd.operation == Operation.UPDATE;
+        require(writing || cmd.values.isEmpty() && cmd.details.isEmpty(), "办理时不能同时修改字段");
+        require((cmd.operation == Operation.ACTION) == (cmd.action != null) && (cmd.operation == Operation.ACTION || cmd.amount == null)
+                && (cmd.operation == Operation.REVERSE) == (cmd.reverses != null), "办理参数与操作不匹配");
+        return c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, cmd.release);
+            Module module = definition.module(key);
+            var table = tableFor(app, module);
+            Module projected = module.project(user, definition);
+            var visibility = scope(user, projected);
+            if (writing && !user.allows(module.writeRole())) {
+                throw new ResponseStatusException(FORBIDDEN, "没有填报权限");
+            }
+            if (cmd.operation == Operation.REVERSE) user.requireAdmin();
+            var payload = platform.mapper.writeValueAsString(cmd);
+            var context = platform.mapper.writeValueAsString(user);
+            tx.fetch("select pg_advisory_xact_lock(?)", cmd.requestId.getLeastSignificantBits());
+            var prior = tx.fetchOne("""
+                    select record_id, result, app_id=? and module_id=? and payload=?::jsonb as same, access_context=?::jsonb as authorized
+                    from nf_history where actor=? and request_id=?
+                    """, app, key, payload, context, user.id(), cmd.requestId);
+            if (prior != null) {
+                require(prior.get("same", Boolean.class), "同一请求号不能用于不同操作");
+                if (!Boolean.TRUE.equals(prior.get("authorized", Boolean.class))
+                        || !tx.fetchExists(table, visibility.and(ID.eq(prior.get("record_id", UUID.class))))) {
+                    throw new ResponseStatusException(FORBIDDEN, "记录已不可见");
+                }
+                return platform.mapper.readValue(prior.get("result").toString(), Row.class);
+            }
+            var changes = new LinkedHashMap<org.jooq.Field<?>, Object>();
+            String state = module.states().getFirst();
+            String operation;
+            UUID id;
+            Map<String, String> before = null;
+            if (cmd.operation == Operation.CREATE) {
+                require(cmd.id == null && cmd.revision == 0, "新建记录不能指定既有记录");
+                id = UUID.randomUUID();
+                changes.put(ID, id);
+                changes.put(OWNER, user.id());
+                changes.put(DEPT, user.department());
+                operation = "新建";
+            } else {
+                id = cmd.id;
+                var existing = tx.select().from(table).where(visibility.and(ID.eq(id))).forUpdate().fetchOne();
+                if (existing == null) throw new ResponseStatusException(NOT_FOUND, "记录不存在或不可见");
+                var current = projected(projected, existing);
+                before = current.values;
+                if (current.revision != cmd.revision) throw new ResponseStatusException(CONFLICT, "记录已变化，请刷新后再操作");
+                boolean claiming = cmd.operation == Operation.CLAIM || cmd.operation == Operation.RELEASE;
+                if (claiming || module.claim() != null) Claims.apply(tx, app, module, current, user, cmd.operation);
+                if (cmd.operation == Operation.ACTION || writing) {
+                    require(Approvals.load(tx, app, module, List.of(current), user).isEmpty(), "审批期间不能修改或执行其他动作");
+                }
+                if (claiming) {
+                    state = current.state;
+                    operation = cmd.operation == Operation.CLAIM ? "领取" : "退回共享池";
+                } else if (cmd.operation == Operation.ACTION) {
+                    if (!current.actions.contains(cmd.action)) throw new ResponseStatusException(FORBIDDEN, "状态、权限或业务条件不允许此操作");
+                    var action = projected.actions().stream().filter(a -> a.name().equals(cmd.action)).findFirst().orElseThrow();
+                    require(action.move() != null || cmd.amount == null, "此动作不需要数量");
+                    state = action.move() == null ? action.to() : new LedgerBook(app, definition, module).move(tx, current, action, cmd.amount);
+                    if (action.approval() != null) {
+                        Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
+                    }
+                    operation = cmd.action;
+                } else if (cmd.operation == Operation.REVERSE) {
+                    require(module.ledger() != null, "此模块不支持冲销");
+                    state = new LedgerBook(app, definition, module).reverse(tx, current, cmd.reverses);
+                    operation = "冲销";
+                } else if (cmd.operation == Operation.UPDATE) {
+                    require(state.equals(current.state), "仅初始状态允许修改数据");
+                    operation = "修改";
+                } else {
+                    state = Approvals.decide(tx, app, module, current, user, cmd.operation);
+                    operation = switch (cmd.operation) {
+                        case APPROVE -> "审批通过";
+                        case REJECT -> "审批退回";
+                        case WITHDRAW -> "撤回申请";
+                        default -> throw new IllegalArgumentException("不支持的办理操作");
+                    };
+                }
+            }
+            if (writing) {
+                LedgerBook.checkOpening(tx, app, definition, module, id, cmd.values, before);
+                for (String field : cmd.values.keySet()) {
+                    var f = projected.field(field);
+                    require(f.type() != DETAIL && f.formula() == null, "不能直接修改合计或公式");
+                }
+                for (String field : cmd.details.keySet()) {
+                    var f = module.field(field);
+                    require(f.visible(user) && f.type() == DETAIL, "明细字段无效或未授权");
+                }
+                for (Field f : module.fields()) {
+                    if (!projected.fields().contains(f)) {
+                        require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
+                        continue;
+                    }
+                    if (f.type() == DETAIL || f.formula() != null) continue;
+                    if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
+                    Object value = f.parse(cmd.values.get(f.id()));
+                    if (value instanceof UUID target) {
+                        var linked = definition.module(f.target());
+                        require(tx.fetchExists(tableFor(app, linked), scope(user, linked).and(ID.eq(target))),
+                                f.label() + "不存在或不可见");
+                    }
+                    changes.put(field(name("f_" + f.id()), type(f)), value);
+                }
+            }
+            changes.put(STATE, state);
+            changes.put(REV, cmd.revision + 1);
+            if (cmd.operation == Operation.CREATE) tx.insertInto(table).set(changes).execute();
+            else tx.update(table).set(changes).where(ID.eq(id)).execute();
+            if (writing) {
+                for (var f : projected.fields()) {
+                    if (f.type() != DETAIL) continue;
+                    if (cmd.operation == Operation.UPDATE && !cmd.details.containsKey(f.id())) continue;
+                    var lines = cmd.details.getOrDefault(f.id(), List.of());
+                    var total = DetailLines.replace(tx, app, module, f, id, lines);
+                    if (f.total() != null) {
+                        tx.update(table).set(field(name("f_" + f.id()), BigDecimal.class), total).where(ID.eq(id)).execute();
+                    }
+                }
+                if (module.fields().stream().anyMatch(f -> f.formula() != null)) {
+                    var input = values(module.fields(), tx.select().from(table).where(ID.eq(id)).fetchSingle());
+                    var calculated = new LinkedHashMap<org.jooq.Field<?>, Object>();
+                    for (var f : module.fields()) {
+                        if (f.formula() != null) {
+                            calculated.put(field(name("f_" + f.id()), BigDecimal.class), f.formula().evaluate(input));
+                        }
+                    }
+                    tx.update(table).set(calculated).where(ID.eq(id)).execute();
+                }
+            }
+            Row saved = projected(projected, tx.select().from(table).where(ID.eq(id)).fetchSingle());
+            Row result = hydrate(tx, app, definition, projected, List.of(saved), user).getFirst();
+            tx.execute("""
+                    insert into nf_history(actor, request_id, app_id, release, module_id, record_id, revision, operation, payload, result,access_context)
+                    values(?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)
+                    """, user.id(), cmd.requestId, app, cmd.release, key, id, result.revision, operation, payload,
+                    platform.mapper.writeValueAsString(result), context);
+            return result;
+        };
+    }
+}
