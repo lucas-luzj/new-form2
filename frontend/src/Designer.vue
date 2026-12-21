@@ -48,6 +48,9 @@ const resources = computed(() => mod.value.fields.filter(f => f.type === 'REFERE
 const resource = computed(() => app.value.definition.modules.find(m => m.id === resources.value.find(f => f.id === mod.value.ledger?.resource)?.target))
 const quantities = computed(() => mod.value.fields.filter(f => f.required && !f.visibleRole && (f.type === 'NUMBER' || f.total)))
 const dates = computed(() => mod.value.fields.filter(f => f.type === 'DATE'))
+const origins = computed(() => mod.value.fields.filter(f=>f.type==='REFERENCE' && f.required && f.target && f.target!==mod.value.id))
+const originStates = computed(() => app.value.definition.modules.find(m=>m.id===origins.value.find(f=>
+  f.id===mod.value.reminder?.origin?.reference)?.target)?.states ?? [])
 const operands = computed(() => mod.value.fields.filter(f => f.type === 'NUMBER' || f.total))
 const activitySources = computed(() => app.value.definition.modules.filter(m => m.id!==mod.value.id
   && m.actions.length && m.fields.some(f=>f.target===mod.value.id)))
@@ -142,6 +145,10 @@ function changeType(f: Field) {
 function renameState(i: number, value: string) {
   const old = mod.value.states[i]
   if (mod.value.reminder?.state === old) mod.value.reminder.state = value
+  for (const m of app.value.definition.modules) {
+    const origin = m.reminder?.origin
+    if (origin?.state===old && m.fields.find(f=>f.id===origin.reference)?.target===mod.value.id) origin.state=value
+  }
   for (const report of app.value.definition.reports ?? []) {
     for (const metric of report.metrics) if (metric.module===mod.value.id && metric.state===old) metric.state = value
   }
@@ -355,6 +362,18 @@ async function save(publish: boolean, migrate = false) {
           <label>待办状态<select v-model="mod.reminder.state"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
         </div>
         <CalendarEditor v-if="mod.reminder" v-model="mod.reminder.calendar" />
+        <div v-if="mod.reminder && (origins.length || mod.reminder.origin)" class="rule">
+          <button class="link" @click="mod.reminder.origin=mod.reminder.origin?null:{reference:origins[0].id,state:''}">
+            {{ mod.reminder.origin ? '解除来源限制' : '按关联来源状态限制待办' }}
+          </button>
+          <div v-if="mod.reminder.origin" class="grid">
+            <label>待办来源<select v-model="mod.reminder.origin.reference" @change="mod.reminder.origin.state=''">
+              <option v-for="f in origins" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <label>来源有效状态<select v-model="mod.reminder.origin.state"><option v-for="s in originStates" :key="s">{{ s }}</option></select></label>
+            <p class="full">只有关联记录可见且处于此状态时才显示待办。离开此状态后自动移除，恢复后重新显示。</p>
+          </div>
+        </div>
         <h3>共享池领取</h3>
         <p>面向本部门或全部记录。领取后只有持有人和管理员可以办理；退回共享池后释放名额。</p>
         <button :disabled="!!mod.ledger || !!mod.allocation || mod.actions.some(a=>a.approval)" @click="mod.claim=mod.claim?null:{role:mod.writeRole,limit:200}">{{ mod.claim ? '关闭领取' : '启用领取' }}</button>

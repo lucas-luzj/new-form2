@@ -190,9 +190,13 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             this(approved, steps, false);
         }
     }
-    public record Reminder(String date, String state, WorkCalendar calendar) {
+    public record Origin(String reference, String state) {}
+    public record Reminder(String date, String state, WorkCalendar calendar, Origin origin) {
         public Reminder(String date, String state) {
             this(date, state, null);
+        }
+        public Reminder(String date, String state, WorkCalendar calendar) {
+            this(date, state, calendar, null);
         }
         LocalDate due(LocalDate day) {
             return calendar == null ? day : calendar.due(day);
@@ -259,7 +263,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                             && (a.approval == null || a.approval.steps.stream()
                             .allMatch(s -> s.when == null || field(s.when.field).visible(user)))).toList(),
                     readRole, writeRole, scope, ledger,
-                    reminder != null && field(reminder.date).visible(user) ? reminder : null, claim, allocation);
+                    reminder != null && field(reminder.date).visible(user) && (reminder.origin == null
+                            || allowed.contains(field(reminder.origin.reference))) ? reminder : null, claim, allocation);
         }
 
         List<Action> available(String state, Map<String, String> values) {
@@ -473,6 +478,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 require(field(reminder.date).type == Kind.DATE && reminder.state != null && states.contains(reminder.state),
                         "待办需要有效的日期字段和状态");
                 if (reminder.calendar != null) reminder.calendar.validate();
+                if (reminder.origin != null) {
+                    var ref = field(reminder.origin.reference);
+                    require(ref.type == Kind.REFERENCE && ref.required && !id.equals(ref.target)
+                                    && reminder.origin.state != null && app.module(ref.target).states.contains(reminder.origin.state),
+                            "待办来源须为指向其他模块的必填关联，并选择有效来源状态");
+                }
             }
             if (claim != null) {
                 require(scope != Scope.OWN && ledger == null && actions.stream().noneMatch(a -> a.approval != null)

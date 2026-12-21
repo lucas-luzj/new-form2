@@ -124,11 +124,42 @@ class PlatformTest {
                 verifyDecisions(store, runtime, admin, worker);
                 verifyConversion(store, runtime, admin, worker);
                 verifyDimensionsAndDeadlines(store, runtime, admin, worker, other);
+                verifyLinkedReminders(store, runtime, admin, worker);
                 verifyReports(store, runtime, admin, worker, other);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
             }
         }
+    }
+
+    private void verifyLinkedReminders(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
+        var visit = new Module("visit", "拜访", List.of(new Field("topic", "主题", Kind.TEXT, true, List.of(), null)),
+                List.of("有效", "已作废"), List.of(new Action("作废", "有效", "已作废", "*", null),
+                new Action("恢复", "已作废", "有效", "*", null)), "*", "*", Scope.DEPARTMENT);
+        var fields = List.of(new Field("visit", "来源", Kind.REFERENCE, true, List.of(), "visit"),
+                new Field("day", "约定日期", Kind.DATE, true, List.of(), null));
+        var source = new Origin("visit", "有效");
+        java.util.function.Function<Reminder, Definition> rules = reminder -> new Definition(1, "承诺跟踪", List.of(visit,
+                new Module("promise", "承诺", fields, List.of("待办"), List.of(), "*", "*", Scope.OWN, null, reminder, null)));
+        assertThatThrownBy(() -> rules.apply(new Reminder("day", "待办", null, new Origin("visit", "不存在"))).validate())
+                .hasMessageContaining("待办来源");
+        var id = store.save(admin, new Save(null, 0, rules.apply(new Reminder("day", "待办", null, source))), true).id();
+        var parent = runtime.execute(worker, id, "visit", create(Map.of("topic", "演示")));
+        var promise = runtime.execute(worker, id, "promise", create(Map.of("visit", parent.id().toString(), "day", "2027-03-05")));
+        runtime.execute(worker, id, "promise", new Command(UUID.randomUUID(), 1, Operation.UPDATE, promise.id(), 1,
+                Map.of("day", "2027-03-09"), null));
+        var due = LocalDate.of(2027, 3, 9);
+        assertThat(runtime.inbox(worker)).filteredOn(t -> t.app().equals(id)).extracting(Records.Todo::due).containsExactly(due);
+        var switched = new Platform.User(worker.id(), worker.login(), "二部", worker.role(), false);
+        assertThat(runtime.inbox(switched)).noneMatch(t -> t.app().equals(id));
+        var canceled = runtime.execute(worker, id, "visit", act(parent, "作废", null));
+        assertThat(runtime.inbox(worker)).noneMatch(t -> t.app().equals(id));
+        runtime.execute(worker, id, "visit", act(canceled, "恢复", null));
+        var calendar = new WorkCalendar(2027, 2027, Set.of(1,2,3,4,5), Set.of(), Set.of(), 1);
+        store.save(admin, new Save(id, 1, rules.apply(new Reminder("day", "待办", calendar, source))), true);
+        assertThat(runtime.inbox(worker)).filteredOn(t -> t.app().equals(id)).extracting(Records.Todo::due).containsExactly(due.plusDays(1));
+        assertThat(runtime.history(worker, id, "promise", 2, promise.id())).extracting(Records.Event::due)
+                .containsExactly(LocalDate.of(2027, 3, 5), due);
     }
 
     private void verifyReports(Platform store, Records runtime, Platform.User admin, Platform.User worker, Platform.User other) {
@@ -409,6 +440,7 @@ class PlatformTest {
         assertThat(posted.allocation().reversible()).isNull();
         assertThat(remaining(runtime, worker, id, "due", invoice)).isEqualTo("80");
         assertThat(remaining(runtime, worker, id, "paid", payment)).isEqualTo("0");
+        assertThat(runtime.list(worker, id, "paid", 1).getFirst().allocation().progress()).isEqualTo("全部分配");
         var duplicate = runtime.execute(worker, id, "link", allocate(another, payment, "1"));
         assertThatThrownBy(() -> runtime.execute(worker, id, "link", act(duplicate, "确认", null))).hasMessageContaining("到账剩余");
         assertThat(runtime.history(worker, id, "link", 1, duplicate.id())).hasSize(1);
@@ -425,6 +457,7 @@ class PlatformTest {
         assertThat(runtime.history(admin, id, "link", 1, link.id()).getLast().entry().reverses()).isEqualTo(posted.revision());
         assertThat(remaining(runtime, worker, id, "due", invoice)).isEqualTo("180");
         assertThat(remaining(runtime, worker, id, "paid", payment)).isEqualTo("100");
+        assertThat(runtime.list(worker, id, "paid", 1).getFirst().allocation().progress()).isEqualTo("未分配");
         assertThatThrownBy(() -> runtime.execute(admin, id, "link", new Command(UUID.randomUUID(), 1, Operation.REVERSE,
                 link.id(), restored.revision(), Map.of(), null, Map.of(), null, posted.revision()))).hasMessageContaining("冲销");
         var second = runtime.execute(worker, id, "link", allocate(invoice, payment, "99.999999"));

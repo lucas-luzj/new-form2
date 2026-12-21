@@ -223,7 +223,7 @@ async function showHistory(row: Row) {
     <p v-if="error && !form?.open && !transfer?.open" class="error" role="alert">{{ error }}</p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th v-for="f in mod.fields" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th v-for="f in mod.fields" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th v-if="allocationUnit">分配进度</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
           <td v-for="f in mod.fields" :key="f.id" :data-label="f.label">
             <details v-if="f.type==='DETAIL' && row.details[f.id].length">
@@ -242,6 +242,7 @@ async function showHistory(row: Row) {
             <div v-for="(account,n) in mod.ledger.accounts" :key="account">{{ account }}{{ n ? '' : '（共享）' }}：{{ row.position.balances[account] }}</div>
           </td>
           <td v-if="allocationUnit" :data-label="`待分配（${allocationUnit}）`">{{ row.allocation?.remaining }}</td>
+          <td v-if="allocationUnit" data-label="分配进度">{{ row.allocation?.progress }} · 已分配 {{ row.allocation?.allocated }} {{ allocationUnit }}</td>
           <td data-label="状态"><span class="badge">{{ row.state }}</span>
             <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}</p>
             <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}` : '共享池' }}</p>
@@ -330,6 +331,7 @@ async function showHistory(row: Row) {
   </dialog>
   <dialog ref="timeline"><h2>操作历史</h2>
     <p v-for="(event,i) in history" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
+      <span v-if="event.due">当时的截止日：{{ event.due }}<br></span>
       <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
       {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}</p>
     <button @click="timeline?.close()">关闭</button>

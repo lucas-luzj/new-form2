@@ -204,7 +204,10 @@ class Platform {
             module.compute(values);
             var reminder = module.reminder();
             if (reminder != null && reminder.state().equals(trial.state) && values.containsKey(reminder.date())) {
-                lines.add("待办截止：" + reminder.due(java.time.LocalDate.parse(values.get(reminder.date()))));
+                var origin = reminder.origin();
+                var condition = origin == null ? "" : "（仅当关联「" + module.field(origin.reference()).label()
+                        + "」可见且处于「" + origin.state() + "」）";
+                lines.add("待办截止：" + reminder.due(java.time.LocalDate.parse(values.get(reminder.date()))) + condition);
             }
             for (var field : module.fields()) {
                 if ((field.formula() != null || field.decision() != null) && values.containsKey(field.id()))

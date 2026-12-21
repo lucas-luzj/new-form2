@@ -45,7 +45,7 @@ class Records {
     record Row(UUID id, int revision, String state, Map<String, String> values, List<String> actions,
                Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
                Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files) {}
-    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry) {}
+    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry, LocalDate due) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
     record Suggestion(int release, UUID record, int revision, String action) {}
     record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
@@ -194,6 +194,13 @@ class Records {
                             : field(name("f_" + reminder.date()), LocalDate.class);
                     var due = reminder == null ? falseCondition()
                             : OWNER.eq(user.id()).and(STATE.eq(reminder.state())).and(date.isNotNull());
+                    if (reminder != null && reminder.origin() != null) {
+                        var source = reminder.origin();
+                        var target = definition.module(m.field(source.reference()).target());
+                        var ref = field(name("f_" + source.reference()), UUID.class);
+                        due = due.and(ref.in(select(ID).from(tableFor(app, target))
+                                .where(scope(user, target).and(STATE.eq(source.state())))));
+                    }
                     var title = m.fields().stream().filter(f -> f.type() == Definition.Kind.TEXT)
                             .findFirst().map(f -> field(name("f_" + f.id()), String.class)).orElse(inline(m.name()));
                     var rows = tx.select(ID, title, date, due).from(tableFor(app, m))
@@ -291,22 +298,43 @@ class Records {
             if (!tx.fetchExists(tableFor(app, module), scope(user, module).and(ID.eq(id)))) {
                 throw new ResponseStatusException(NOT_FOUND, "记录不存在或不可见");
             }
+            var reminders = new LinkedHashMap<Integer, Definition.Reminder>();
+            if (module.reminder() != null) {
+                for (var r : tx.fetch("""
+                        select version,definition from nf_release where app_id=? and version in
+                        (select release from nf_history where app_id=? and module_id=? and record_id=?)
+                        """, app, app, key, id)) {
+                    int version = r.get(0, int.class);
+                    var original = platform.mapper.readValue(r.get(1).toString(), Definition.class);
+                    var previous = original.module(key).project(user, original);
+                    if (previous.readable(user) && previous.reminder() != null
+                            && module.reminder().date().equals(previous.reminder().date())) reminders.put(version, previous.reminder());
+                }
+            }
             return tx.fetch("""
                     select u.login, h.operation, h.revision, h.release, h.occurred_at::text,
                            coalesce(p.source,case when a.reverses is null then a.supply_id else a.demand_id end::text) as source,
                            coalesce(p.destination,case when a.reverses is null then a.demand_id else a.supply_id end::text) as destination,
-                           coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses,p.line
+                           coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses,p.line,
+                           h.result->'values'->>?::text as original_date,h.result->>'state' as original_state
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
                     left join nf_allocation a using (app_id,module_id,record_id,revision)
                     where h.app_id=? and h.module_id=? and h.record_id=?
                     union all
                     select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
-                           revision,release,occurred_at::text,null,null,null,null,null
+                           revision,release,occurred_at::text,null,null,null,null,null,null,null
                     from nf_auto_release join nf_user u on former_holder=u.id
                     where app_id=? and module_id=? and record_id=? order by revision,line
-                    """, app, key, id, app, key, id).map(r -> new Event(r.get(0, String.class), r.get(1, String.class),
-                    r.get(2, int.class), r.get(3, int.class), r.get(4, String.class), LedgerBook.entry(r)));
+                    """, module.reminder() == null ? null : module.reminder().date(), app, key, id, app, key, id).map(r -> {
+                int version = r.get(3, int.class);
+                var reminder = reminders.get(version);
+                var date = r.get("original_date", String.class);
+                var due = reminder != null && date != null && reminder.state().equals(r.get("original_state"))
+                        ? reminder.due(LocalDate.parse(date)) : null;
+                return new Event(r.get(0, String.class), r.get(1, String.class), r.get(2, int.class), version,
+                        r.get(4, String.class), LedgerBook.entry(r), due);
+            });
         });
     }
 

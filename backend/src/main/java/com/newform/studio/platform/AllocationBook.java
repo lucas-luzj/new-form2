@@ -15,7 +15,7 @@ import static com.newform.studio.platform.Definition.require;
 import static org.jooq.impl.DSL.*;
 
 final class AllocationBook {
-    record Status(String unit, String remaining, Integer reversible) {}
+    record Status(String unit, String remaining, Integer reversible, String allocated, String progress) {}
 
     private record Endpoint(Module voucher, Side side, String column) {
         String moduleId() {
@@ -110,7 +110,7 @@ final class AllocationBook {
         if (module.allocation() != null) {
             for (var row : rows) {
                 boolean posted = !row.state().equals(module.states().getFirst());
-                result.put(row.id(), new Status(module.allocation().unit(), null, admin && posted ? row.revision() : null));
+                result.put(row.id(), new Status(module.allocation().unit(), null, admin && posted ? row.revision() : null, null, null));
             }
             return result;
         }
@@ -119,8 +119,10 @@ final class AllocationBook {
         var used = endpoint.used(tx, app, rows.stream().map(Records.Row::id).toList());
         for (var row : rows) {
             var total = new BigDecimal(row.values().get(endpoint.side().total()));
-            var remaining = total.subtract(used.getOrDefault(row.id(), BigDecimal.ZERO));
-            result.put(row.id(), new Status(endpoint.voucher().allocation().unit(), decimal(remaining), null));
+            var allocated = used.getOrDefault(row.id(), BigDecimal.ZERO);
+            var remaining = total.subtract(allocated);
+            String progress = allocated.signum() == 0 ? "未分配" : remaining.signum() == 0 ? "全部分配" : "部分分配";
+            result.put(row.id(), new Status(endpoint.voucher().allocation().unit(), decimal(remaining), null, decimal(allocated), progress));
         }
         return result;
     }

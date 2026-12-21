@@ -39,7 +39,7 @@ export interface Module {
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
   allocation?: Allocation | null
-  reminder?: { date: string; state: string; calendar?: WorkCalendar | null } | null
+  reminder?: { date: string; state: string; calendar?: WorkCalendar | null; origin?: { reference: string; state: string } | null } | null
   claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
 }
 export interface Definition {
@@ -67,13 +67,14 @@ export type Details = Record<string, Record<string, string>[]>
 export interface Row {
   id: string; revision: number; state: string; values: Record<string, string>; actions: string[]; details: Details
   position: { balances: Record<string, string>; reversible: number | null } | null
-  allocation: { unit: string; remaining: string | null; reversible: number | null } | null
+  allocation: { unit: string; remaining: string | null; reversible: number | null; allocated: string | null; progress: string | null } | null
   files: Record<string, { id: string; name: string; size: number }[]>
   pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean; partial: boolean; agreed: string | null } | null
   holder: { login: string; mine: boolean; since: string } | null
 }
 export interface HistoryItem {
   login: string; operation: string; revision: number; release: number; time: string
+  due: string | null
   entry: { source: string; destination: string; amount: string; reverses: number | null } | null
 }
 
