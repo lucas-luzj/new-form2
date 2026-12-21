@@ -130,7 +130,7 @@ final class Scenarios {
                             var module = definition.module(step.module);
                             var cmd = step.command;
                             var request = new Command(UUID.randomUUID(), 1, cmd.operation(), ids.get(cmd.id()), cmd.revision(),
-                                    remap(module, cmd.values(), ids), cmd.action(), cmd.details(), cmd.amount(), cmd.reverses());
+                                    remap(module, cmd.values(), ids), cmd.action(), cmd.details(), cmd.amount(), cmd.reverses(), cmd.channel());
                             var actual = runtime.execute(users.get(step.login), session.app().id(), step.module, request);
                             var expected = step.expected;
                             ids.put(expected.id(), actual.id());

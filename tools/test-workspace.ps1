@@ -40,6 +40,17 @@ try {
             Stop-Process -Id $service.Id
             $service.WaitForExit()
         }
+        $registry = & "$bin\psql.exe" @pgArgs -At -c "select to_regclass('$schema.nf_rehearsal') is not null"
+        if ($LASTEXITCODE) { throw 'Could not inspect the test rehearsal registry.' }
+        if ($registry -eq 't') {
+            $spaces = & "$bin\psql.exe" @pgArgs -At -c "select 'sim_' || replace(id::text,'-','') from $schema.nf_rehearsal"
+            if ($LASTEXITCODE) { throw 'Could not list test rehearsals.' }
+            foreach ($space in $spaces) {
+                if ($space -notmatch '^sim_[0-9a-f]{32}$') { throw 'Invalid test rehearsal schema.' }
+                & "$bin\psql.exe" @pgArgs -c "drop schema if exists $space cascade"
+                if ($LASTEXITCODE) { throw 'Could not clean up a test rehearsal.' }
+            }
+        }
         & "$bin\psql.exe" @pgArgs -c "drop schema $schema cascade"
         if ($LASTEXITCODE) { throw 'Could not clean up the test schema.' }
     }

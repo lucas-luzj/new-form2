@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, onMounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
 import Reports from './Reports.vue'
 import Assistant from './Assistant.vue'
+import ListPreferences from './ListPreferences.vue'
+import ScanDesk from './ScanDesk.vue'
 import type { Metric, ReportGroup } from './platform'
 import { api, can, condition, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
@@ -11,6 +13,21 @@ const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?
 defineEmits<{ close: [] }>()
 const modules = props.app.definition.modules
 const mod = ref(modules.find(m=>m.id===props.focus?.module) ?? modules[0])
+const viewport = window.matchMedia('(max-width: 570px)')
+const mobile = ref(viewport.matches)
+function resize() { mobile.value = viewport.matches }
+onMounted(() => viewport.addEventListener('change', resize))
+onUnmounted(() => viewport.removeEventListener('change', resize))
+const channels = { DESKTOP: '电脑列表', CARD: '手机卡片', SCAN: '扫码工作台' }
+const scanning = ref(false)
+const scanned = ref('')
+const scanFields = computed(() => mod.value.fields.filter(f => ['TEXT','NUMBER','CHOICE'].includes(f.type)))
+const layoutKey = computed(() => props.sandbox ? null :
+  `newform:columns:${props.user.id}:${props.app.id}:${mod.value.id}:${mobile.value ? 'card' : 'desktop'}`)
+const columns = ref(mod.value.fields)
+const shown = computed(() => scanning.value ? mod.value.fields : columns.value)
+watch(mod, () => { scanning.value = false })
+watch(scanning, () => { scanned.value = '' })
 const focused = ref(props.focus?.record)
 const rows = ref<Row[]>([])
 const related = ref<Record<string, Row[]>>({})
@@ -58,7 +75,7 @@ const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields
 const prefix = props.sandbox ? `rehearsals/${props.sandbox}/${props.user.id}/` : ''
 const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
-const visible = computed(() => rows.value.filter(row =>
+const visible = computed(() => rows.value.filter(row => scanning.value ? row.id===scanned.value :
   matchesGroup(row) && (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned) && (!status.value || row.state === status.value) && mod.value.fields.some(f =>
     display(f, row).toLowerCase().includes(search.value.trim().toLowerCase()))))
 
@@ -154,6 +171,7 @@ async function execute(row?: Row, action?: string, special?: keyof typeof operat
   try {
     const command = {
       release: props.app.active, operation: special ?? (action ? 'ACTION' : row ? 'UPDATE' : 'CREATE'),
+      channel: scanning.value ? 'SCAN' : mobile.value ? 'CARD' : 'DESKTOP',
       action: action ?? null, values: label ? {} : values.value, id: row?.id ?? null, revision: row?.revision ?? 0,
       details: label ? {} : details.value, amount, reverses: special === 'REVERSE' ? row?.position?.reversible ?? row?.allocation?.reversible : undefined,
     }
@@ -204,24 +222,27 @@ async function showHistory(row: Row) {
     <div><button class="link" @click="$emit('close')"><Back />{{ sandbox ? '返回设计' : '应用中心' }}</button>
       <h1>{{ app.definition.name }} <span class="badge">{{ sandbox ? '彩排中' : `运行中 · v${app.active}` }}</span></h1>
     </div>
-    <button v-if="canCreate" class="primary" :disabled="busy" @click="edit()"><Plus />新建{{ mod.name }}</button>
+    <button v-if="canCreate && !scanning" class="primary" :disabled="busy" @click="edit()"><Plus />新建{{ mod.name }}</button>
   </div>
   <fieldset :disabled="busy" class="card runtime">
     <div class="tabs">
       <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; search=''; status=''; assigned=false; focused=undefined; drill=undefined; refresh()">{{ m.name }}</button>
-      <Reports :app="app" :prefix="prefix" @drill="openSource" />
-      <Assistant :key="mod.id" :module="mod" :rows="rows" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
+      <button v-if="scanFields.length" :aria-pressed="scanning" @click="scanning=!scanning">{{ scanning ? '退出扫码' : '扫码工作台' }}</button>
+      <Reports v-if="!scanning" :app="app" :prefix="prefix" @drill="openSource" />
+      <Assistant v-if="!scanning" :key="mod.id" :module="mod" :rows="rows" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
         @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event" />
     </div>
-    <p v-if="drill" class="notice">报表来源：{{ drill.metric.name }} · {{ drill.group.month }} {{ drill.group.key }} {{ drill.metric.state }}
+    <ScanDesk v-if="scanning" v-model="scanned" :fields="scanFields" :rows="rows" :busy="busy" />
+    <p v-if="drill && !scanning" class="notice">报表来源：{{ drill.metric.name }} · {{ drill.group.month }} {{ drill.group.key }} {{ drill.metric.state }}
       <button class="link" @click="drill=undefined">清除报表筛选</button>
     </p>
-    <div class="filters">
+    <div v-show="!scanning" class="filters">
       <input v-model="search" placeholder="搜索记录" aria-label="搜索记录">
       <select v-model="status" aria-label="筛选状态">
         <option value="">全部状态</option><option v-for="s in mod.states" :key="s">{{ s }}</option>
       </select>
       <button @click="refresh"><Refresh />刷新</button>
+      <ListPreferences :fields="mod.fields" :mobile="mobile" :storage-key="layoutKey" @change="columns=$event" />
       <button v-if="focused" @click="focused=undefined">显示全部记录</button>
       <button v-if="assigned || rows.some(r=>r.pending)" :aria-pressed="assigned" @click="assigned=!assigned">待我审批 · {{ rows.filter(r=>r.pending?.assigned).length }}</button>
       <RecordTools :key="mod.id" :module="mod" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"
@@ -229,11 +250,11 @@ async function showHistory(row: Row) {
       <small>{{ visible.length }} 条记录</small>
     </div>
     <p v-if="error && !form?.open && !transfer?.open" class="error" role="alert">{{ error }}</p>
-    <div class="table-wrap">
+    <div v-if="!scanning || scanned" class="table-wrap">
       <table>
-        <thead><tr><th v-for="f in mod.fields" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th v-if="allocationUnit">分配进度</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th v-for="f in shown" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th v-if="allocationUnit">分配进度</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
-          <td v-for="f in mod.fields" :key="f.id" :data-label="f.label">
+          <td v-for="f in shown" :key="f.id" :data-label="f.label">
             <details v-if="f.type==='DETAIL' && row.details[f.id].length">
               <summary>{{ display(f,row) }}</summary>
               <p v-for="(line,n) in row.details[f.id]" :key="n">{{ f.columns.map(c=>`${c.label}：${line[c.id] || '—'}`).join(' · ') }}</p>
@@ -283,7 +304,7 @@ async function showHistory(row: Row) {
         </tr></tbody>
       </table>
     </div>
-    <div v-if="!visible.length && !error" class="empty">{{ busy ? '正在加载…' : search || status ? '没有匹配的记录' : '暂无记录' }}</div>
+    <div v-if="!scanning && !visible.length && !error" class="empty">{{ busy ? '正在加载…' : search || status ? '没有匹配的记录' : '暂无记录' }}</div>
     <details v-if="mod.actions.length || decisions.length"><summary>查看业务规则</summary>
       <div v-for="f in decisions" :key="f.id">
         <b>{{ f.label }} · {{ f.decision?.hit === 'FIRST' ? '从上到下取首个匹配项' : '只允许命中一行' }}</b>
@@ -358,7 +379,7 @@ async function showHistory(row: Row) {
     <p v-for="(event,i) in history" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
       <span v-if="event.due">当时的截止日：{{ event.due }}<br></span>
       <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
-      {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}</p>
+      {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}{{ event.channel ? ` · ${channels[event.channel]}` : '' }}</p>
     <button @click="timeline?.close()">关闭</button>
   </dialog>
 </template>

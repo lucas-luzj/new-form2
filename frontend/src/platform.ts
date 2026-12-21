@@ -78,6 +78,7 @@ export interface Row {
 export interface HistoryItem {
   login: string; operation: string; revision: number; release: number; time: string
   due: string | null
+  channel: 'DESKTOP' | 'CARD' | 'SCAN' | null
   entry: { source: string; destination: string; amount: string; reverses: number | null } | null
 }
 

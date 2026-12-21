@@ -1,5 +1,6 @@
 package com.newform.studio.platform;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.newform.studio.platform.Definition.Field;
 import com.newform.studio.platform.Definition.Module;
 import com.newform.studio.platform.Platform.User;
@@ -28,11 +29,17 @@ import static org.springframework.http.HttpStatus.*;
 
 class Records {
     enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, CLAIM, RELEASE, OPEN_COUNT, POST_COUNT, CANCEL_COUNT }
+    enum Channel { DESKTOP, CARD, SCAN }
     record Command(UUID requestId, int release, Operation operation, UUID id, int revision,
                    Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
-                   String amount, Integer reverses) {
+                   String amount, Integer reverses, @JsonInclude(JsonInclude.Include.NON_NULL) Channel channel) {
         Command {
             if (details == null) details = Map.of();
+        }
+        Command(UUID requestId, int release, Operation operation, UUID id, int revision,
+                Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
+                String amount, Integer reverses) {
+            this(requestId, release, operation, id, revision, values, action, details, amount, reverses, null);
         }
         Command(UUID requestId, int release, Operation operation, UUID id, int revision, Map<String, String> values, String action) {
             this(requestId, release, operation, id, revision, values, action, Map.of());
@@ -46,7 +53,7 @@ class Records {
                Map<String, List<Map<String, String>>> details, LedgerBook.Position position, Approvals.Pending pending,
                Claims.Holder holder, AllocationBook.Status allocation, Map<String, List<Attachments.FileInfo>> files,
                LedgerBook.Stock stock) {}
-    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry, LocalDate due) {}
+    record Event(String login, String operation, int revision, int release, String time, LedgerBook.Entry entry, LocalDate due, String channel) {}
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
     record Suggestion(int release, UUID record, int revision, String action) {}
     record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
@@ -315,18 +322,20 @@ class Records {
                 }
             }
             return tx.fetch("""
-                    select u.login, h.operation, h.revision, h.release, h.occurred_at::text,
+                    select u.login, h.operation, h.revision, h.release, coalesce(s.occurred_at,h.occurred_at)::text,
                            coalesce(p.source,case when a.reverses is null then a.supply_id else a.demand_id end::text) as source,
                            coalesce(p.destination,case when a.reverses is null then a.demand_id else a.supply_id end::text) as destination,
                            coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses,p.line,
-                           h.result->'values'->>?::text as original_date,h.result->>'state' as original_state
+                           h.result->'values'->>?::text as original_date,h.result->>'state' as original_state,
+                           coalesce(h.payload->>'channel', h.payload->'command'->>'channel') as channel
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
                     left join nf_allocation a using (app_id,module_id,record_id,revision)
+                    left join nf_stocktake s using (app_id,module_id,record_id,revision)
                     where h.app_id=? and h.module_id=? and h.record_id=?
                     union all
                     select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
-                           revision,release,occurred_at::text,null,null,null,null,null,null,null
+                           revision,release,occurred_at::text,null,null,null,null,null,null,null,null
                     from nf_auto_release join nf_user u on former_holder=u.id
                     where app_id=? and module_id=? and record_id=? order by revision,line
                     """, module.reminder() == null ? null : module.reminder().date(), app, key, id, app, key, id).map(r -> {
@@ -336,7 +345,7 @@ class Records {
                 var due = reminder != null && date != null && reminder.state().equals(r.get("original_state"))
                         ? reminder.due(LocalDate.parse(date)) : null;
                 return new Event(r.get(0, String.class), r.get(1, String.class), r.get(2, int.class), version,
-                        r.get(4, String.class), LedgerBook.entry(r), due);
+                        r.get(4, String.class), LedgerBook.entry(r), due, r.get("channel", String.class));
             });
         });
     }
