@@ -78,17 +78,30 @@ pwsh -NoProfile -File .\start.ps1
 
 ## 可选：用文字起草
 
+**接入 DeepSeek**：管理员登录后，打开顶部的 **模型设置**，模型名称默认 `deepseek-flash`，输入 API Key，点 **测试并启用**。后端只向 [DeepSeek 官方接口](https://api-docs.deepseek.com/) 发送一条固定的 JSON 测试请求（可能计费），成功后才切换。可用“测试当前连接”复测，或“恢复启动配置”移除临时配置。网页设置只保存在当前服务进程的内存中，服务重启后失效。
+
+要在启动时启用 DeepSeek，可由本机的密钥管理工具注入 `DEEPSEEK_API_KEY`，或在 PowerShell 7 当前窗口中用掩码输入，避免把密钥写进命令历史：
+
+```powershell
+$env:DEEPSEEK_API_KEY = Read-Host 'DeepSeek API Key' -MaskInput
+try { .\start.ps1 } finally { Remove-Item Env:DEEPSEEK_API_KEY }
+```
+
 管理员可在应用中心用 **AI 起草** 生成基础定义，也可在设计器用 **需求与确认 → 填写原始需求 → AI 推荐业务模式**。例如“仪器库按台借出，归还后直接可用”。对照原文检查建议，自行填写岗位并选择是否允许分批、待检或转购。添加后答复待确认问题，审阅发布时逐项核对结论。无需模型也可手动添加模式、关联问题和引用原文。
 
 仅主动请求生成或推荐时，后端才把输入的需求和固定说明发送到配置的 Chat Completions 接口（须支持 `response_format: json_object`）。仅用虚构材料，密钥不要放入前端或仓库。
 
 | 后端环境变量 | 用途 |
 | --- | --- |
+| `DEEPSEEK_API_KEY` | 平台专用密钥，仅用于 `https://api.deepseek.com/chat/completions`；不提供给旧版借还实验室 |
+| `DEEPSEEK_MODEL` | 可选，默认 `deepseek-flash` |
 | `STUDIO_MODEL_URL` | 完整接口地址，例如 `http://127.0.0.1:11434/v1/chat/completions`；非本机必须 HTTPS |
 | `STUDIO_MODEL_NAME` | 服务提供的模型名 |
 | `STUDIO_MODEL_KEY` | 可选的 Bearer 凭据 |
 
-模型仅能起草受限定义，不能代答问题、授权或发布。请人工核对规则和未决事项。未配置模型时仍可直接设计，不会以示例冒充模型结果。真实模型生成质量尚未验证。旧版[借还参数实验室](http://127.0.0.1:8080/?lab=borrow)是单独的离线预演入口，不写入已发布应用；旧实验接口不具备生产鉴权。
+设置 `STUDIO_MODEL_URL` 时启动配置优先使用整组 `STUDIO_MODEL_*`，不会向自定义地址发送 `DEEPSEEK_API_KEY`。旧版[借还参数实验室](http://127.0.0.1:8080/?lab=borrow)仍使用 `STUDIO_MODEL_*`，旧实验接口不具备生产鉴权。仅给平台配置 DeepSeek 时请使用专用变量或“模型设置”。
+
+模型仅能起草受限定义，不能代答问题、授权或发布。请人工核对规则和未决事项。未配置模型时仍可直接设计，不会以示例冒充模型结果。连接成功不代表真实业务生成质量已经验证。
 
 ## 开发与验收
 

@@ -242,6 +242,30 @@ class WorkspaceController {
         return platform.review(current(session), save);
     }
 
+    @GetMapping("/model-settings")
+    ModelDrafts.Status modelSettings(HttpSession session) {
+        current(session).requireAdmin();
+        return model.status();
+    }
+
+    @PostMapping(value = "/model-settings/deepseek", consumes = APPLICATION_JSON_VALUE)
+    ModelDrafts.Status activateDeepSeek(HttpSession session, @RequestBody ModelDrafts.Settings settings) {
+        current(session).requireAdmin();
+        return model.activate(settings);
+    }
+
+    @PostMapping(value = "/model-settings/test", consumes = APPLICATION_JSON_VALUE)
+    ModelDrafts.Status testModel(HttpSession session) {
+        current(session).requireAdmin();
+        return model.test();
+    }
+
+    @PostMapping(value = "/model-settings/restore", consumes = APPLICATION_JSON_VALUE)
+    ModelDrafts.Status restoreModel(HttpSession session) {
+        current(session).requireAdmin();
+        return model.restore();
+    }
+
     @PostMapping(value = "/pattern-suggestions", consumes = APPLICATION_JSON_VALUE)
     PatternSuggestion suggest(HttpSession session, @RequestBody Prompt prompt) {
         current(session).requireAdmin();

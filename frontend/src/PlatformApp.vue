@@ -6,6 +6,7 @@ import Designer from './Designer.vue'
 import Runtime from './Runtime.vue'
 import Notifications from './Notifications.vue'
 import ReleaseSignoffs from './ReleaseSignoffs.vue'
+import ModelSettings from './ModelSettings.vue'
 import { api, fresh, type Application, type Definition, type Identity, type Todo, type User } from './platform'
 import { templates } from './templates'
 
@@ -161,6 +162,7 @@ function home() {
       <span class="breadcrumb">零代码应用平台</span>
       <div class="actions" v-if="session">
         <template v-if="user">
+          <ModelSettings v-if="user.admin" />
           <button v-if="user.admin" class="link" :disabled="busy" @click="open('users')"><UserIcon />成员管理</button>
           <select v-if="identities.length>1 && !running && !design" aria-label="切换身份" :disabled="busy" :value="identityIndex"
             @change="switchIdentity(Number(($event.target as HTMLSelectElement).value))">
@@ -239,7 +241,7 @@ function home() {
       <form @submit.prevent="submit">
         <h2>{{ mode==='users' ? '成员管理' : mode==='ai' ? '用业务描述起草应用' : session?.setup ? '创建首位管理员' : '登录' }}</h2>
         <template v-if="mode==='ai'">
-          <p>仅将虚构需求发送给已配置的模型。返回内容需核对后单独发布。</p>
+          <p>仅将虚构需求发送给已配置的模型。返回内容需核对后单独发布。可在顶部“模型设置”中接入或测试 DeepSeek。</p>
           <textarea v-model="prompt" required maxlength="4000" placeholder="例如：记录设备资料和维修工单。费用大于零才允许接单……"></textarea>
         </template>
         <template v-else>

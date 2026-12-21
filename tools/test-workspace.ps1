@@ -20,7 +20,8 @@ try {
             $Matches[1]
         }
         $service = Start-Process -FilePath "$jdk\bin\java.exe" -PassThru -NoNewWindow `
-            -ArgumentList '-jar','backend\target\studio-0.1.0-SNAPSHOT.jar','--server.port=18081' `
+            -ArgumentList '-jar','backend\target\studio-0.1.0-SNAPSHOT.jar','--server.port=18081',`
+                '--studio.model.url=','--studio.model.name=','--studio.model.key=','--DEEPSEEK_API_KEY=','--DEEPSEEK_MODEL=' `
             -RedirectStandardOutput '.newform\e2e.log'
         for ($n=0; $n -lt 60; $n++) {
             Start-Sleep -Milliseconds 500
