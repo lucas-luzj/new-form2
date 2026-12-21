@@ -13,7 +13,16 @@ import java.util.function.Function;
 
 public record Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions,
                          List<Report> reports) {
-    public record Decision(String question, String answer) {}
+    public record Decision(String question, String answer, String module, String evidence) {
+        public Decision(String question, String answer) {
+            this(question, answer, null, null);
+        }
+    }
+
+    static void checkEvidence(String source, String evidence) {
+        require(evidence != null && !evidence.isBlank() && evidence.length() <= 300 && source.contains(evidence),
+                "需求依据必须是原始需求中连续的原文，最多 300 字");
+    }
 
     public Definition(int bdl, String name, List<Module> modules) {
         this(bdl, name, modules, "", List.of());
@@ -636,6 +645,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
         unique(modules, Module::id, 1, 24, "模块标识");
         unique(modules, Module::name, 1, 24, "模块名称");
+        for (var d : decisions) {
+            if (d.module != null) module(d.module);
+            if (d.evidence != null) checkEvidence(source, d.evidence);
+        }
         modules.forEach(m -> m.validate(this));
         unique(reports, Report::id, 0, 24, "报表标识");
         unique(reports, Report::name, 0, 24, "报表名称");

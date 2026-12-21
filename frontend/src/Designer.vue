@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type ReleaseReview, type Sandbox, type Version } from './platform'
+import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -38,6 +38,23 @@ function previewColumns(view: Layout['view']) {
   return orderedFields(m.fields, layout.order).filter(f => !layout.hidden.includes(f.id)).map(f => f.label).join('、')
 }
 const openQuestions = computed(() => app.value.definition.decisions?.filter(d=>!d.answer.trim()).length ?? 0)
+const library = ref<InstanceType<typeof PatternLibrary>>()
+async function suggestPattern() {
+  const text = app.value.definition.source
+  if (busy.value || !text?.trim()) return
+  busy.value = true
+  message.value = '正在根据原始需求推荐模式…'
+  try {
+    const suggestion = await api<PatternSuggestion>('pattern-suggestions', { text })
+    if (text !== app.value.definition.source) throw new Error('原始需求已变化，请重新推荐。')
+    if ((app.value.definition.decisions?.length ?? 0) + suggestion.questions.length + 1 > 40) {
+      throw new Error('加入建议后将超过 40 项待确认问题，请先整理已有问题。')
+    }
+    message.value = ''
+    await library.value?.show(suggestion)
+  } catch (e) { message.value = (e as Error).message }
+  finally { busy.value = false }
+}
 async function previewRole() {
   busy.value = true
   previewError.value = ''
@@ -151,15 +168,26 @@ const emptyStart = computed(() => {
   const first = props.initial.definition.modules[0]
   return !app.value.id && app.value.definition.modules.length === 1 && !first.name
     && JSON.stringify(mod.value) === JSON.stringify(first) && !app.value.definition.reports?.length
+    && !app.value.definition.decisions?.some(d => d.module === first.id)
 })
-function insertPattern(modules: Module[]) {
+function insertPattern(modules: Module[], proposal?: PatternSuggestion) {
   const existing = emptyStart.value ? [] : app.value.definition.modules
   app.value.definition.modules = [...existing, ...modules]
   index.value = existing.length
-  tab.value = '字段'
+  if (proposal) {
+    const decisions = app.value.definition.decisions ??= []
+    for (const question of ['所选模式及参数是否符合原始需求？', ...proposal.questions]) {
+      decisions.push({ question, answer: '', module: modules[0].id, evidence: proposal.evidence })
+    }
+  }
+  tab.value = proposal ? '需求与确认' : '字段'
   message.value = `已添加${modules.map(m => `「${m.name}」`).join('、')}。请核对字段、办理规则和岗位后再发布。`
 }
 function removeModule() {
+  if (app.value.definition.decisions?.some(d => d.module === mod.value.id)) {
+    message.value = '此模块仍有关联问题，请先在“需求与确认”中调整适用模块。'
+    return
+  }
   if (!confirm('从草稿移除此模块？已发布的模块不能在新版本中删除。')) return
   app.value.definition.modules.splice(index.value, 1)
   index.value = 0
@@ -299,7 +327,7 @@ async function publishCandidate() {
         {{ m.name || '未命名模块' }} <small>{{ m.fields.length }} 字段</small>
       </button>
       <button class="link" @click="addModule"><Plus />添加模块</button>
-      <PatternLibrary :existing="emptyStart ? [] : app.definition.modules" @insert="insertPattern" />
+      <PatternLibrary ref="library" :existing="emptyStart ? [] : app.definition.modules" @insert="insertPattern" />
     </section>
     <section class="card design-panel">
       <div class="row-line">
@@ -453,8 +481,21 @@ async function publishCandidate() {
       <template v-else-if="tab==='需求与确认'">
         <p>以下内容属于整个应用，保存在草稿和导出定义中。答复不会自动修改业务规则，请同步更新字段与动作。</p>
         <label>原始需求<textarea v-model="app.definition.source" maxlength="4000" rows="5"></textarea></label>
+        <div v-if="signedIn" class="actions">
+          <button :disabled="!app.definition.source?.trim()" @click="suggestPattern">AI 推荐业务模式</button>
+          <small>仅将上方原文发送给已配置的模型，每次建议一个模块。仅使用虚构材料。</small>
+        </div>
         <div class="rule" v-for="(item,n) in app.definition.decisions" :key="n">
           <label>问题 {{ n+1 }}<input v-model="item.question" maxlength="300"></label>
+          <div class="row-line">
+            <label>适用模块<select :value="item.module ?? ''" @change="item.module=($event.target as HTMLSelectElement).value || null">
+              <option value="">整个应用</option>
+              <option v-for="m in app.definition.modules" :key="m.id" :value="m.id">{{ m.name || '未命名模块' }}</option>
+            </select></label>
+            <label>需求依据（可选）<textarea :value="item.evidence" maxlength="300" placeholder="粘贴原始需求中的连续片段"
+              @input="item.evidence=($event.target as HTMLTextAreaElement).value || null"></textarea></label>
+          </div>
+          <p v-if="item.evidence && !app.definition.source?.includes(item.evidence)" class="error">原始需求中找不到这段依据，请重新核对。</p>
           <label>确认结论<textarea v-model="item.answer" maxlength="1000" placeholder="未答复不能发布"></textarea></label>
           <button class="link" @click="app.definition.decisions?.splice(n,1)">移除问题</button>
         </div>

@@ -503,7 +503,28 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await click('应用中心')
   await click('新建应用')
   await page.getByLabel('应用名称').fill('研发协作')
-  for (const [kind, name] of [['CUSTODY', '仪器领用'], ['POOL', '抢单池'], ['APPROVAL', '用印'],
+  await click('需求与确认')
+  const requirement = '仪器库按台借出，归还后直接可用。'
+  await page.getByLabel('原始需求').fill(requirement)
+  await page.route('**/api/platform/pattern-suggestions', async route => {
+    expect(route.request().postDataJSON()).toEqual({ text: requirement })
+    await route.fulfill({ json: { kind: 'CUSTODY', name: '仪器借用', evidence: '仪器库按台借出',
+      resource: '仪器库', unit: '台', supply: null, questions: ['是否允许转购？'] } })
+  }, { times: 1 })
+  await click('AI 推荐业务模式')
+  const suggestion = page.getByRole('dialog')
+  await expect(suggestion.getByLabel('主模块名称')).toHaveValue('仪器借用')
+  await expect(suggestion.getByLabel('办理岗位')).toHaveValue('')
+  await suggestion.getByLabel('办理岗位').fill('研发')
+  await click('添加到草稿')
+  await page.getByLabel('模块名称', { exact: true }).fill('仪器领用')
+  await expect(page.getByLabel('需求依据').first()).toHaveValue('仪器库按台借出')
+  await expect(page.getByLabel('适用模块').first().locator('option:checked')).toHaveText('仪器领用')
+  await click('审阅发布')
+  await expect(page.getByText(/E050/)).toBeVisible()
+  await page.getByLabel('确认结论').first().fill('整批归还后直接回库')
+  await page.getByLabel('确认结论').last().fill('禁止转购')
+  for (const [kind, name] of [['POOL', '抢单池'], ['APPROVAL', '用印'],
     ['RESERVATION', '算力申请'], ['ALLOCATION', '工期匹配']]) {
     await click('从模式添加')
     const library = page.getByRole('dialog')
@@ -514,15 +535,12 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
       await library.getByLabel('必经审批岗位').fill('主管')
       await library.getByLabel('确认本部门所有成员均可查看该模式的记录').check()
     } else await library.getByLabel('办理岗位').fill('研发')
-    if (kind === 'CUSTODY') await library.getByLabel('资源台账名称').fill('仪器库')
     if (kind === 'RESERVATION') await library.getByLabel('额度台账名称').fill('算力池')
     if (kind === 'ALLOCATION') {
       await library.getByLabel('需求台账名称').fill('研发需求')
       await library.getByLabel('供给台账名称').fill('人员排期')
     }
-    if (['CUSTODY', 'RESERVATION', 'ALLOCATION'].includes(kind)) {
-      await library.getByLabel('计量单位').fill(kind === 'CUSTODY' ? '台' : '小时')
-    }
+    if (kind === 'RESERVATION' || kind === 'ALLOCATION') await library.getByLabel('计量单位').fill('小时')
     await click('添加到草稿')
     await expect(page.getByLabel('模块名称', { exact: true })).toHaveValue(name)
   }
@@ -530,6 +548,7 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await expect(page.getByText('草稿已保存')).toBeVisible()
   await click('审阅发布')
   await expect(page.getByRole('dialog').getByText(/绑定业务模式 v1/)).toHaveCount(5)
+  await expect(page.getByRole('dialog')).toContainText('仪器领用 · 是否允许转购？ → 禁止转购（依据：「仪器库按台借出」）')
   await approve()
   await click('仪器库')
   await click('新建仪器库')

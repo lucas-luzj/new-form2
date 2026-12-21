@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { field, moduleOf, patterns, type BusinessPattern, type Module } from './platform'
+import { field, moduleOf, patterns, type BusinessPattern, type Module, type PatternSuggestion } from './platform'
 
 const props = defineProps<{ existing: Module[] }>()
-const emit = defineEmits<{ insert: [modules: Module[]] }>()
+const emit = defineEmits<{ insert: [modules: Module[], proposal?: PatternSuggestion] }>()
+const proposal = ref<PatternSuggestion>()
 const dialog = ref<HTMLDialogElement>()
 const open = ref(false)
 const kind = ref<BusinessPattern['kind']>('APPROVAL')
@@ -39,12 +40,21 @@ function reset() {
   limit.value = 50
   inspection.value = purchase.value = partial.value = approvedScope.value = false
 }
-async function show() {
+async function show(suggestion?: PatternSuggestion) {
   reset()
+  proposal.value = suggestion
+  if (suggestion) {
+    kind.value = suggestion.kind
+    name.value = suggestion.name
+    resource.value = suggestion.resource ?? ''
+    supply.value = suggestion.supply ?? ''
+    unit.value = suggestion.unit ?? ''
+  }
   open.value = true
   await nextTick()
   dialog.value?.showModal()
 }
+defineExpose({ show })
 function insert() {
   if (error.value) return
   const pattern: BusinessPattern = { kind: kind.value, version: 1, inspection: inspection.value, purchase: purchase.value }
@@ -104,19 +114,28 @@ function insert() {
       }
     }
   }
-  emit('insert', modules)
+  emit('insert', modules, proposal.value)
   dialog.value?.close()
 }
 </script>
 
 <template>
-  <button class="link" @click="show">从模式添加</button>
+  <button class="link" @click="show()">从模式添加</button>
   <dialog ref="dialog" class="wide" @close="open=false">
     <form v-if="open" @submit.prevent="insert">
       <h2>业务模式库</h2>
       <p>添加到当前应用草稿。可以改名、扩展字段和调整规则；发布后不可解绑模式。</p>
+      <section v-if="proposal" class="notice">
+        <b>AI 建议：{{ patterns[proposal.kind] }} · {{ proposal.name }}</b>
+        <p>依据：「{{ proposal.evidence }}」</p>
+        <p>请自行填写岗位并核对参数。添加后须在“需求与确认”回答以下问题，才可发布。</p>
+        <ul>
+          <li>所选模式及参数是否符合原始需求？</li>
+          <li v-for="(q,i) in proposal.questions" :key="i">{{ q }}</li>
+        </ul>
+      </section>
       <div class="grid">
-        <label>业务模式<select v-model="kind" @change="reset">
+        <label>业务模式<select v-model="kind" :disabled="!!proposal" @change="reset">
           <option v-for="(label,key) in patterns" :key="key" :value="key">{{ label }} · v1</option>
         </select></label>
         <label>主模块名称<input v-model.trim="name" required maxlength="40" placeholder="例如：用印申请"></label>

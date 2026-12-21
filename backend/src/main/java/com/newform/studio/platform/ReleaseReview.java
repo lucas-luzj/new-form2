@@ -137,7 +137,13 @@ final class ReleaseReview {
         var changes = new ArrayList<String>();
         if (previous != null) {
             if (!previous.name().equals(next.name())) changes.add("应用改名：" + previous.name() + " → " + next.name());
-            if (!previous.source().equals(next.source()) || !previous.decisions().equals(next.decisions())) changes.add("需求原文或确认结论有变化");
+            if (!previous.source().equals(next.source())) changes.add("需求原文有变化");
+            for (var d : previous.decisions()) {
+                if (!next.decisions().contains(d)) changes.add("原确认已移除或修改：" + decision(previous, d));
+            }
+        }
+        for (var d : next.decisions()) {
+            if (previous == null || !previous.decisions().contains(d)) changes.add("确认结论：" + decision(next, d));
         }
         if (!next.reports().equals(previous == null ? List.of() : previous.reports())) changes.add("报表配置变化，现有 " + next.reports().size() + " 张");
         for (var m : next.modules()) {
@@ -193,5 +199,11 @@ final class ReleaseReview {
             }
         }
         return changes;
+    }
+
+    private static String decision(Definition definition, Definition.Decision item) {
+        return (item.module() == null ? "应用" : definition.module(item.module()).name()) + " · "
+                + item.question() + " → " + item.answer()
+                + (item.evidence() == null ? "" : "（依据：「" + item.evidence() + "」）");
     }
 }

@@ -42,6 +42,10 @@ export const patterns = {
   APPROVAL: '逐级审批', RESERVATION: '额度审批', POOL: '共享领取', CUSTODY: '借出归还', ALLOCATION: '跨单分配',
 }
 export interface BusinessPattern { kind: keyof typeof patterns; version: 1; inspection: boolean; purchase: boolean }
+export interface PatternSuggestion {
+  kind: keyof typeof patterns; name: string; evidence: string; questions: string[]
+  resource: string | null; supply: string | null; unit: string | null
+}
 export interface Module {
   id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
@@ -63,9 +67,12 @@ export function defaultColumns(module: Module, view: Layout['view'], role: strin
   const hidden = fields.filter(f => !f.required && layout?.hidden.includes(f.id)).map(f => f.id)
   return { order: fields.map(f => f.id), hidden: hidden.length === fields.length ? [] : hidden }
 }
+export interface Decision {
+  question: string; answer: string; module?: string | null; evidence?: string | null
+}
 export interface Definition {
   bdl: 1; name: string; modules: Module[]
-  source?: string; decisions?: { question: string; answer: string }[]
+  source?: string; decisions?: Decision[]
   reports?: Report[]
 }
 export const measures = { COUNT: '记录数', SUM: '合计', AVG: '平均值', MIN: '最小值', MAX: '最大值', DISTINCT: '去重计数' }

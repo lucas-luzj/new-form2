@@ -213,6 +213,18 @@ class WorkspaceController {
         return platform.review(current(session), save);
     }
 
+    @PostMapping(value = "/pattern-suggestions", consumes = APPLICATION_JSON_VALUE)
+    PatternSuggestion suggest(HttpSession session, @RequestBody Prompt prompt) {
+        current(session).requireAdmin();
+        require(prompt.text != null && !prompt.text.isBlank() && prompt.text.length() <= 4000, "请填写 1 至 4000 字需求");
+        var output = model.propose(PatternSuggestion.PROMPT, prompt.text);
+        try {
+            return PatternSuggestion.read(platform.mapper, output, prompt.text);
+        } catch (JacksonException | IllegalArgumentException e) {
+            throw new ResponseStatusException(BAD_GATEWAY, "模型未返回可核对的模式建议，请检查原文或手动选择模式。");
+        }
+    }
+
     @PostMapping(value = "/propose", consumes = APPLICATION_JSON_VALUE)
     Definition propose(HttpSession session, @RequestBody Prompt prompt) {
         current(session).requireAdmin();

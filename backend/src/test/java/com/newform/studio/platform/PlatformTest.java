@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.sql.DriverManager;
 import java.time.LocalDate;
@@ -38,6 +39,43 @@ class PlatformTest {
 
     private Command create(Map<String, String> input) {
         return new Command(UUID.randomUUID(), 1, Operation.CREATE, null, 0, input, null);
+    }
+
+    @Test
+    void patternSuggestionsAreGroundedAndCannotSpecifyAccessOrAnswers() {
+        var mapper = new JsonMapper();
+        var source = "仪器库按台出借，归还时清点。";
+        var response = mapper.readValue("""
+                {"kind":"CUSTODY","name":"仪器领用","resource":"仪器库","unit":"台",
+                 "evidence":"仪器库按台出借","questions":["允许分批归还吗？"]}
+                """, ObjectNode.class);
+        var suggestion = PatternSuggestion.read(mapper, response, source);
+        assertThat(suggestion.questions()).containsExactly("允许分批归还吗？");
+        for (var field : List.of("role", "readRole", "answer", "actions", "supply", "evidence", "resource", "unit")) {
+            var invalid = response.deepCopy().put(field, "未提供");
+            assertThatThrownBy(() -> PatternSuggestion.read(mapper, invalid, source))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var answered = mapper.readTree("""
+                {"kind":"POOL","name":"仪器","evidence":"仪器库","questions":[{"question":"岗位？","answer":"任何人"}]}
+                """);
+        assertThatThrownBy(() -> PatternSuggestion.read(mapper, answered, source)).hasMessageContaining("待确认项");
+    }
+
+    @Test
+    void evidenceRequiresMatchingSourceAndExistingModuleAndStaysOutOfRuntime() {
+        var draft = repair("维修对象", Kind.TEXT);
+        var linked = new Decision("何时接单？", "费用为正", "job", "费用大于零才接单");
+        var source = "维修工单，费用大于零才接单。";
+        var definition = new Definition(1, draft.name(), draft.modules(), source, List.of(linked));
+        definition.validate();
+        var member = new Platform.User(UUID.randomUUID(), "维修", "一部", "维修员", false);
+        assertThat(definition.project(member).decisions()).isEmpty();
+        assertThat(definition.project(member).source()).isEmpty();
+        assertThatThrownBy(() -> new Definition(1, draft.name(), draft.modules(), "其他说明", List.of(linked)).validate())
+                .hasMessageContaining("需求依据");
+        assertThatThrownBy(() -> new Definition(1, draft.name(), List.of(draft.module("equipment")), source,
+                List.of(linked)).validate()).hasMessageContaining("模块");
     }
 
     @Test
