@@ -98,7 +98,7 @@ test('从空白搭建设备维修，运行并从应用中心重新打开', async
   await page.getByLabel('模型名称').fill('bad name')
   await page.getByLabel('API Key').fill(randomUUID())
   await click('测试并启用')
-  await expect(page.getByText('请填写有效的 DeepSeek 模型名称')).toBeVisible()
+  await expect(page.getByText('请填写有效的模型名称')).toBeVisible()
   await expect(page.getByLabel('API Key')).toHaveValue('')
   await click('关闭')
   await click('预览')

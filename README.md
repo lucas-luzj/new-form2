@@ -36,7 +36,7 @@ spring.datasource.hikari.maximum-pool-size=10
 spring.datasource.hikari.data-source-properties.prepareThreshold=0
 ```
 
-启动时由 Spring Boot 自动配置 Hikari 数据源并运行 Flyway 迁移（V1～V27）。目标必须是专门的空库和具备建表/建 schema 权限的账号：发布应用时会动态创建真实业务表，彩排会创建 `sim_` schema。不要指向其他系统的数据库。也可通过 Spring Boot 标准方式覆盖，例如 `-Dspring.datasource.url=...`、`--spring.datasource.password=...` 或环境变量 `SPRING_DATASOURCE_URL` / `SPRING_DATASOURCE_USERNAME` / `SPRING_DATASOURCE_PASSWORD`。
+启动时由 Spring Boot 自动配置 Hikari 数据源并运行 Flyway 迁移（V1～V29）。目标必须是专门的空库和具备建表/建 schema 权限的账号：发布应用时会动态创建真实业务表，彩排会创建 `sim_` schema。不要指向其他系统的数据库。也可通过 Spring Boot 标准方式覆盖，例如 `-Dspring.datasource.url=...`、`--spring.datasource.password=...` 或环境变量 `SPRING_DATASOURCE_URL` / `SPRING_DATASOURCE_USERNAME` / `SPRING_DATASOURCE_PASSWORD`。
 
 ## 从空白搭建一个应用
 
@@ -123,9 +123,11 @@ spring.datasource.hikari.data-source-properties.prepareThreshold=0
 
 ## 可选：用文字起草
 
-**接入 DeepSeek**：管理员登录后，打开顶部的 **模型设置**，模型名称默认 `deepseek-flash`，输入 API Key，点 **测试并启用**。后端只向 [DeepSeek 官方接口](https://api-docs.deepseek.com/) 发送一条固定的 JSON 测试请求（可能计费），成功后才切换。可用“测试当前连接”复测，或“恢复启动配置”移除临时配置。网页设置只保存在当前服务进程的内存中，服务重启后失效。
+**配置模型**：管理员登录后，打开顶部的 **模型设置**，填写 OpenAI 兼容接口地址（默认 `https://api.deepseek.com/chat/completions`）、模型名称（默认 `deepseek-flash`）和 API Key，点 **测试并启用**。后端只发送一条固定的 JSON 测试请求（可能计费），成功后才保存。配置以明文键值保存在系统设置表 `nf_setting`（`model.endpoint`、`model.name`、`model.api_key`），服务重启后继续生效，修改后立即生效。界面可“测试当前连接”或“恢复默认配置”（清除这三个键并回退到环境变量/默认值）。
 
-要在启动时启用 DeepSeek，可由本机的密钥管理工具注入 `DEEPSEEK_API_KEY`，或在 PowerShell 7 当前窗口中用掩码输入，避免把密钥写进命令历史：
+**统一系统设置**：顶部的 **系统设置** 是通用键值维护页面，读取和维护 `nf_setting` 表的全部 `key`/`value` 项，支持新增、修改、删除，并显示最后修改人和时间。模型配置就是其中的 `model.*` 三个键；API Key 以明文显示，仅管理员可访问。对应接口：`GET /api/platform/settings`、`POST /api/platform/settings`（`{key, value}`）、`POST /api/platform/settings/delete`（`{key}`）。
+
+要在启动时提供默认配置，可由本机的密钥管理工具注入 `DEEPSEEK_API_KEY`，或在 PowerShell 7 当前窗口中用掩码输入，避免把密钥写进命令历史：
 
 ```powershell
 $env:DEEPSEEK_API_KEY = Read-Host 'DeepSeek API Key' -MaskInput
@@ -134,12 +136,12 @@ try { .\start.ps1 } finally { Remove-Item Env:DEEPSEEK_API_KEY }
 
 管理员可在应用中心用 **AI 起草** 生成基础定义，也可在设计器用 **需求与确认 → 填写原始需求 → AI 推荐业务模式**。例如“仪器库按台借出，归还后直接可用”。对照原文检查建议，自行填写岗位并选择是否允许分批、待检或转购。添加后答复待确认问题，审阅发布时逐项核对结论。无需模型也可手动添加模式、关联问题和引用原文。
 
-仅主动请求生成或推荐时，后端才把输入的需求和固定说明发送到配置的 Chat Completions 接口（须支持 `response_format: json_object`）。仅用虚构材料，密钥不要放入前端或仓库。
+仅主动请求生成或推荐时，后端才把输入的需求和固定说明发送到配置的 OpenAI 兼容接口（须支持 `response_format: json_object`）。仅用虚构材料，密钥不要放入前端或仓库。
 
 | 后端环境变量 | 用途 |
 | --- | --- |
-| `DEEPSEEK_API_KEY` | 平台专用密钥，仅用于 `https://api.deepseek.com/chat/completions` |
-| `DEEPSEEK_MODEL` | 可选，默认 `deepseek-flash` |
+| `DEEPSEEK_API_KEY` | 未保存 `model.api_key` 时的启动默认密钥，仅用于 `https://api.deepseek.com/chat/completions` |
+| `DEEPSEEK_MODEL` | 可选，未保存 `model.name` 时的启动默认模型，默认 `deepseek-flash` |
 
 模型仅能起草受限定义，不能代答问题、授权或发布。请人工核对规则和未决事项。未配置模型时仍可直接设计，不会以示例冒充模型结果。连接成功不代表真实业务生成质量已经验证。
 
@@ -159,7 +161,7 @@ pwsh -NoProfile -File .\tools\test-workspace.ps1
 
 ## 本地备份和恢复演练
 
-仅针对 `application.properties` 配置的本机开发库。`pwsh -NoProfile -File .\tools\local-backup.ps1` 将 `public` 下的定义、账号、数据、历史及迁移表写到 `.newform\backups`，不保留临时彩排、助手确认卡和待发布审阅。备份本身没有加密，请限制访问并另存安全副本。仅恢复自己生成且可信的文件：
+仅针对 `application.properties` 配置的本机开发库。`pwsh -NoProfile -File .\tools\local-backup.ps1` 将 `public` 下的定义、账号、数据、历史及迁移表写到 `.newform\backups`，不保留临时彩排、助手确认卡和待发布审阅。系统设置（含明文 `model.api_key`）随库备份。备份本身没有加密，请限制访问并另存安全副本。仅恢复自己生成且可信的文件：
 
 ```powershell
 pwsh -NoProfile -File .\tools\local-backup.ps1 -Restore <上一步生成的文件名，不含目录>

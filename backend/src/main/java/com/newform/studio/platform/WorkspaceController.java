@@ -1,6 +1,7 @@
 package com.newform.studio.platform;
 
 import com.newform.studio.ModelDrafts;
+import com.newform.studio.SettingsStore;
 import com.newform.studio.platform.Platform.Account;
 import com.newform.studio.platform.Platform.User;
 import jakarta.servlet.http.HttpServletRequest;
@@ -45,6 +46,7 @@ class WorkspaceController {
     record Login(String login, String password) {}
     record Prompt(String text) {}
     record Preview(Definition definition, String role) {}
+    record SettingChange(String key, String value) {}
 
     private final Platform platform;
     private final Records records;
@@ -53,6 +55,7 @@ class WorkspaceController {
     private final AppPackages packages;
     private final ReleaseReview reviews;
     private final ModelDrafts model;
+    private final SettingsStore settings;
     private final JsonMapper draftMapper = JsonMapper.builder()
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
 
@@ -64,6 +67,7 @@ class WorkspaceController {
         this.packages = new AppPackages(platform, scenarios);
         this.reviews = new ReleaseReview(platform, scenarios);
         this.model = model;
+        this.settings = SettingsStore.open(dataSource);
     }
 
     private User current(HttpSession session) {
@@ -289,16 +293,42 @@ class WorkspaceController {
         return platform.review(current(session), save);
     }
 
+    @GetMapping("/settings")
+    List<SettingsStore.Entry> settings(HttpSession session) {
+        current(session).requireAdmin();
+        return settings.list();
+    }
+
+    @PostMapping(value = "/settings", consumes = APPLICATION_JSON_VALUE)
+    List<SettingsStore.Entry> saveSetting(HttpSession session, @RequestBody SettingChange change) {
+        var user = current(session);
+        user.requireAdmin();
+        require(change != null && change.key != null && change.key.trim().matches("[a-zA-Z0-9._-]{1,100}"),
+                "设置键只能包含字母、数字、点、下划线和短横线，最多 100 个字符");
+        require(change.value != null && change.value.length() <= 10000, "设置值不能为空，最多 10000 个字符");
+        settings.put(change.key.trim(), change.value, user.id());
+        return settings.list();
+    }
+
+    @PostMapping(value = "/settings/delete", consumes = APPLICATION_JSON_VALUE)
+    List<SettingsStore.Entry> deleteSetting(HttpSession session, @RequestBody SettingChange change) {
+        current(session).requireAdmin();
+        require(change != null && change.key != null && !change.key.isBlank(), "请选择要删除的设置项");
+        settings.delete(change.key.trim());
+        return settings.list();
+    }
+
     @GetMapping("/model-settings")
     ModelDrafts.Status modelSettings(HttpSession session) {
         current(session).requireAdmin();
         return model.status();
     }
 
-    @PostMapping(value = "/model-settings/deepseek", consumes = APPLICATION_JSON_VALUE)
-    ModelDrafts.Status activateDeepSeek(HttpSession session, @RequestBody ModelDrafts.Settings settings) {
-        current(session).requireAdmin();
-        return model.activate(settings);
+    @PostMapping(value = {"/model-settings", "/model-settings/deepseek"}, consumes = APPLICATION_JSON_VALUE)
+    ModelDrafts.Status activateModel(HttpSession session, @RequestBody ModelDrafts.Settings settings) {
+        var user = current(session);
+        user.requireAdmin();
+        return model.activate(user.id(), settings);
     }
 
     @PostMapping(value = "/model-settings/test", consumes = APPLICATION_JSON_VALUE)

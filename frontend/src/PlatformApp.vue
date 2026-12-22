@@ -7,6 +7,7 @@ import Notifications from './Notifications.vue'
 import AccessAudit from './AccessAudit.vue'
 import ReleaseSignoffs from './ReleaseSignoffs.vue'
 import ModelSettings from './ModelSettings.vue'
+import Settings from './Settings.vue'
 import { api, fresh, type Application, type Definition, type Identity, type Todo, type User } from './platform'
 import { templates } from './templates'
 
@@ -190,6 +191,7 @@ function home() {
       <span class="breadcrumb">零代码应用平台</span>
       <div class="actions" v-if="session">
         <template v-if="user">
+          <Settings v-if="user.admin" />
           <ModelSettings v-if="user.admin" />
           <button v-if="user.admin" class="link" :disabled="busy" @click="open('users')"><UserIcon />成员管理</button>
           <select v-if="identities.length>1 && !running && !design" aria-label="切换身份" :disabled="busy" :value="identityIndex"
