@@ -187,7 +187,7 @@ try {
 ```
 
 ```powershell
-# 跨层改动及发布前：沿用上面的测试库环境，先构建前端再打包 JAR
+# 跨层改动及发布前：沿用上面的测试库环境，前端构建仅做类型检查与产物校验，后端单独打包
 npm --prefix frontend run build &&
   mvn -B -ntp -f .\backend\pom.xml clean package &&
   pwsh -NoProfile -File .\tools\test-workspace.ps1 &&
@@ -195,7 +195,7 @@ npm --prefix frontend run build &&
 ```
 
 - 纯规则先跑相应 JUnit；涉及浏览器、权限或发布时补真实交互。检查 `Tests run`、`Skipped` 和失败堆栈，未设置 `SPRING_DATASOURCE_URL` 时数据库测试会跳过。失败只保留首个根因和必要上下文；修完重跑相关命令。不要每次改字都重跑全量。
-- `tools/test-workspace.ps1` 用 18081 和临时 schema，结束清理；不要指向已有服务或用户库。`start.ps1` 默认 8080，不保证空库。会话预览端口不是依赖。不要清空 `.newform`；备份恢复用 `tools/local-backup.ps1`，恢复到新库，不覆盖原库。
+- `tools/test-workspace.ps1` 在 18080 启动后端、18081 启动 Vite 开发服务器并使用临时 schema，结束清理；不要指向已有服务或用户库。`start.ps1` 同时启动 8080 后端和 5173 Vite 开发服务器，不保证空库。会话预览端口不是依赖。不要清空 `.newform`；备份恢复用 `tools/local-backup.ps1`，恢复到新库，不覆盖原库。
 - 当前 AI 可选，默认 `deepseek-flash`。只用本地模拟做回归。独立真实评测须获授权、限定费用、使用虚构材料；密钥通过本机“模型设置”或环境变量注入，不从历史记录提取。不要把运行平台用的模型和编写代码的模型混为一谈。
 - 结束前检查 `git diff --stat`、`git diff --check` 和新增文件；按用户授权提交。不要提交 `.newform`、构建产物、凭据或原始模型日志。回复只报「完成的行为 / 验收证据 / 未解决及下一任务」，不要复述本文件。
 

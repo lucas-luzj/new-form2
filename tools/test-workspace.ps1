@@ -10,6 +10,7 @@ try {
     $env:SPRING_DATASOURCE_URL += "?currentSchema=$schema"
     $env:NEWFORM_E2E = 'isolated'
     $service = $null
+    $web = $null
     try {
         $jdk = if (Test-Path "$env:JAVA_HOME\bin\java.exe") { $env:JAVA_HOME } else {
             $settings = & java -XshowSettings:properties -version 2>&1 | Out-String
@@ -17,7 +18,7 @@ try {
             $Matches[1]
         }
         $service = Start-Process -FilePath "$jdk\bin\java.exe" -PassThru -NoNewWindow `
-            -ArgumentList '-jar','backend\target\studio-0.1.0-SNAPSHOT.jar','--server.port=18081',`
+            -ArgumentList '-jar','backend\target\studio-0.1.0-SNAPSHOT.jar','--server.port=18080',`
                 "--spring.datasource.url=$env:SPRING_DATASOURCE_URL",`
                 '--DEEPSEEK_API_KEY=','--DEEPSEEK_MODEL=' `
             -RedirectStandardOutput '.newform\e2e.log'
@@ -27,6 +28,22 @@ try {
             if (Select-String -Path '.newform\e2e.log' -SimpleMatch 'Started StudioApplication' -Quiet) { break }
         }
         if ($n -eq 60) { throw 'Test service startup timed out.' }
+        $env:VITE_API_TARGET = 'http://127.0.0.1:18080'
+        $web = Start-Process -FilePath 'npm.cmd' -PassThru -NoNewWindow `
+            -ArgumentList '--prefix','frontend','run','dev','--','--port','18081','--bypass-lock' `
+            -RedirectStandardOutput '.newform\e2e-web.log' -RedirectStandardError '.newform\e2e-web.err.log'
+        $webReady = $false
+        for ($n=0; $n -lt 60; $n++) {
+            Start-Sleep -Milliseconds 500
+            if ($web.HasExited) { throw 'Test frontend exited. Check .newform\e2e-web.log.' }
+            try {
+                Invoke-WebRequest 'http://127.0.0.1:18081' -UseBasicParsing -TimeoutSec 1 | Out-Null
+                $webReady = $true
+                break
+            } catch {
+            }
+        }
+        if (!$webReady) { throw 'Test frontend startup timed out.' }
         Push-Location frontend
         try {
             & .\node_modules\.bin\playwright.cmd test workspace.spec.ts --reporter=line --timeout=150000 --output=..\.newform\browser-results
@@ -35,6 +52,10 @@ try {
             Pop-Location
         }
     } finally {
+        if ($web -and !$web.HasExited) {
+            Start-Process -FilePath 'taskkill.exe' -ArgumentList '/PID',$web.Id,'/T','/F' -Wait -WindowStyle Hidden
+            $web.WaitForExit()
+        }
         if ($service -and !$service.HasExited) {
             Stop-Process -Id $service.Id
             $service.WaitForExit()

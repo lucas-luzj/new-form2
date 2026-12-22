@@ -8,13 +8,22 @@
 
 ## 在 Windows 启动
 
-需要 PowerShell 7、JDK 25、Maven 3.9+、Node.js 22.12+、npm 和 PostgreSQL 16+（包含 `psql`、`pg_dump`、`pg_restore` 等命令行工具）。安装在非默认目录时将 `NEWFORM_PG_BIN` 指向 PostgreSQL 的 `bin` 目录。在仓库根目录执行：
+需要 PowerShell 7、JDK 25、Maven 3.9+、Node.js 22.12+、npm 和 PostgreSQL 16+（包含 `psql`、`pg_dump`、`pg_restore` 等命令行工具）。安装在非默认目录时将 `NEWFORM_PG_BIN` 指向 PostgreSQL 的 `bin` 目录。
+
+前端（`frontend/`，Vue 3 + Vite）和后端（`backend/`，Spring Boot）是两个独立项目，开发时分别运行：
 
 ```powershell
-pwsh -NoProfile -File .\start.ps1
+# 终端 1：启动后端 API（127.0.0.1:8080）
+mvn -B -ntp -f .\backend\pom.xml spring-boot:run
+
+# 终端 2：启动前端开发服务器（127.0.0.1:5173，热更新）
+npm --prefix frontend ci   # 首次需要
+npm --prefix frontend run dev
 ```
 
-脚本构建前端、打包并启动服务。打开 <http://127.0.0.1:8080>，先点 **创建管理员** 自设账号和密码。没有预设密码。按 Ctrl+C 停止 Web 服务；数据库独立运行。
+也可以在仓库根目录执行 `pwsh -NoProfile -File .\start.ps1`：脚本在后台启动后端并前台运行 Vite，按 Ctrl+C 同时停止。打开 <http://127.0.0.1:5173>，先点 **创建管理员** 自设账号和密码。没有预设密码。修改 `frontend/src/` 下的页面会立即热更新，不需要重新构建或重启后端。
+
+Vite 将 `/api` 代理到 `http://127.0.0.1:8080`，可用环境变量 `VITE_API_TARGET` 改指向其他后端地址。后端只提供 API，不再打包前端静态文件；需要产物时在 `frontend/` 执行 `npm run build` 生成 `frontend/dist`，由独立静态服务器或反向代理托管。
 
 数据库使用标准 Spring Boot 配置，定义在 `backend/src/main/resources/application.properties`：
 
@@ -144,7 +153,7 @@ mvn -B -ntp -f .\backend\pom.xml clean package
 pwsh -NoProfile -File .\tools\test-workspace.ps1
 ```
 
-首次分开构建需先执行 `npm --prefix frontend ci`，确认 `JAVA_HOME` 指向有效的 JDK。未设置 `SPRING_DATASOURCE_URL` 时跳过真实数据库集成场景。浏览器验收依赖本机 Edge 和刚打包的 JAR，使用端口 18081，在独立临时 schema 中运行并清理。分开开发用 `mvn -f .\backend\pom.xml spring-boot:run` 和 `npm --prefix frontend run dev`，访问 <http://127.0.0.1:5173>。
+首次分开构建需先执行 `npm --prefix frontend ci`，确认 `JAVA_HOME` 指向有效的 JDK。未设置 `SPRING_DATASOURCE_URL` 时跳过真实数据库集成场景。浏览器验收依赖本机 Edge：`tools/test-workspace.ps1` 会在 18080 启动后端、18081 启动 Vite 开发服务器并在独立临时 schema 中运行 Playwright，结束清理。日常开发直接运行 `mvn -f .\backend\pom.xml spring-boot:run` 和 `npm --prefix frontend run dev`，访问 <http://127.0.0.1:5173>。
 
 [平台搭建评测候选集](tools/platform-evaluation.tsv)列出 20 条虚构任务，不会自动调用模型。独立评审人先复核并固定预期，获得模型和费用授权后，只将“虚构需求”列逐条送入指定入口。记录模型、提示版本、首次结构和语义判定、漏问、误问、未经确认的默认值及修复轮数。区分模型原始提问和平台补问；连接失败或格式错误不能算作正确拒绝。
 
