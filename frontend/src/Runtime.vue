@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
 import Reports from './Reports.vue'
@@ -7,7 +7,7 @@ import Assistant from './Assistant.vue'
 import ListPreferences from './ListPreferences.vue'
 import ScanDesk from './ScanDesk.vue'
 import type { Handoff, Metric, ReportGroup } from './platform'
-import { api, can, condition, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
+import { api, can, condition, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Module, type Row, type Todo, type User } from './platform'
 
 interface RowPage { rows: Row[]; total: number; page: number; size: number }
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
@@ -32,8 +32,6 @@ const layoutKey = computed(() => {
 const defaults = computed(() => defaultColumns(mod.value, mobile.value ? 'CARD' : 'DESKTOP', props.user.admin ? '*' : props.user.role))
 const columns = ref(mod.value.fields)
 const shown = computed(() => scanning.value ? mod.value.fields : columns.value)
-watch(mod, () => { scanning.value = false })
-watch(scanning, () => { scanned.value = ''; page.value = 1; refresh() })
 const focused = ref(props.focus?.record)
 const rows = ref<Row[]>([])
 const page = ref(1)
@@ -44,24 +42,33 @@ const descending = ref(false)
 const related = ref<Record<string, Row[]>>({})
 const search = ref('')
 const status = ref('')
-const drill = ref<{ metric: Metric; group: ReportGroup }>()
-function matchesGroup(row: Row) {
-  if (!drill.value) return true
-  const { metric, group } = drill.value
-  return (!metric.state || metric.state===row.state)
-    && (!metric.value || row.values[metric.value]!=null)
-    && (!metric.group || (row.values[metric.group] ?? null)===group.key)
-    && (!metric.date || (row.values[metric.date]?.slice(0,7) ?? null)===group.month)
-}
-function openSource(metric: Metric, group: ReportGroup) {
-  const source = modules.find(m=>m.id===metric.module)
-  if (!source) return
-  mod.value = source
-  drill.value = { metric, group }
+const drill = ref<{ metric: Metric; group: ReportGroup; source: string }>()
+function switchModule(next: Module) {
+  if (mod.value.id !== next.id) sort.value = ''
+  mod.value = next
+  scanning.value = false
+  scanned.value = ''
   search.value = status.value = ''
   assigned.value = false
   focused.value = undefined
   page.value = 1
+}
+function selectModule(next: Module) {
+  switchModule(next)
+  drill.value = undefined
+  refresh()
+}
+function toggleScan() {
+  scanning.value = !scanning.value
+  scanned.value = ''
+  page.value = 1
+  refresh()
+}
+function openSource(metric: Metric, group: ReportGroup, source: string) {
+  const module = modules.find(m=>m.id===metric.module)
+  if (!module) return
+  switchModule(module)
+  drill.value = { metric, group, source }
   refresh()
 }
 const busy = ref(false)
@@ -115,9 +122,9 @@ const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
 function printList() { window.print() }
 const visible = computed(() => rows.value.filter(row => scanning.value ? row.id===scanned.value :
-  matchesGroup(row) && (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned)
-    && (!fullList.value || (!status.value || row.state === status.value) && mod.value.fields.some(f =>
-      display(f, row).toLowerCase().includes(search.value.trim().toLowerCase())))))
+  (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned)
+    && (!fullList.value || (!status.value || row.state === status.value) && (!search.value.trim() || mod.value.fields.some(f =>
+      display(f, row).toLowerCase().includes(search.value.trim().toLowerCase()))))))
 
 function caption(id: string, row: Row) {
   const label = modules.find(m => m.id === id)?.fields.find(f => f.type !== 'REFERENCE')
@@ -138,7 +145,7 @@ async function refresh() {
   related.value = {}
   try {
     if (fullList.value) {
-      rows.value = await load(mod.value.id)
+      rows.value = drill.value && !scanning.value ? await api<Row[]>(drill.value.source) : await load(mod.value.id)
       total.value = rows.value.length
     } else {
       const query = new URLSearchParams({
@@ -293,10 +300,10 @@ async function showHistory(row: Row) {
   </div>
   <fieldset :disabled="busy" class="card runtime">
     <div class="tabs">
-      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; page=1; search=''; status=''; assigned=false; focused=undefined; drill=undefined; refresh()">{{ m.name }}</button>
-      <button v-if="scanFields.length" :aria-pressed="scanning" @click="scanning=!scanning">{{ scanning ? '退出扫码' : '扫码工作台' }}</button>
+      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="selectModule(m)">{{ m.name }}</button>
+      <button v-if="scanFields.length" :aria-pressed="scanning" @click="toggleScan">{{ scanning ? '退出扫码' : '扫码工作台' }}</button>
       <Reports v-if="!scanning" :app="app" :prefix="prefix" @drill="openSource" />
-      <Assistant v-if="!scanning" :key="mod.id" :module="mod" :rows="rows" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
+      <Assistant v-if="!scanning" :key="mod.id" :module="mod" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
         @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event; page=1; refresh()" />
     </div>
     <ScanDesk v-if="scanning" v-model="scanned" :fields="scanFields" :rows="rows" :busy="busy" />
@@ -308,11 +315,11 @@ async function showHistory(row: Row) {
       <select v-model="status" aria-label="筛选状态" @change="page=1; refresh()">
         <option value="">全部状态</option><option v-for="s in mod.states" :key="s">{{ s }}</option>
       </select>
-      <select v-model="sort" aria-label="排序字段" @change="page=1; refresh()">
+      <select v-model="sort" :disabled="fullList" aria-label="排序字段" @change="page=1; refresh()">
         <option value="">按记录</option><option value="revision">按修订</option>
         <option v-for="f in mod.fields.filter(f=>f.type!=='FILE' && (f.type!=='DETAIL' || f.total))" :key="f.id" :value="f.id">{{ f.label }}</option>
       </select>
-      <button class="link" @click="descending=!descending; page=1; refresh()">{{ descending ? '降序' : '升序' }}</button>
+      <button class="link" :disabled="fullList" @click="descending=!descending; page=1; refresh()">{{ descending ? '降序' : '升序' }}</button>
       <button class="link" @click="printList">打印</button>
       <button @click="refresh"><Refresh />刷新</button>
       <ListPreferences :fields="mod.fields" :mobile="mobile" :storage-key="layoutKey" :defaults="defaults" @change="columns=$event" />

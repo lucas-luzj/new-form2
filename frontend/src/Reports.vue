@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { api, measures, type Application, type Metric, type ReportGroup } from './platform'
 
 const props = defineProps<{ app: Application; prefix: string }>()
-const emit = defineEmits<{ drill: [metric: Metric, group: ReportGroup] }>()
+const emit = defineEmits<{ drill: [metric: Metric, group: ReportGroup, source: string] }>()
 const dialog = ref<HTMLDialogElement>()
 const index = ref(0)
 const report = computed(() => props.app.definition.reports?.[index.value])
@@ -11,17 +11,32 @@ const rows = ref<{ group: ReportGroup; cells: string[] }[]>([])
 const asOf = ref('')
 const error = ref('')
 const busy = ref(false)
+const loadedPoint = ref('')
 async function load() {
   if (!report.value || busy.value) return
   busy.value = true
   error.value = ''
   rows.value = []
   try {
-    const point = asOf.value ? `&asOf=${encodeURIComponent(new Date(asOf.value).toISOString())}` : ''
-    rows.value = await api(`${props.prefix}reports/${props.app.id}/${report.value.id}?release=${props.app.active}${point}`)
+    const query = new URLSearchParams({ release: String(props.app.active) })
+    const point = asOf.value ? new Date(asOf.value).toISOString() : ''
+    if (point) query.set('asOf', point)
+    rows.value = await api(`${props.prefix}reports/${props.app.id}/${report.value.id}?${query}`)
+    loadedPoint.value = point
   } catch (e) {
     error.value = (e as Error).message
   } finally { busy.value = false }
+}
+function openSource(index: number, group: ReportGroup) {
+  const selected = report.value
+  const metric = selected?.metrics[index]
+  if (!selected || !metric?.module) return
+  const query = new URLSearchParams({ release: String(props.app.active), metric: String(index) })
+  if (group.key !== null) query.set('key', group.key)
+  if (group.month !== null) query.set('month', group.month)
+  if (loadedPoint.value) query.set('asOf', loadedPoint.value)
+  emit('drill', metric, group, `${props.prefix}reports/${props.app.id}/${selected.id}/sources?${query}`)
+  dialog.value?.close()
 }
 function describe(m: Metric) {
   const source = props.app.definition.modules.find(s => s.id===m.module)
@@ -59,7 +74,7 @@ function describe(m: Metric) {
           <td v-if="report.dimension">{{ row.group.key ?? '未分组' }}</td>
           <td v-for="(cell,n) in row.cells" :key="n">
             <button v-if="report.metrics[n]?.module && cell!=='无数据'" class="link"
-              @click="emit('drill',report.metrics[n],row.group); dialog?.close()">{{ cell }}</button>
+              @click="openSource(n,row.group)">{{ cell }}</button>
             <template v-else>{{ cell }}</template>
           </td>
         </tr></tbody>

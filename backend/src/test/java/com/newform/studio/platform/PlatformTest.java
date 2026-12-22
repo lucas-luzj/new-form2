@@ -424,11 +424,30 @@ class PlatformTest {
                 update nf_history set occurred_at=?::timestamptz
                 where app_id=? and module_id='sales' and record_id=? and operation='赢单'
                 """, "2027-03-05T10:00:00+08:00", app, extra.id());
-        assertThat(runtime.report(worker, app, "wins", 1,
-                java.time.OffsetDateTime.parse("2027-03-02T00:00:00+08:00"))).containsExactly(
-                new Report.Row(new Report.Group("2027-03", "甲"), List.of("3600")));
+        var cutoff = java.time.OffsetDateTime.parse("2027-03-02T00:00:00+08:00");
+        var group = new Report.Group("2027-03", "甲");
+        assertThat(runtime.report(worker, app, "wins", 1, cutoff)).containsExactly(new Report.Row(group, List.of("3600")));
+        assertThat(runtime.reportSource(worker, app, "wins", 1, 0, group, cutoff))
+                .extracting(Records.Row::id).containsExactly(row.id());
+        assertThat(runtime.reportSource(worker, app, "wins", 1, 0, group, null))
+                .extracting(Records.Row::id).containsExactlyInAnyOrder(row.id(), extra.id());
         assertThat(runtime.list(other, app, "sales", 1)).allSatisfy(r -> assertThat(r.values()).doesNotContainKeys("income", "amount"));
         assertThatThrownBy(() -> runtime.report(other, app, "wins", 1)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> runtime.reportSource(other, app, "wins", 1, 0, group, cutoff))
+                .isInstanceOf(ResponseStatusException.class);
+        var oldSales = new Module("sales", "订单", fields.stream().filter(f -> f.snapshot() == null).toList(),
+                sales.states(), sales.actions(), "*", "*", Scope.ALL);
+        var upgraded = store.save(admin, new Save(null, 0, new Definition(1, "旧业绩归属", List.of(oldSales))), true).id();
+        var oldRow = runtime.execute(worker, upgraded, "sales", create(Map.of("owner", "甲", "day", "2027-03-01", "amount", "3600")));
+        var oldWin = runtime.execute(worker, upgraded, "sales", act(oldRow, "赢单", null));
+        var oldReopened = runtime.execute(worker, upgraded, "sales", act(oldWin, "重新洽谈", null));
+        store.save(admin, new Save(upgraded, 1, definition), true);
+        runtime.execute(worker, upgraded, "sales", new Command(UUID.randomUUID(), 2, Operation.ACTION,
+                oldRow.id(), oldReopened.revision(), Map.of(), "赢单"));
+        store.db.execute("update nf_history set occurred_at=case release when 1 then ?::timestamptz else ?::timestamptz end where app_id=?",
+                "2027-03-01T10:00:00+08:00", "2027-03-05T10:00:00+08:00", upgraded);
+        assertThat(runtime.report(worker, upgraded, "wins", 2, cutoff)).isEmpty();
+        assertThat(runtime.report(worker, upgraded, "wins", 2)).containsExactly(new Report.Row(group, List.of("3600")));
         var mixed = new Report.Metric("混用", "sales", Report.Measure.SUM, "income", "owner", "won", null, "元");
         assertThatThrownBy(() -> mixed.validate(definition, report)).hasMessageContaining("同一动作");
         var invalid = new Module("sales", "订单", List.of(sales.field("amount"), capture("leak", Kind.NUMBER, "amount", "")),
@@ -1232,6 +1251,15 @@ class PlatformTest {
         assertThat(firstPage.rows()).hasSize(50);
         assertThat(runtime.page(worker, capacityApp, "customers", 1, "客户 200", null, 1, 50, "name", false)
                 .rows()).singleElement().extracting(row -> row.values().get("name")).isEqualTo("客户 200");
+        var byRevision = runtime.list(worker, capacityApp, "customers", 1).stream()
+                .sorted(java.util.Comparator.comparingInt(Records.Row::revision)).map(Records.Row::id).toList();
+        for (int page = 1; page <= 2; page++) {
+            assertThat(runtime.page(worker, capacityApp, "customers", 1, null, null, page, 25, "revision", false)
+                   .rows()).extracting(Records.Row::id)
+                   .containsExactlyElementsOf(byRevision.subList((page - 1) * 25, page * 25));
+        }
+        assertThat(runtime.page(worker, capacityApp, "customers", 1, null, null, Integer.MAX_VALUE, 100, null, false)
+                .rows()).isEmpty();
         assertThatThrownBy(() -> runtime.page(worker, capacityApp, "customers", 1, null, "未知", 1, 50, null, false))
                 .hasMessageContaining("状态");
     }

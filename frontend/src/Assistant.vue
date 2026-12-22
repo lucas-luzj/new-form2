@@ -15,7 +15,7 @@ type SpeechAPI = {
 }
 const local = window as Window & { SpeechRecognition?: SpeechAPI; webkitSpeechRecognition?: SpeechAPI }
 const speech = local.SpeechRecognition ?? local.webkitSpeechRecognition
-const props = defineProps<{ module: Module; rows: Row[]; path: string; release: number; user: User; display: (f: Field, row: Row) => string }>()
+const props = defineProps<{ module: Module; path: string; release: number; user: User; display: (f: Field, row: Row) => string }>()
 const emit = defineEmits<{ completed: []; search: [value: string] }>()
 const actions = computed(() => props.module.actions.filter(a=>a.aiExposed))
 const fields = computed(() => props.module.fields.filter(f=>['TEXT','CHOICE','NUMBER','DATE'].includes(f.type)))
@@ -25,13 +25,9 @@ const error = ref('')
 const busy = ref(false)
 const listening = ref(false)
 const selected = ref<string[]>([])
-const match = ref<{ keyword: string; action: Action }>()
+const matchedAction = ref<Action>()
 const proposal = ref<{ id: string; expires: string; records: Row[]; action: Action }>()
-const candidates = computed(() => {
-  const plan = match.value
-  return plan ? props.rows.filter(r => r.actions.includes(plan.action.name)
-    && fields.value.some(f => props.display(f,r)===plan.keyword)) : []
-})
+const candidates = ref<Row[]>([])
 let recognition: Recognition | undefined
 function stop() {
   const running = recognition
@@ -41,7 +37,8 @@ function stop() {
 }
 onBeforeUnmount(stop)
 function reset() {
-  match.value = proposal.value = undefined
+  matchedAction.value = proposal.value = undefined
+  candidates.value = []
   error.value = ''
   selected.value = []
 }
@@ -75,7 +72,7 @@ async function listen() {
     stop()
   }
 }
-function parse() {
+async function parse() {
   reset()
   const text = input.value.trim().replace(/[。.]$/, '')
   if (text.startsWith('查找') && text.slice(2).trim()) {
@@ -95,19 +92,28 @@ function parse() {
     error.value = '无法确定唯一、肯定且已开放的动作。请使用「对记录名称执行动作名」，或直接在列表操作。'
     return
   }
-  match.value = { keyword:parts[1].trim(), action }
-  if (!candidates.value.length) error.value = '未找到完全匹配且允许执行该动作的记录，请核对名称、状态或刷新列表。'
+  const keyword = parts[1].trim()
+  busy.value = true
+  try {
+    const records = await api<Row[]>(`${props.path}?release=${props.release}`)
+    candidates.value = records.filter(r => r.actions.includes(action.name)
+      && fields.value.some(f => props.display(f,r)===keyword))
+    matchedAction.value = action
+    if (!candidates.value.length) error.value = '未找到完全匹配且允许执行该动作的记录，请核对名称、状态或刷新列表。'
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally { busy.value = false }
 }
 async function review() {
   const records = candidates.value.filter(r=>selected.value.includes(r.id))
-  if (!records.length || !match.value || busy.value) return
+  if (!records.length || !matchedAction.value || busy.value) return
   error.value = ''
   busy.value = true
   try {
     proposal.value = await api(`${props.path}/proposal-batches`, {
       release: props.release,
       records: records.map(record => ({ record: record.id, revision: record.revision })),
-      action: match.value.action.name,
+      action: matchedAction.value.name,
     })
   } catch (e) {
     error.value = (e as Error).message
@@ -138,7 +144,7 @@ async function confirmProposal() {
       <button :disabled="busy" @click="listening ? stop() : listen()">{{ listening ? '停止识别' : '本机语音输入' }}</button>
       <button :disabled="busy || listening || !input.trim()" @click="parse">解析指令</button>
     </div>
-    <template v-if="match && candidates.length">
+    <template v-if="candidates.length">
       <label>选择匹配记录（{{ candidates.length }} 条）
         <select v-model="selected" multiple :size="Math.min(6,candidates.length)" :disabled="busy"
           @change="proposal=undefined; error=''">

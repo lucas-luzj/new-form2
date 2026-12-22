@@ -356,6 +356,22 @@ class Records {
         });
     }
 
+    List<Row> reportSource(User user, UUID app, String id, int release, int metricIndex, Report.Group group,
+                           OffsetDateTime asOf) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var projected = definition.project(user);
+            var report = Report.visibleReport(projected, id);
+            var metric = report.visibleMetric(metricIndex);
+            var module = projected.module(metric.module());
+            var where = report.sourceFilter(user, app, module, metric, asOf).and(Report.groupFilter(metric, group));
+            var rows = tx.select().from(tableFor(app, module)).where(where).orderBy(ID).forShare()
+                    .fetch(row -> projected(module, row));
+            return hydrate(tx, app, definition, module, rows, user);
+        });
+    }
+
     List<Row> list(User user, UUID app, String key, int release) {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
@@ -400,9 +416,11 @@ class Records {
                 }
             }
             int total = tx.fetchCount(table, where);
+            if ((page - 1L) * size >= total) return new Page(List.of(), total, page, size);
+            var direction = descending ? ordering.desc() : ordering.asc();
+            var order = ordering.equals(ID) ? List.of(direction) : List.of(direction, ID.asc());
             var rows = tx.select().from(table).where(where)
-                    .orderBy(descending ? ordering.desc() : ordering.asc())
-                    .limit(size).offset((page - 1) * size).forShare()
+                    .orderBy(order).limit(size).offset((page - 1) * size).forShare()
                     .fetch(row -> projected(module, row));
             return new Page(hydrate(tx, app, definition, module, rows, user), total, page, size);
         });

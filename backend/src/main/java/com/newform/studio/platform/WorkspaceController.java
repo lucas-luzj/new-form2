@@ -420,6 +420,15 @@ class WorkspaceController {
         return withRecords(current(session), path, (runtime, user) -> runtime.report(user, app, id, release, asOf));
     }
 
+    @GetMapping({"/reports/{app}/{id}/sources", "/rehearsals/{sandbox}/{actor}/reports/{app}/{id}/sources"})
+    List<Records.Row> reportSource(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                                   @PathVariable String id, @RequestParam int release, @RequestParam int metric,
+                                   @RequestParam(required = false) String month, @RequestParam(required = false) String key,
+                                   @RequestParam(required = false) java.time.OffsetDateTime asOf) {
+        return withRecords(current(session), path, (runtime, user) ->
+                runtime.reportSource(user, app, id, release, metric, new Report.Group(month, key), asOf));
+    }
+
     @GetMapping({LIVE, SIM})
     List<Records.Row> rows(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
                            @PathVariable String module, @RequestParam int release) {

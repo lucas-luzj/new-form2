@@ -3,6 +3,7 @@ package com.newform.studio.platform;
 import com.newform.studio.platform.Definition.Kind;
 import com.newform.studio.platform.Definition.Module;
 import org.jooq.DSLContext;
+import org.jooq.Condition;
 import org.jooq.GroupField;
 import org.jooq.Record4;
 import org.jooq.Select;
@@ -83,39 +84,72 @@ public record Report(String id, String name, String dimension, boolean monthly, 
     record Group(String month, String key) {}
     record Row(Group group, List<String> cells) {}
 
+    static Report visibleReport(Definition projected, String id) {
+        return projected.reports().stream().filter(r -> r.id.equals(id)).findFirst()
+                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "报表不存在或不可见"));
+    }
+
+    Metric visibleMetric(int index) {
+        if (index < 0 || index >= metrics.size() || metrics.get(index).module == null) {
+            throw new ResponseStatusException(NOT_FOUND, "指标不存在或不可见");
+        }
+        return metrics.get(index);
+    }
+
+    Condition sourceFilter(Platform.User user, UUID app, Module source, Metric metric, OffsetDateTime asOf) {
+        var where = Records.scope(user, source);
+        var captures = Stream.of(metric.value, metric.group, metric.date).filter(java.util.Objects::nonNull)
+                .map(source::field).filter(f -> f.snapshot() != null).toList();
+        if (asOf != null) {
+            require(!captures.isEmpty(), name + "：时点统计仅支持动作快照指标");
+            var capture = captures.getFirst();
+            where = where.and(exists(selectOne().from(table(DSL.name("nf_history")).as("snapshot_history"))
+                    .where(field(DSL.name("snapshot_history", "app_id"), UUID.class).eq(app))
+                    .and(field(DSL.name("snapshot_history", "module_id"), String.class).eq(source.id()))
+                    .and(field(DSL.name("snapshot_history", "record_id"), UUID.class)
+                            .eq(field(DSL.name("id"), UUID.class)))
+                    .and(field(DSL.name("snapshot_history", "operation"), String.class).eq(capture.snapshot().action()))
+                    .and(condition("{0}->>'operation' = 'ACTION'", field(DSL.name("snapshot_history", "payload"))))
+                    .and(condition("""
+                            exists (select 1 from nf_release r
+                              cross join lateral jsonb_array_elements(r.definition->'modules') m
+                              cross join lateral jsonb_array_elements(m->'fields') f
+                              where r.app_id=snapshot_history.app_id and r.version=snapshot_history.release
+                                and m->>'id'=snapshot_history.module_id and f->>'id'={0}
+                                and f->'snapshot'->>'action'=snapshot_history.operation)
+                            """, val(capture.id())))
+                    .and(field(DSL.name("snapshot_history", "occurred_at"), OffsetDateTime.class).le(asOf))));
+        }
+        if (metric.state != null) where = where.and(field(DSL.name("state"), String.class).eq(metric.state));
+        for (var capture : captures) where = where.and(field(DSL.name("f_" + capture.id())).isNotNull());
+        return where;
+    }
+
+    static Condition groupFilter(Metric metric, Group group) {
+        var where = noCondition();
+        if (metric.group != null) where = where.and(field(DSL.name("f_" + metric.group), String.class)
+                .isNotDistinctFrom(group.key));
+        if (metric.date != null) where = where.and(monthField(metric).isNotDistinctFrom(group.month));
+        if (metric.value != null) where = where.and(field(DSL.name("f_" + metric.value)).isNotNull());
+        return where;
+    }
+
+    private static org.jooq.Field<String> monthField(Metric metric) {
+        return field("to_char({0}, 'YYYY-MM')", String.class, field(DSL.name("f_" + metric.date), LocalDate.class));
+    }
+
     static List<Row> run(DSLContext tx, Definition projected, Platform.User user, UUID app, String id,
                          OffsetDateTime asOf) {
-        var report = projected.reports().stream().filter(r -> r.id.equals(id)).findFirst()
-                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "报表不存在或不可见"));
+        var report = visibleReport(projected, id);
         // One statement gives every independently grouped source the same database snapshot.
         Select<Record4<Integer, String, String, BigDecimal>> union = null;
         for (int i = 0; i < report.metrics.size(); i++) {
             var m = report.metrics.get(i);
             if (m.module == null) continue;
             var source = projected.module(m.module);
-            var where = Records.scope(user, source);
-            if (asOf != null) {
-                var captures = Stream.of(m.value, m.group, m.date).filter(java.util.Objects::nonNull)
-                        .map(source::field).map(Field::snapshot).filter(java.util.Objects::nonNull).toList();
-                require(!captures.isEmpty(), report.name + "：时点统计仅支持动作快照指标");
-                var action = captures.getFirst().action();
-                where = where.and(exists(selectOne().from(table(DSL.name("nf_history")).as("snapshot_history"))
-                        .where(field(DSL.name("snapshot_history", "app_id"), UUID.class).eq(app))
-                        .and(field(DSL.name("snapshot_history", "module_id"), String.class).eq(source.id()))
-                        .and(field(DSL.name("snapshot_history", "record_id"), UUID.class)
-                                .eq(field(DSL.name("id"), UUID.class)))
-                        .and(field(DSL.name("snapshot_history", "operation"), String.class).eq(action))
-                        .and(field(DSL.name("snapshot_history", "occurred_at"), OffsetDateTime.class).le(asOf))));
-            }
-            if (m.state != null) where = where.and(field(DSL.name("state"), String.class).eq(m.state));
-            for (var key : new String[]{m.value, m.group, m.date}) {
-                if (key != null && source.field(key).snapshot() != null) {
-                    where = where.and(field(DSL.name("f_" + key)).isNotNull());
-                }
-            }
+            var where = report.sourceFilter(user, app, source, m, asOf);
             var group = m.group == null ? inline((String) null) : field(DSL.name("f_" + m.group), String.class);
-            var month = m.date == null ? inline((String) null) : field("to_char({0}, 'YYYY-MM')", String.class,
-                    field(DSL.name("f_" + m.date), LocalDate.class));
+            var month = m.date == null ? inline((String) null) : monthField(m);
             var keys = new ArrayList<GroupField>();
             if (m.group != null) keys.add(group);
             if (m.date != null) keys.add(month);

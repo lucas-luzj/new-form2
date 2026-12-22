@@ -97,7 +97,7 @@ async function submit() {
   <button :disabled="!rows.length" @click="csv">导出当前页</button>
   <button v-if="canImport" @click="upload?.showModal()">批量新建</button>
   <dialog ref="report">
-    <h2>{{ module.name }} · 当前筛选范围</h2>
+    <h2>{{ module.name }} · 当前显示记录</h2>
     <label v-if="numeric.length">汇总字段<select v-model="measure" aria-label="汇总字段">
       <option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option>
     </select></label>
