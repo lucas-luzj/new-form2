@@ -84,7 +84,12 @@ final class DetailLines {
             data.put(LINE_ID, line);
             boolean filled = false;
             for (Field column : detail.columns()) {
-                var value = column.parse(row.get(column.id()));
+                Object value;
+                try {
+                    value = column.parse(row.get(column.id()));
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException(detail.label() + "第 " + position + " 行：" + e.getMessage(), e);
+                }
                 if (value != null) {
                     filled = true;
                     if (column.id().equals(detail.total())) total = total.add((BigDecimal) value);

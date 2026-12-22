@@ -22,6 +22,7 @@ onUnmounted(() => viewport.removeEventListener('change', resize))
 const channels = { DESKTOP: '电脑列表', CARD: '手机卡片', SCAN: '扫码工作台' }
 const scanning = ref(false)
 const scanned = ref('')
+const scanSession = ref(0)
 const scanFields = computed(() => mod.value.fields.filter(f => ['TEXT','NUMBER','CHOICE'].includes(f.type)))
 const layoutKey = computed(() => {
   if (props.sandbox) return null
@@ -41,6 +42,7 @@ const sort = ref('')
 const descending = ref(false)
 const related = ref<Record<string, Row[]>>({})
 const search = ref('')
+const appliedSearch = ref('')
 const status = ref('')
 const drill = ref<{ metric: Metric; group: ReportGroup; source: string }>()
 function switchModule(next: Module) {
@@ -115,11 +117,16 @@ const regular = computed(() => mod.value.fields.filter(f => !f.snapshot && !['DE
 const decisions = computed(() => mod.value.fields.filter(f => f.decision))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
-const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
-  && (f.id === m.allocation?.demand.reference || f.id === m.allocation?.supply.reference)))?.allocation?.unit)
+const voucher = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
+  && (f.id === m.allocation?.demand.reference || f.id === m.allocation?.supply.reference))))
+const allocationUnit = computed(() => voucher.value?.allocation?.unit)
+const delivered = computed(() => voucher.value?.allocation?.fulfillment)
+const remainingLabel = computed(() => !delivered.value ? '待分配' :
+  voucher.value?.fields.find(f => f.id===voucher.value?.allocation?.supply.reference)?.target===mod.value.id ? '可用库存' : '待交付')
 const prefix = props.sandbox ? `rehearsals/${props.sandbox}/${props.user.id}/` : ''
 const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
+const selectRows = (key: string, ids: string[]) => api<Row[]>(`${path(key)}/selected?release=${props.app.active}`, ids)
 function printList() { window.print() }
 const visible = computed(() => rows.value.filter(row => scanning.value ? row.id===scanned.value :
   (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned)
@@ -138,21 +145,49 @@ function display(f: Field, row: Row) {
   const linked = related.value[f.target]?.find(r => r.id === raw)
   return linked ? caption(f.target, linked) : '关联记录不可见'
 }
+async function resolveLinks(records: Row[]) {
+  const targets = new Set(mod.value.fields.map(f => f.target).filter((id): id is string => !!id))
+  for (const id of targets) {
+    const references = mod.value.fields.filter(f => f.target===id)
+    const known = new Map((related.value[id] ?? []).map(row => [row.id, row]))
+    const ids = [...new Set(records.flatMap(row => references.map(f => row.values[f.id])).filter(key=>key && !known.has(key)))]
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      for (const row of await selectRows(id, ids.slice(offset, offset + 100))) known.set(row.id,row)
+    }
+    related.value[id] = [...known.values()]
+  }
+}
+async function lookup(text: string, field?: string) {
+  busy.value = true
+  try {
+    const found = await api<Row[]>(`${path(mod.value.id)}/lookup?release=${props.app.active}`, { text, field })
+    await resolveLinks(found)
+    return found
+  } finally { busy.value = false }
+}
 async function refresh() {
   busy.value = true
   error.value = ''
   rows.value = []
   related.value = {}
   try {
+    if (scanning.value) {
+      scanned.value = ''
+      scanSession.value++
+      return
+    }
     if (fullList.value) {
-      rows.value = drill.value && !scanning.value ? await api<Row[]>(drill.value.source) : await load(mod.value.id)
+      if (drill.value) rows.value = await api<Row[]>(drill.value.source)
+      else if (focused.value) rows.value = await selectRows(mod.value.id, [focused.value])
+      else rows.value = await load(mod.value.id)
       total.value = rows.value.length
     } else {
       const query = new URLSearchParams({
         release: String(props.app.active), page: String(page.value), size: String(pageSize.value),
         descending: String(descending.value),
       })
-      if (search.value.trim()) query.set('search', search.value.trim())
+      appliedSearch.value = search.value.trim()
+      if (appliedSearch.value) query.set('search', appliedSearch.value)
       if (status.value) query.set('state', status.value)
       if (sort.value) query.set('sort', sort.value)
       const result = await api<RowPage>(`${path(mod.value.id)}/page?${query}`)
@@ -160,10 +195,7 @@ async function refresh() {
       total.value = result.total
       page.value = result.page
     }
-    const targets = new Set(mod.value.fields.map(f => f.target).filter((id): id is string => !!id))
-    for (const id of targets) {
-      if (modules.some(m => m.id === id)) related.value[id] = await load(id)
-    }
+    await resolveLinks(rows.value)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -172,11 +204,36 @@ async function refresh() {
 }
 onMounted(refresh)
 
-function edit(row?: Row) {
+const choices = ref<Record<string, RowPage & { search: string; applied: string }>>({})
+async function loadChoices(id: string, number: number, term = '') {
+  const query = new URLSearchParams({ release: String(props.app.active), page: String(number), size: '50', search: term })
+  const result = await api<RowPage>(`${path(id)}/page?${query}`)
+  const selected = mod.value.fields.filter(f=>f.target===id).map(f=>values.value[f.id])
+  const retained = [...(choices.value[id]?.rows ?? []), ...(related.value[id] ?? [])]
+    .filter(row => selected.includes(row.id))
+  const options = new Map([...retained, ...result.rows].map(row=>[row.id,row]))
+  choices.value[id] = { ...result, rows: [...options.values()], search: term, applied: term }
+}
+async function changeChoices(id: string, number: number, term: string) {
+  busy.value = true
+  error.value = ''
+  try { await loadChoices(id,number,term) }
+  catch (e) { error.value = (e as Error).message }
+  finally { busy.value = false }
+}
+async function edit(row?: Row) {
+  busy.value = true
+  choices.value = {}
+  values.value = { ...row?.values }
+  try {
+    for (const id of Object.keys(related.value)) await loadChoices(id, 1)
+  } catch (e) {
+    error.value = (e as Error).message
+    return
+  } finally { busy.value = false }
   form.value?.querySelectorAll<HTMLInputElement>('input[type=file]').forEach(input => input.value = '')
   uploads.value = {}
   editing.value = row
-  values.value = { ...row?.values }
   for (const f of mod.value.fields) if (f.formula || f.dateSpan || f.decision || f.snapshot || f.type==='STATE') delete values.value[f.id]
   details.value = {}
   for (const f of lines.value) {
@@ -304,9 +361,10 @@ async function showHistory(row: Row) {
       <button v-if="scanFields.length" :aria-pressed="scanning" @click="toggleScan">{{ scanning ? '退出扫码' : '扫码工作台' }}</button>
       <Reports v-if="!scanning" :app="app" :prefix="prefix" @drill="openSource" />
       <Assistant v-if="!scanning" :key="mod.id" :module="mod" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
+        :visits="app.definition.visitBinding?.visit===mod.id" :lookup="lookup"
         @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event; page=1; refresh()" />
     </div>
-    <ScanDesk v-if="scanning" v-model="scanned" :fields="scanFields" :rows="rows" :busy="busy" />
+    <ScanDesk v-if="scanning" :key="scanSession" v-model="scanned" :fields="scanFields" :lookup="lookup" :busy="busy" @found="rows=$event" />
     <p v-if="drill && !scanning" class="notice">报表来源：{{ drill.metric.name }} · {{ drill.group.month }} {{ drill.group.key }} {{ drill.metric.state }}
       <button class="link" @click="drill=undefined; page=1; refresh()">清除报表筛选</button>
     </p>
@@ -327,7 +385,8 @@ async function showHistory(row: Row) {
       <button :aria-pressed="assigned"
         @click="assigned=!assigned; page=1; refresh()">待我审批{{ assigned ? ` · ${visible.length}` : '' }}</button>
       <RecordTools :key="mod.id" :module="mod" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"
-        @filter="status=$event; page=1; refresh()"
+        :filter="fullList ? undefined : { search: appliedSearch, state: status }"
+        @filter="if (!fullList) search=appliedSearch; status=$event; page=1; refresh()"
         @imported="focused=undefined; assigned=false; search=''; status=''; page=1; refresh()" />
       <small v-if="fullList">共 {{ visible.length }} 条</small>
       <small v-else>第 {{ page }} 页 · 共 {{ total }} 条</small>
@@ -335,7 +394,7 @@ async function showHistory(row: Row) {
     <p v-if="error && !form?.open && !transfer?.open && !handoffDialog?.open" class="error" role="alert">{{ error }}</p>
     <div v-if="!scanning || scanned" class="table-wrap">
       <table>
-        <thead><tr><th v-for="f in shown" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">待分配（{{ allocationUnit }}）</th><th v-if="allocationUnit">分配进度</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th v-for="f in shown" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">{{ remainingLabel }}（{{ allocationUnit }}）</th><th v-if="allocationUnit">{{ delivered ? '交付' : '分配' }}进度</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
           <td v-for="f in shown" :key="f.id" :data-label="f.label">
             <details v-if="f.type==='DETAIL' && row.details[f.id].length">
@@ -352,9 +411,10 @@ async function showHistory(row: Row) {
           </td>
           <td v-if="mod.ledger && row.position" :data-label="`余额（${mod.ledger.unit}）`">
             <div v-for="(account,n) in mod.ledger.accounts" :key="account">{{ account }}{{ n ? '' : '（共享）' }}：{{ row.position.balances[account] }}</div>
+            <div v-if="row.position.refundDue!=null">累计应退：{{ row.position.refundDue }} 元（未执行退款）</div>
           </td>
-          <td v-if="allocationUnit" :data-label="`待分配（${allocationUnit}）`">{{ row.allocation?.remaining }}</td>
-          <td v-if="allocationUnit" data-label="分配进度">{{ row.allocation?.progress }} · 已分配 {{ row.allocation?.allocated }} {{ allocationUnit }}</td>
+          <td v-if="allocationUnit" :data-label="`${remainingLabel}（${allocationUnit}）`">{{ row.allocation?.remaining ?? '—' }}</td>
+          <td v-if="allocationUnit" :data-label="delivered ? '交付进度' : '分配进度'">{{ row.allocation?.progress }}<template v-if="row.allocation?.allocated != null"> · {{ delivered ? '已交付' : '已分配' }} {{ row.allocation.allocated }} {{ allocationUnit }}</template></td>
           <td data-label="状态"><span class="badge">{{ row.state }}</span>
             <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}{{ row.pending.suspended ? ' · 已超时挂起，待管理员转交' : '' }}</p>
             <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}${row.holder.review ? ' · 自动回收待核实' : ''}` : '共享池' }}</p>
@@ -409,6 +469,16 @@ async function showHistory(row: Row) {
     <form @submit.prevent="execute(editing)">
       <h2>{{ editing ? '修改' : '新建' }}{{ mod.name }}</h2>
       <fieldset :disabled="busy" class="grid">
+        <template v-for="(options,id) in choices" :key="id">
+          <div v-if="options.total>options.size || options.applied" class="full row-line">
+            <label>查找关联的{{ modules.find(m=>m.id===id)?.name }}<input v-model="options.search"
+              @keydown.enter.prevent="changeChoices(id,1,options.search)"></label>
+            <button type="button" @click="changeChoices(id,1,options.search)">查找候选</button>
+            <button type="button" :disabled="options.page===1" @click="changeChoices(id,options.page-1,options.applied)">上页</button>
+            <span>第 {{ options.page }} 页 · 匹配 {{ options.total }} 条，保留已选记录</span>
+            <button type="button" :disabled="options.page*options.size>=options.total" @click="changeChoices(id,options.page+1,options.applied)">下页</button>
+          </div>
+        </template>
         <label v-for="f in regular" :key="f.id" :class="{full:f.type==='MEMO'}">
           {{ f.label }}{{ f.required ? ' *' : '' }}
           <textarea v-if="f.type==='MEMO'" v-model="values[f.id]" :required="f.required" maxlength="4000"></textarea>
@@ -417,7 +487,7 @@ async function showHistory(row: Row) {
           </select>
           <select v-else-if="f.type==='REFERENCE' && f.target" v-model="values[f.id]" :required="f.required">
             <option value="">请选择</option>
-            <option v-for="r in related[f.target]" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
+            <option v-for="r in choices[f.target]?.rows" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
           </select>
           <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':f.type==='DATETIME'?'datetime-local':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
         </label>
@@ -457,6 +527,7 @@ async function showHistory(row: Row) {
       <template v-else>
         <h2>{{ partial.action || '终审核准' }}</h2>
         <p>{{ partial.source }}余额：{{ partial.row.position?.balances[partial.source] }} {{ mod.ledger?.unit }}</p>
+        <p v-if="mod.ledger?.refund">满 {{ mod.ledger.refund.threshold }} 减 {{ mod.ledger.refund.discount }} 元，{{ mod.ledger.refund.method==='PRORATE' ? '按原实付分摊' : '按剩余商品重算' }}。退至待检，仅登记应退金额，不操作资金。</p>
         <p v-if="!partial.action">{{ partial.row.pending?.agreed != null ? '请确认会签核准量，有异议请取消并退回。' : '核准量可为 0，不能超过申请量。审批完成后释放未核准部分。' }}</p>
       </template>
       <label>{{ partial.counting ? '实盘量' : partial.action ? '办理数量' : '核准量' }}<input v-model="partial.amount" :readonly="partial.row.pending?.agreed != null" required inputmode="decimal" maxlength="25"></label>
@@ -491,6 +562,7 @@ async function showHistory(row: Row) {
     <p v-for="(event,i) in historyView" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
       <span v-if="event.handoff">{{ event.handoff.from }} → {{ event.handoff.to }} · {{ event.handoff.reason }}<br></span>
       <span v-if="event.due">当时的截止日：{{ event.due }}<br></span>
+      <span v-if="event.entry?.refundDue!=null">本次应退：{{ event.entry.refundDue }} 元（未执行退款）<br></span>
       <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>
       {{ event.time.slice(0,19) }} · 应用 v{{ event.release }} · 记录修订 {{ event.revision }}{{ event.channel ? ` · ${channels[event.channel]}` : '' }}</p>
     <button @click="timeline?.close()">关闭</button>

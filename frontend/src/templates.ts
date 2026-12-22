@@ -3,6 +3,8 @@ import { field, moduleOf, type Definition } from './platform'
 export const templates: Definition[] = [
   {
     bdl: 1, name: '客户跟进',
+    visitBinding: { visit: 'meeting', customer: 'client', customerName: 'name', contact: 'contact', date: 'day',
+      estimate: 'estimate', unit: 'unit', promise: 'promise', task: 'task' },
     modules: [
       { ...moduleOf('客户', [
         field('客户名称', 'TEXT', true, 'name'), field('联系人'), field('联系电话'),
@@ -15,6 +17,17 @@ export const templates: Definition[] = [
       ], 'visit'), readRole: '销售', writeRole: '销售', states: ['待跟进', '已完成'],
         reminder: { date: 'next', state: '待跟进' },
         actions: [{ name: '完成跟进', from: '待跟进', to: '已完成', role: '销售', when: null }] },
+      { ...moduleOf('客户拜访', [
+        { ...field('客户', 'REFERENCE', true, 'client'), target: 'client' }, field('联系人', 'TEXT', true, 'contact'),
+        field('拜访日期', 'DATE', true, 'day'), field('估计数量', 'NUMBER', true, 'estimate'), field('单位', 'TEXT', true, 'unit'),
+      ], 'meeting'), readRole: '销售', writeRole: '销售', states: ['有效', '已作废'],
+        actions: [{ name: '作废拜访', from: '有效', to: '已作废', role: '销售', when: null }] },
+      { ...moduleOf('承诺', [
+        field('事项', 'TEXT', true, 'task'), { ...field('来源拜访', 'REFERENCE', true, 'meeting'), target: 'meeting' },
+        field('期限', 'DATE', true, 'due'),
+      ], 'promise'), readRole: '销售', writeRole: '销售', states: ['待办', '已完成'],
+        reminder: { date: 'due', state: '待办', origin: { reference: 'meeting', state: '有效' } },
+        actions: [{ name: '兑现承诺', from: '待办', to: '已完成', role: '销售', when: null }] },
     ],
   },
   {

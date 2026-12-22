@@ -18,8 +18,12 @@ import static org.jooq.impl.DSL.*;
 import static org.springframework.http.HttpStatus.FORBIDDEN;
 
 final class LedgerBook {
-    record Entry(String source, String destination, String amount, Integer reverses) {}
-    record Position(Map<String, String> balances, Integer reversible) {}
+    record Entry(String source, String destination, String amount, Integer reverses, String refundDue) {
+        Entry(String source, String destination, String amount, Integer reverses) {
+            this(source, destination, amount, reverses, null);
+        }
+    }
+    record Position(Map<String, String> balances, Integer reversible, String refundDue) {}
     record Stock(String unit, String available, boolean allowed, String cutoff, String book) {}
 
     private final UUID app;
@@ -170,6 +174,13 @@ final class LedgerBook {
         if (binding.type() != Definition.Kind.DETAIL) {
             return List.of(new Movement(null, null, requested));
         }
+        // An outstanding pre-V17 balance has no per-line attribution. Keep it on that basis.
+        if (!account.equals(pool) && tx.fetchOne("""
+                select 1 from nf_posting where app_id=? and module_id=? and record_id=? and line_id is null
+                having sum(case when destination=? then amount when source=? then -amount else 0 end) > 0
+                """, app, module.id(), row.id(), account, account) != null) {
+            return List.of(new Movement(null, null, requested));
+        }
         var available = account.equals(pool) ? Map.<UUID, BigDecimal>of() :
                 tx.select(field(name("line_id"), UUID.class),
                         sum(field("case when source={0} then -amount when destination={0} then amount else 0 end",
@@ -187,13 +198,12 @@ final class LedgerBook {
         var remaining = requested;
         for (var line : DetailLines.amounts(tx, app, module, binding, row.id())) {
             var balance = account.equals(pool) ? line.amount() : available.getOrDefault(line.id(), BigDecimal.ZERO);
-            require(balance.signum() >= 0 && line.amount().signum() > 0, "明细数量须为正数");
+            require(line.amount() != null && line.amount().signum() > 0 && balance.signum() >= 0, "明细数量须为正数");
             var take = remaining.min(balance);
             if (take.signum() > 0) {
                 result.add(new Movement(binding.id(), line.id(), take));
                 remaining = remaining.subtract(take);
             }
-            if (remaining.signum() == 0) break;
         }
         require(remaining.signum() == 0, "明细行余额不足，无法原子办理");
         return List.copyOf(result);
@@ -201,12 +211,17 @@ final class LedgerBook {
 
     private void append(DSLContext tx, Records.Row row, String from, String to, Movement movement,
                         Integer reverses, int line) {
+        append(tx, row, from, to, movement, reverses, line, null);
+    }
+
+    private void append(DSLContext tx, Records.Row row, String from, String to, Movement movement,
+                        Integer reverses, int line, BigDecimal refundDue) {
         tx.execute("""
                 insert into nf_posting(app_id,module_id,record_id,revision,resource_id,source,destination,amount,
-                                       previous_state,reverses,line,detail_id,line_id)
-                values(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                       previous_state,reverses,line,detail_id,line_id,refund_due)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, app, module.id(), row.id(), row.revision() + 1, resourceId(row), from, to, movement.amount(),
-                row.state(), reverses, line, movement.detail(), movement.line());
+                row.state(), reverses, line, movement.detail(), movement.line(), refundDue);
     }
 
     private void appendAll(DSLContext tx, Records.Row row, String from, String to, BigDecimal amount,
@@ -230,7 +245,11 @@ final class LedgerBook {
         }
         require(amount.signum() > 0 && amount.compareTo(balance) <= 0,
                 move.from() + "余额为 " + decimal(balance) + " " + ledger.unit() + "，办理量须为正且不能超额");
-        appendAll(tx, row, move.from(), move.to(), amount, null);
+        if (ledger.refund() == null) appendAll(tx, row, move.from(), move.to(), amount, null);
+        else {
+            var due = ledger.refund().due(row.values(), ledger.quantity(), balance, first ? null : amount);
+            append(tx, row, move.from(), move.to(), new Movement(null, null, amount), null, 1, due);
+        }
         return !first && amount.compareTo(balance) < 0 ? row.state() : action.to();
     }
 
@@ -279,6 +298,7 @@ final class LedgerBook {
 
     String reverse(DSLContext tx, Records.Row row, int revision) {
         require(ledger.reservation() == null, "审批占用不能单独冲销");
+        require(ledger.refund() == null, "销售退货须按原票登记，不能直接冲销");
         BigDecimal shared = available(tx, lockResource(tx, resourceId(row)));
         var latest = tx.fetchOne("""
                 select max(p.revision) from nf_posting p where app_id=? and module_id=? and record_id=?
@@ -328,10 +348,14 @@ final class LedgerBook {
         var shared = sharedBalances(tx, ids);
         var local = new HashMap<UUID, Map<String, BigDecimal>>();
         var active = new HashMap<UUID, java.util.Deque<Integer>>();
+        var refunds = new HashMap<UUID, BigDecimal>();
         for (var p : tx.select().from(table(name("nf_posting"))).where(field(name("app_id"), UUID.class).eq(app))
                 .and(field(name("module_id"), String.class).eq(module.id()))
-                .and(field(name("resource_id"), UUID.class).in(ids)).orderBy(field(name("revision"))).fetch()) {
+                .and(field(name("record_id"), UUID.class).in(rows.stream().map(Records.Row::id).toList()))
+                .orderBy(field(name("revision"))).fetch()) {
             var recordId = p.get("record_id", UUID.class);
+            var due = p.get("refund_due", BigDecimal.class);
+            if (due != null) refunds.merge(recordId, due, BigDecimal::add);
             var values = local.computeIfAbsent(recordId, unused -> new HashMap<>());
             var amount = p.get("amount", BigDecimal.class);
             String from = p.get("source", String.class), to = p.get("destination", String.class);
@@ -350,15 +374,19 @@ final class LedgerBook {
                         : values.getOrDefault(account, BigDecimal.ZERO)));
             }
             var stack = active.get(row.id());
-            result.put(row.id(), new Position(balances, admin && ledger.reservation() == null && stack != null ? stack.peek() : null));
+            result.put(row.id(), new Position(balances, admin && ledger.reservation() == null
+                    && ledger.refund() == null && stack != null ? stack.peek() : null,
+                    refunds.containsKey(row.id()) ? decimal(refunds.get(row.id())) : null));
         }
         return result;
     }
 
     static Entry entry(Record record) {
         if (record.get("amount") == null) return null;
+        var due = record.get("refund_due", BigDecimal.class);
         return new Entry(record.get("source", String.class), record.get("destination", String.class),
-                decimal(record.get("amount", BigDecimal.class)), record.get("reverses", Integer.class));
+                decimal(record.get("amount", BigDecimal.class)), record.get("reverses", Integer.class),
+                due == null ? null : decimal(due));
     }
 
     private static String decimal(BigDecimal value) {

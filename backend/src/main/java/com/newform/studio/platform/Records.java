@@ -67,6 +67,7 @@ class Records {
     record Suggestion(int release, UUID record, int revision, String action) {}
     record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
     record Page(List<Row> rows, int total, int page, int size) {}
+    record Summary(String state, int count, String total) {}
     record BatchItem(UUID record, int revision) {}
     record BatchSuggestion(int release, List<BatchItem> records, String action) {}
     record BatchProposal(UUID id, String expires, List<Row> records, Definition.Action action) {}
@@ -250,6 +251,78 @@ class Records {
         });
     }
 
+    private static Definition.VisitBinding visitBinding(Definition definition, User user, String key) {
+        var binding = definition.visitBinding();
+        if (binding == null || !binding.visit().equals(key) || !binding.allowed(definition, user)) {
+            throw new ResponseStatusException(FORBIDDEN, "未向当前身份开放拜访助手");
+        }
+        return binding;
+    }
+
+    VisitNotes.Card proposeVisit(User user, UUID app, String key, int release, String text, boolean rehearsal) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var binding = visitBinding(definition, user, key);
+            var today = tx.fetchSingle(rehearsal ? "select sim_now()::date" : "select current_date").get(0, LocalDate.class);
+            var draft = VisitNotes.parse(text, today);
+            var target = definition.module(definition.module(key).field(binding.customer()).target()).project(user, definition);
+            var nameField = field(name("f_" + binding.customerName()), String.class);
+            var candidates = tx.select().from(tableFor(app, target)).where(scope(user, target).and(nameField.eq(draft.customer())))
+                    .orderBy(ID).limit(101).fetch(row -> {
+                        var caption = target.fields().stream().filter(f -> f.type() == Definition.Kind.TEXT)
+                                .map(f -> row.get("f_" + f.id(), String.class)).filter(java.util.Objects::nonNull)
+                                .collect(java.util.stream.Collectors.joining(" · "));
+                        return new VisitNotes.Candidate(row.get(ID), row.get(REV), caption);
+                    });
+            require(!candidates.isEmpty(), "未找到完全匹配的可见客户，请核对名称");
+            require(candidates.size() <= 100, "同名客户超过 100 条，请改用手工办理");
+            var proposal = new VisitNotes.Proposal(draft, candidates);
+            var id = UUID.randomUUID();
+            var expires = tx.fetchSingle("""
+                    insert into nf_visit_proposal(id,actor,identity_context,app_id,release,draft)
+                    values(?,?,?::jsonb,?,?,?::jsonb) returning expires_at::text
+                    """, id, user.id(), platform.mapper.writeValueAsString(user), app, release,
+                    platform.mapper.writeValueAsString(proposal)).get(0, String.class);
+            return new VisitNotes.Card(id, expires, proposal);
+        });
+    }
+
+    List<Row> confirmVisit(User user, UUID app, String key, UUID id, VisitNotes.Selection selection) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var saved = tx.fetchOne("""
+                    delete from nf_visit_proposal where id=? and actor=? and identity_context=?::jsonb and app_id=?
+                      and expires_at>clock_timestamp() returning release,draft
+                    """, id, user.id(), platform.mapper.writeValueAsString(user), app);
+            require(saved != null, "提议已过期、已完成或身份不匹配，请重新生成");
+            int release = saved.get(0, int.class);
+            var definition = active(tx, app, release);
+            var binding = visitBinding(definition, user, key);
+            var proposal = platform.mapper.readValue(saved.get(1).toString(), VisitNotes.Proposal.class);
+            var candidate = proposal.candidates().stream().filter(item -> item.id().equals(selection.customer()))
+                    .findFirst().orElseThrow(() -> new IllegalArgumentException("请从候选客户中选择一条"));
+            var target = definition.module(definition.module(key).field(binding.customer()).target());
+            require(tx.selectOne().from(tableFor(app, target)).where(scope(user, target).and(ID.eq(candidate.id()))
+                    .and(REV.eq(candidate.revision()))).forShare().fetchOne() != null, "客户已变化或不可见，请重新生成");
+            var draft = proposal.draft();
+            var visit = new Command(id, release, Operation.CREATE, null, 0, Map.of(binding.customer(), candidate.id().toString(),
+                    binding.contact(), draft.contact(), binding.date(), draft.date().toString(), binding.estimate(), draft.estimate(),
+                    binding.unit(), draft.unit()), null);
+            var parent = tx.transactionResult(command(user, app, key, visit, Map.of()));
+            var result = new ArrayList<Row>();
+            result.add(parent);
+            var reminder = definition.module(binding.promise()).reminder();
+            for (var task : draft.promises()) {
+                var child = new Command(UUID.randomUUID(), release, Operation.CREATE, null, 0,
+                        Map.of(reminder.origin().reference(), parent.id().toString(), binding.task(), task.task(),
+                                reminder.date(), task.due().toString()), null);
+                result.add(tx.transactionResult(command(user, app, binding.promise(), child, Map.of())));
+            }
+            return result;
+        });
+    }
+
     Proposal propose(User user, UUID app, String key, Suggestion input) {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
@@ -383,6 +456,93 @@ class Records {
         });
     }
 
+    List<Row> selected(User user, UUID app, String key, int release, List<UUID> ids) {
+        require(ids != null && !ids.isEmpty() && ids.size() <= 100, "请选择 1 至 100 条记录");
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var module = definition.module(key).project(user, definition);
+            var rows = tx.select().from(tableFor(app, module)).where(scope(user, module).and(ID.in(ids)))
+                    .orderBy(ID).forShare().fetch(row -> projected(module, row));
+            return hydrate(tx, app, definition, module, rows, user);
+        });
+    }
+
+    record Lookup(String field, String text) {}
+
+    List<Row> lookup(User user, UUID app, String key, int release, Lookup input) {
+        require(input.text != null && !input.text.isBlank() && input.text.length() <= 300, "请输入最多 300 字的匹配内容");
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var module = definition.module(key).project(user, definition);
+            var where = scope(user, module);
+            Condition matching = falseCondition();
+            var fields = input.field == null ? module.fields() : List.of(module.field(input.field));
+            for (var f : fields) {
+                var column = name("f_" + f.id());
+                var value = switch (f.type()) {
+                    case TEXT, CHOICE -> field(column, String.class);
+                    case NUMBER -> field("trim_scale({0})::text", String.class, field(column));
+                    case DATE -> field("to_char({0}, 'YYYY-MM-DD')", String.class, field(column));
+                    default -> null;
+                };
+                if (value != null) matching = matching.or(value.eq(input.text));
+                else require(input.field == null, "不支持此匹配字段");
+            }
+            var rows = tx.select().from(tableFor(app,module)).where(where.and(matching)).orderBy(ID)
+                    .limit(101).forShare().fetch(row -> projected(module, row));
+            require(rows.size() <= 100, "完全匹配超过 100 条，请使用更明确的标识或从列表办理");
+            return hydrate(tx, app, definition, module, rows, user);
+        });
+    }
+
+    private static org.jooq.Field<?> visibleColumn(User user, UUID app, Definition definition, Field f) {
+        var column = field(name("f_" + f.id()), type(f));
+        if (f.type() != Definition.Kind.REFERENCE) return column;
+        var target = definition.module(f.target());
+        var ref = field(name("f_" + f.id()), UUID.class);
+        return when(ref.in(select(ID).from(tableFor(app, target)).where(scope(user, target))), ref);
+    }
+
+    private static Condition filtered(User user, UUID app, Definition definition, Module module, String search, String state) {
+        var where = scope(user, module);
+        if (state != null && !state.isBlank()) {
+            require(module.states().contains(state), "筛选状态不存在");
+            where = where.and(STATE.eq(state));
+        }
+        if (search != null && !search.isBlank()) {
+            String term = search.trim().toLowerCase(java.util.Locale.ROOT);
+            Condition matching = falseCondition();
+            for (var f : module.fields()) {
+                if (f.type() == FILE || f.type() == DETAIL && f.total() == null) continue;
+                matching = matching.or(lower(visibleColumn(user, app, definition, f).cast(String.class)).contains(term));
+            }
+            where = where.and(matching);
+        }
+        return where;
+    }
+
+    List<Summary> summary(User user, UUID app, String key, int release, String search, String state, String measure) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, release);
+            var module = definition.module(key).project(user, definition);
+            var where = filtered(user, app, definition, module, search, state);
+            org.jooq.Field<BigDecimal> total = inline((BigDecimal) null);
+            if (measure != null && !measure.isBlank()) {
+                var f = module.field(measure);
+                require(f.type() == Definition.Kind.NUMBER || f.type() == Definition.Kind.FORMULA
+                        || f.type() == Definition.Kind.DURATION || f.type() == DETAIL && f.total() != null,
+                        "只能汇总数字、计算值或明细合计");
+                total = sum(field(name("f_" + f.id()), BigDecimal.class));
+            }
+            return tx.select(STATE, count(), total).from(tableFor(app, module)).where(where).groupBy(STATE)
+                    .fetch(r -> new Summary(r.value1(), r.value2(),
+                            r.value3() == null ? null : r.value3().stripTrailingZeros().toPlainString()));
+        });
+    }
+
     Page page(User user, UUID app, String key, int release, String search, String state, int page, int size,
               String sort, boolean descending) {
         require(page >= 1 && size >= 1 && size <= 100, "分页须从第 1 页开始，每页最多 100 条");
@@ -391,20 +551,7 @@ class Records {
             Definition definition = active(tx, app, release);
             Module module = definition.module(key).project(user, definition);
             var table = tableFor(app, module);
-            var where = scope(user, module);
-            if (state != null && !state.isBlank()) {
-                require(module.states().contains(state), "筛选状态不存在");
-                where = where.and(STATE.eq(state));
-            }
-            if (search != null && !search.isBlank()) {
-                String term = search.trim().toLowerCase();
-                org.jooq.Condition matching = falseCondition();
-                for (var f : module.fields()) {
-                    if (f.type() == FILE || f.type() == DETAIL && f.total() == null) continue;
-                    matching = matching.or(lower(field(name("f_" + f.id())).cast(String.class)).contains(term));
-                }
-                where = where.and(matching);
-            }
+            var where = filtered(user, app, definition, module, search, state);
             org.jooq.Field<?> ordering = ID;
             if (sort != null && !sort.isBlank()) {
                 if (sort.equals("revision")) ordering = REV;
@@ -412,7 +559,7 @@ class Records {
                     var f = module.field(sort);
                     require(f.type() != FILE && (f.type() != DETAIL || f.total() != null),
                             "排序字段不存在或不可排序");
-                    ordering = field(name("f_" + sort), type(f));
+                    ordering = visibleColumn(user, app, definition, f);
                 }
             }
             int total = tx.fetchCount(table, where);
@@ -485,7 +632,7 @@ class Records {
                            coalesce(p.amount,a.amount) as amount,coalesce(p.reverses,a.reverses) as reverses,p.line,
                            h.result->'values'->>?::text as original_date,h.result->>'state' as original_state,
                            coalesce(h.payload->>'channel', h.payload->'command'->>'channel') as channel,
-                           case when ? then h.payload->'handoff' end as handoff
+                           case when ? then h.payload->'handoff' end as handoff,p.refund_due
                     from nf_history h join nf_user u on h.actor=u.id
                     left join nf_posting p using (app_id,module_id,record_id,revision)
                     left join nf_allocation a using (app_id,module_id,record_id,revision)
@@ -493,7 +640,7 @@ class Records {
                     where h.app_id=? and h.module_id=? and h.record_id=?
                     union all
                     select '系统','自动回收 · 原持有人：' || u.login || ' · 规则 v' || rule_release,
-                           revision,release,occurred_at::text,null,null,null,null,null,null,null,null,null
+                           revision,release,occurred_at::text,null,null,null,null,null,null,null,null,null,null
                     from nf_auto_release join nf_user u on former_holder=u.id
                     where app_id=? and module_id=? and record_id=? order by revision,line
                     """, module.reminder() == null ? null : module.reminder().date(), user.admin(), app, key, id, app, key, id).map(r -> {
@@ -515,8 +662,8 @@ class Records {
             var result = new ArrayList<Row>();
             var ids = new java.util.HashSet<UUID>();
             for (var cmd : commands) {
-                require(cmd != null && cmd.operation == Operation.CREATE && cmd.details.isEmpty() && ids.add(cmd.requestId),
-                        "批量操作仅支持请求号唯一的普通新建记录");
+                require(cmd != null && cmd.operation == Operation.CREATE && ids.add(cmd.requestId),
+                        "批量操作仅支持请求号唯一的新建记录");
                 try {
                     result.add(c.dsl().transactionResult(command(user, app, key, cmd, Map.of())));
                 } catch (IllegalArgumentException e) {
@@ -738,7 +885,7 @@ class Records {
                 if (day != null) reminder.due(day);
             }
             Row saved = projected(projected, stored);
-            if (writing) AllocationBook.checkWrite(tx, app, definition, module, before, saved);
+            if (writing || cmd.operation == Operation.ACTION) AllocationBook.checkWrite(tx, app, definition, module, before, saved);
             Row result = hydrate(tx, app, definition, projected, List.of(saved), user).getFirst();
             if (cmd.operation == Operation.ACTION) Claims.activity(tx, app, projected, result, user, cmd.action);
             tx.execute("""

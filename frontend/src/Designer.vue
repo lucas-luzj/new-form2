@@ -74,7 +74,7 @@ const acceptDifferences = ref(false)
 const hasDifferences = computed(() => candidate.value?.cases.some(item => item.differences.length))
 const releaseError = ref('')
 const migration = ref<HTMLDialogElement>()
-const review = ref<{ id: string; label: string; converted: number; empty: number; issues: {record:string; original:string}[] }>()
+const review = ref<{ id: string; label: string; type: 'NUMBER'|'DATE'|'DATETIME'; required: boolean; converted: number; empty: number; issues: {record:string; original:string}[] }>()
 const replacements = ref<Record<string,string>>({})
 const migrationError = ref('')
 const resources = computed(() => mod.value.fields.filter(f => f.type === 'REFERENCE' && f.required && f.target && f.target !== mod.value.id && !f.visibleRole))
@@ -94,11 +94,23 @@ const operands = computed(() => mod.value.fields.filter(f => !f.snapshot && (f.t
 const activitySources = computed(() => app.value.definition.modules.filter(m => m.id!==mod.value.id
   && m.actions.length && m.fields.some(f=>f.target===mod.value.id)))
 const activity = computed(() => activitySources.value.find(m=>m.id===mod.value.claim?.recycle?.source))
+const visit = computed(() => app.value.definition.visitBinding)
+const customerModule = computed(() => app.value.definition.modules.find(m=>m.id===origins.value.find(f=>f.id===visit.value?.customer)?.target))
+const promiseModules = computed(() => app.value.definition.modules.filter(m=>m.reminder?.origin
+  && m.fields.some(f=>f.id===m.reminder?.origin?.reference && f.target===mod.value.id)))
+const visitFields = [
+  { key:'contact', type:'TEXT', label:'联系人' }, { key:'date', type:'DATE', label:'拜访日期' },
+  { key:'estimate', type:'NUMBER', label:'估计数量' }, { key:'unit', type:'TEXT', label:'数量单位' },
+] as const
+function bindingFields(m: Module | undefined, type: string) {
+  return m?.fields.filter(f=>f.type===type && f.required && !f.visibleRole) ?? []
+}
 const sides = [{ key: 'demand', label: '需求方' }, { key: 'supply', label: '供给方' }] as const
 const numeric = computed(() => quantities.value.filter(f => f.type === 'NUMBER'))
-function endpointFields(reference: string) {
+function endpointFields(reference: string, allowSnapshot = false) {
   const target = resources.value.find(f => f.id === reference)?.target
-  return app.value.definition.modules.find(m => m.id === target)?.fields.filter(f => f.required && !f.visibleRole) ?? []
+  return app.value.definition.modules.find(m => m.id === target)?.fields.filter(f =>
+    (f.required || allowSnapshot && f.snapshot && f.type==='NUMBER') && !f.visibleRole) ?? []
 }
 function toggleAllocation() {
   if (mod.value.allocation) {
@@ -449,7 +461,7 @@ async function publishCandidate() {
           </div>
         </div>
         <button class="link" @click="mod.fields.push(field())"><Plus />添加字段</button>
-        <button v-if="app.active" class="link" @click="reviewConversion">预览文本转数字迁移</button>
+        <button v-if="app.active" class="link" @click="reviewConversion">预览文本类型迁移</button>
       </template>
       <template v-else-if="tab === '状态与动作'">
         <p>新建记录从第一个状态开始。只有初始状态可以修改字段。</p>
@@ -547,6 +559,32 @@ async function publishCandidate() {
         <button class="link" @click="(app.definition.decisions ??= []).push({question:'',answer:''})">+ 添加待确认项</button>
       </template>
       <template v-else-if="tab==='待办与领取'">
+        <h3>拜访助手</h3>
+        <p>每个应用可绑定一个拜访模块。先在承诺模块启用日期待办，按来源关联拜访，两个状态均选初始状态。仅绑定未另设可见岗位的必填字段。</p>
+        <button v-if="!visit" :disabled="!promiseModules.length || !origins.length"
+          @click="app.definition.visitBinding={visit:mod.id,customer:'',customerName:'',contact:'',date:'',estimate:'',unit:'',promise:'',task:''}">启用拜访助手</button>
+        <template v-else-if="visit.visit===mod.id">
+          <button @click="app.definition.visitBinding=null">关闭拜访助手</button>
+          <div class="grid">
+            <label>客户关联<select v-model="visit.customer" @change="visit.customerName=''">
+              <option v-for="f in origins.filter(f=>!f.visibleRole)" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <label>客户名称字段<select v-model="visit.customerName">
+              <option v-for="f in bindingFields(customerModule,'TEXT')" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <label v-for="item in visitFields" :key="item.key">{{ item.label }}字段<select v-model="visit[item.key]">
+              <option v-for="f in bindingFields(mod,item.type)" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <label>承诺模块<select v-model="visit.promise" @change="visit.task=''">
+              <option v-for="m in promiseModules" :key="m.id" :value="m.id">{{ m.name }}</option>
+            </select></label>
+            <label>承诺事项字段<select v-model="visit.task">
+              <option v-for="f in bindingFields(promiseModules.find(m=>m.id===visit?.promise),'TEXT')" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+          </div>
+        </template>
+        <p v-else>已绑定「{{ app.definition.modules.find(m=>m.id===visit?.visit)?.name ?? '模块已删除' }}」。
+          <button class="link" @click="app.definition.visitBinding=null">解除拜访绑定</button></p>
         <h3>日期待办</h3>
         <p>记录在指定状态且填写日期时，创建人的待办箱会显示该记录。改期自动更新，离开该状态后移除。</p>
         <button :disabled="!dates.length && !mod.reminder" @click="mod.reminder=mod.reminder?null:{date:dates[0].id,state:mod.states[0]}">{{ mod.reminder ? '关闭待办' : '启用日期待办' }}</button>
@@ -642,15 +680,28 @@ async function publishCandidate() {
               @change="mod.ledger.stocktakeRole=mod.ledger.stocktakeRole==null?'':null">启用共享账户盘点</label>
             <label v-if="mod.ledger.stocktakeRole!=null">盘点岗位<input v-model.trim="mod.ledger.stocktakeRole" placeholder="留空仅管理员，* 表示全部" maxlength="40"></label>
             <p v-if="mod.ledger.stocktakeRole!=null" class="full">从资源台账开始盘点，锁定截止时的共享余额。登记实盘量后只追加差异，不覆盖期间的业务。发布后可调整岗位，不能移除盘点。</p>
+            <label v-if="!mod.pattern" class="check full"><input type="checkbox" :checked="!!mod.ledger.refund"
+              @change="mod.ledger.refund=mod.ledger.refund ? null : {price:'',paid:'',threshold:'',discount:'',method:'PRORATE'}">启用同价商品满减退货</label>
+            <template v-if="mod.ledger.refund">
+              <p class="full">三个账户依次为可售、已售、待检。按三个状态的顺序配置两个动作：全额售出、分批退货。仅登记应退金额，不执行支付或退款。发布后不可更换制度。</p>
+              <label>单价字段<select v-model="mod.ledger.refund.price"><option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
+              <label>实付字段<select v-model="mod.ledger.refund.paid"><option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
+              <label>满减门槛（元）<input v-model="mod.ledger.refund.threshold" inputmode="decimal"></label>
+              <label>优惠金额（元）<input v-model="mod.ledger.refund.discount" inputmode="decimal"></label>
+              <label>退款制度<select v-model="mod.ledger.refund.method">
+                <option value="PRORATE">按原实付分摊</option><option value="REPRICE">按剩余商品重算</option>
+              </select></label>
+            </template>
           </template>
         </div>
       </template>
       <template v-else-if="tab==='跨单分配'">
         <h3>把一笔供给分配给一笔需求</h3>
-        <p>例如到账核销应收。先建两个无动作的台账，各设必填总量，再在新模块添加两个必填关联和一个必填数字。三个模块须查看岗位一致、全部记录可见，绑定字段不能另设可见岗位。</p>
+        <p>例如到账核销应收。先建两个台账，各设必填总量，再在新模块添加两个必填关联和一个必填数字。台账通常不设动作；核销的需求方可选择普通动作生成的数字快照。三个模块须查看岗位一致、全部记录可见，绑定字段不能另设可见岗位。</p>
         <button :disabled="!mod.allocation && (!!mod.ledger || !!mod.claim || mod.actions.length>1 || mod.actions.some(a=>a.approval) || mod.states.length>2 || new Set(resources.map(f=>f.target)).size<2 || !numeric.length)"
           @click="toggleAllocation">{{ mod.allocation ? '移除跨单分配' : '启用跨单分配' }}</button>
         <template v-if="mod.allocation">
+          <label class="check"><input type="checkbox" v-model="mod.allocation.fulfillment">数量交付：确认时扣减供给方库存，冲销时回补</label>
           <div class="rule" v-for="side in sides" :key="side.key">
             <div class="grid">
               <label>{{ side.label }}关联<select v-model="mod.allocation[side.key].reference"
@@ -658,7 +709,7 @@ async function publishCandidate() {
                 <option v-for="f in resources" :key="f.id" :value="f.id">{{ f.label }}</option>
               </select></label>
               <label>{{ side.label }}总量<select v-model="mod.allocation[side.key].total">
-                <option v-for="f in endpointFields(mod.allocation[side.key].reference).filter(f=>f.type==='NUMBER' || f.total)" :key="f.id" :value="f.id">{{ f.label }}</option>
+                <option v-for="f in endpointFields(mod.allocation[side.key].reference,side.key==='demand' && !mod.allocation.fulfillment).filter(f=>f.type==='NUMBER' || f.total)" :key="f.id" :value="f.id">{{ f.label }}{{ f.snapshot ? '（动作快照）' : '' }}</option>
               </select></label>
               <label>{{ side.label }}匹配字段<select v-model="mod.allocation[side.key].match">
                 <option :value="null">不限</option>
@@ -714,20 +765,22 @@ async function publishCandidate() {
   </dialog>
   <dialog ref="migration" class="wide" @cancel="busy && $event.preventDefault()">
     <template v-if="review">
-      <h2>{{ review.label }} · 文本转数字</h2>
+      <h2>{{ review.label }} · 文本转{{ kinds[review.type] }}</h2>
       <p>可转换 {{ review.converted }} 条，空值 {{ review.empty }} 条，异常 {{ review.issues.length }} 条。迁移会转换历史数据并发布全部草稿变更，请先备份。</p>
       <fieldset :disabled="busy">
         <div v-for="issue in review.issues" :key="issue.record" class="row-line">
           <label>{{ issue.record.slice(0,8) }} · 原值：{{ issue.original }}
-            <input v-model="replacements[issue.record]" placeholder="填写替代数字" inputmode="decimal">
+            <input v-if="review.type==='NUMBER'" v-model="replacements[issue.record]" placeholder="填写替代数字" inputmode="decimal">
+            <input v-else v-model="replacements[issue.record]" :type="review.type==='DATE'?'date':'datetime-local'"
+              :aria-label="`填写替代${kinds[review.type]}`" step="1">
           </label>
-          <button @click="replacements[issue.record]=''">确认为空</button>
-          <span v-if="replacements[issue.record]===''">清空</span>
+          <button v-if="!review.required" @click="replacements[issue.record]=''">确认为空</button>
+          <span v-if="!review.required && replacements[issue.record]===''">清空</span>
         </div>
         <p v-if="migrationError" role="alert" class="error">{{ migrationError }}</p>
         <div class="actions">
           <button @click="migration?.close()">关闭</button>
-          <button class="primary" :disabled="review.issues.some(i=>replacements[i.record]===undefined)" @click="save(true,true)">审阅迁移与发布</button>
+          <button class="primary" :disabled="review.issues.some(i=>replacements[i.record]===undefined || review?.required && !replacements[i.record].trim())" @click="save(true,true)">审阅迁移与发布</button>
         </div>
       </fieldset>
     </template>

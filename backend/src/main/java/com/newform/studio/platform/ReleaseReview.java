@@ -203,6 +203,11 @@ final class ReleaseReview {
 
     private static List<String> changes(Definition previous, Definition next) {
         var changes = new ArrayList<String>();
+        if (!Objects.equals(previous == null ? null : previous.visitBinding(), next.visitBinding())) {
+            var binding = next.visitBinding();
+            changes.add(binding == null ? "关闭拜访助手" : "拜访助手绑定变化：确认后新建"
+                    + next.module(binding.visit()).name() + "及关联的" + next.module(binding.promise()).name());
+        }
         String oldReviewer = previous == null ? "" : previous.releaseReviewer();
         if (!oldReviewer.equals(next.releaseReviewer())) {
             changes.add("发布复核人：" + (oldReviewer.isEmpty() ? "未设置" : oldReviewer) + " → "
@@ -244,7 +249,11 @@ final class ReleaseReview {
                 if (before == null && old != null) changes.add(item + "新增字段");
                 if (before != null && !f.equals(before)) {
                     if (!before.label().equals(f.label())) changes.add(item + "原名称为“" + before.label() + "”");
-                    if (before.type() != f.type()) changes.add(item + "文本转数字，需要迁移和对账");
+                    if (before.type() != f.type()) changes.add(item + "文本转" + switch (f.type()) {
+                        case DATE -> "日期";
+                        case DATETIME -> "日期时间";
+                        default -> "数字";
+                    } + "，需要迁移和对账");
                     if (!Objects.equals(before.decision(), f.decision())) changes.add(item + "判断表规则有变化");
                     if (!before.options().equals(f.options())) changes.add(item + "选项或维度状态有变化");
                 }
@@ -266,7 +275,13 @@ final class ReleaseReview {
             if (!Objects.equals(old == null ? null : old.reminder(), m.reminder())) changes.add(prefix + "待办口径变化，存量待办将按新规则显示");
             if (!Objects.equals(old == null ? null : old.claim(), m.claim())) changes.add(prefix + "领取或回收规则变化，请核对岗位与期限");
             if (!Objects.equals(old == null ? null : old.ledger(), m.ledger())) changes.add(prefix + "分账或盘点权限变化");
-            if (old == null && m.allocation() != null) changes.add(prefix + "新增跨单分配");
+            if (old == null && m.ledger() != null && m.ledger().refund() != null) {
+                var rule = m.ledger().refund();
+                changes.add(prefix + "满 " + rule.threshold() + " 减 " + rule.discount()
+                        + (rule.method() == RefundPolicy.Method.PRORATE ? "，按实付分摊" : "，按剩余商品重算") + "，仅登记应退");
+            }
+            if (old == null && m.allocation() != null) changes.add(prefix + (m.allocation().fulfillment()
+                    ? "新增数量交付，确认扣减库存、冲销回补" : "新增跨单分配"));
             if (!m.layouts().equals(old == null ? List.of() : old.layouts())) {
                 changes.add(prefix + "列表布局变化，现有 " + m.layouts().size() + " 份，不改变字段授权");
             }

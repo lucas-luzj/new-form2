@@ -19,7 +19,7 @@ import static org.jooq.impl.DSL.*;
 final class Conversion {
     record Target(String module, String field) {}
     record Issue(UUID record, String original) {}
-    record Preview(UUID id, String label, int converted, int empty, List<Issue> issues) {}
+    record Preview(UUID id, String label, Kind type, boolean required, int converted, int empty, List<Issue> issues) {}
     record Consent(UUID review, Map<UUID, String> replacements) {}
     private record Scan(Preview preview, int count, long revisions, Map<UUID, Object> expected) {}
 
@@ -61,7 +61,8 @@ final class Conversion {
                 issues.add(new Issue(row.value1(), row.value3()));
             }
         }
-        var preview = new Preview(review, module.name() + " · " + field.label(), expected.size() - empty, empty, issues);
+        var preview = new Preview(review, module.name() + " · " + field.label(), field.type(), field.required(),
+                expected.size() - empty, empty, issues);
         return new Scan(preview, rows.size(), revisions, expected);
     }
 

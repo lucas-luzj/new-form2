@@ -38,6 +38,7 @@ final class AllocationBook {
             require(record != null, target.name() + "：关联记录不存在");
             if (reversing) return null;
             var total = record.get("f_" + side.total(), BigDecimal.class);
+            require(total != null, target.name() + "尚未形成动作快照，不能分配");
             var remaining = total.subtract(used(tx, app, List.of(id)).getOrDefault(id, BigDecimal.ZERO));
             require(amount.compareTo(remaining) <= 0, target.name() + "剩余 " + decimal(remaining)
                     + " " + voucher.allocation().unit() + "，不能超额分配");
@@ -72,9 +73,11 @@ final class AllocationBook {
         var endpoint = endpoint(definition, module);
         if (endpoint == null) return;
         var side = endpoint.side();
-        require(new BigDecimal(saved.values().get(side.total())).signum() >= 0, "分配总量不能为负数");
+        String amount = saved.values().get(side.total());
+        if (amount == null && module.field(side.total()).snapshot() != null) return;
+        require(new BigDecimal(amount).signum() >= 0, "分配总量不能为负数");
         if (before == null) return;
-        if (!before.get(side.total()).equals(saved.values().get(side.total()))
+        if (!Objects.equals(before.get(side.total()), amount)
                 || side.match() != null && !before.get(side.match()).equals(saved.values().get(side.match()))) {
             require(endpoint.used(tx, app, List.of(saved.id())).isEmpty(), "已有分配流水，不能修改总量或匹配字段");
         }
@@ -102,6 +105,14 @@ final class AllocationBook {
                 insert into nf_allocation(app_id,module_id,record_id,revision,demand_id,supply_id,amount,reverses)
                 values(?,?,?,?,?,?,?,?)
                 """, app, voucher.id(), row.id(), row.revision() + 1, demand, supply, amount, reverses);
+        if (rule.fulfillment()) {
+            tx.execute("""
+                    insert into nf_posting(app_id,module_id,record_id,revision,resource_id,source,destination,
+                                           amount,previous_state,reverses)
+                    values(?,?,?,?,?,?,?,?,?,?)
+                    """, app, voucher.id(), row.id(), row.revision() + 1, supply,
+                    reverses == null ? "可用" : "已交付", reverses == null ? "已交付" : "可用", amount, row.state(), reverses);
+        }
     }
 
     static Map<UUID, Status> load(DSLContext tx, UUID app, Definition definition, Module module,
@@ -118,10 +129,18 @@ final class AllocationBook {
         if (endpoint == null) return Map.of();
         var used = endpoint.used(tx, app, rows.stream().map(Records.Row::id).toList());
         for (var row : rows) {
-            var total = new BigDecimal(row.values().get(endpoint.side().total()));
+            var raw = row.values().get(endpoint.side().total());
+            if (raw == null) {
+                result.put(row.id(), new Status(endpoint.voucher().allocation().unit(), null, null, null, "待生成快照"));
+                continue;
+            }
+            var total = new BigDecimal(raw);
             var allocated = used.getOrDefault(row.id(), BigDecimal.ZERO);
             var remaining = total.subtract(allocated);
             String progress = allocated.signum() == 0 ? "未分配" : remaining.signum() == 0 ? "全部分配" : "部分分配";
+            if (endpoint.voucher().allocation().fulfillment()) {
+                progress = allocated.signum() == 0 ? "未交付" : remaining.signum() == 0 ? "已交付" : "部分交付";
+            }
             result.put(row.id(), new Status(endpoint.voucher().allocation().unit(), decimal(remaining), null, decimal(allocated), progress));
         }
         return result;

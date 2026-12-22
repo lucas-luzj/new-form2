@@ -21,9 +21,10 @@ export interface Ledger {
   resource: string; opening: string; quantity: string; unit: string; accounts: string[]
   reservation?: { date: string | null; year: string | null } | null
   stocktakeRole?: string | null
+  refund?: { price: string; paid: string; threshold: string; discount: string; method: 'PRORATE' | 'REPRICE' } | null
 }
 export interface AllocationSide { reference: string; total: string; match: string | null }
-export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string }
+export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string; fulfillment?: boolean }
 export interface Move { from: string; to: string; partial: boolean }
 export interface Step { role: string; all: boolean; when: Rule | null; timeoutHours?: number | null }
 export interface WorkCalendar {
@@ -73,6 +74,10 @@ export interface Decision {
 }
 export interface Definition {
   bdl: 1; name: string; modules: Module[]
+  visitBinding?: {
+    visit: string; customer: string; customerName: string; contact: string; date: string
+    estimate: string; unit: string; promise: string; task: string
+  } | null
   source?: string; decisions?: Decision[]
   releaseReviewer?: string
   reports?: Report[]
@@ -105,7 +110,7 @@ export interface Todo { app: string; module: string; record: string; title: stri
 export type Details = Record<string, Record<string, string>[]>
 export interface Row {
   id: string; revision: number; state: string; values: Record<string, string>; actions: string[]; details: Details
-  position: { balances: Record<string, string>; reversible: number | null } | null
+  position: { balances: Record<string, string>; reversible: number | null; refundDue?: string | null } | null
   allocation: { unit: string; remaining: string | null; reversible: number | null; allocated: string | null; progress: string | null } | null
   files: Record<string, { id: string; name: string; size: number }[]>
   pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean; partial: boolean; agreed: string | null; suspended: boolean } | null
@@ -118,7 +123,7 @@ export interface HistoryItem {
   handoff: Handoff | null
   due: string | null
   channel: 'DESKTOP' | 'CARD' | 'SCAN' | null
-  entry: { source: string; destination: string; amount: string; reverses: number | null } | null
+  entry: { source: string; destination: string; amount: string; reverses: number | null; refundDue?: string | null } | null
 }
 
 export function field(label = '', type: Kind = 'TEXT', required = false, id = key()): Field {
@@ -147,7 +152,7 @@ export function explain(module: Module, action: Action) {
   if (module.allocation) {
     const rule = module.allocation
     const label = (id: string) => module.fields.find(f => f.id === id)?.label || '未选择字段'
-    return `${start}，从「${label(rule.supply.reference)}」向「${label(rule.demand.reference)}」分配「${label(rule.quantity)}」（${rule.unit}），${rule.supply.match ? '匹配字段须一致，' : ''}不得超过任一方剩余量，成功后转为「${action.to}」。`
+    return `${start}，从「${label(rule.supply.reference)}」向「${label(rule.demand.reference)}」分配「${label(rule.quantity)}」（${rule.unit}），${rule.fulfillment ? '同时扣减库存，' : ''}${rule.supply.match ? '匹配字段须一致，' : ''}不得超过任一方剩余量，成功后转为「${action.to}」。`
   }
   if (action.move) {
     const m = action.move

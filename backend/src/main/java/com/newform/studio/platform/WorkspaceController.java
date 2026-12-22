@@ -76,6 +76,7 @@ class WorkspaceController {
     @Scheduled(fixedDelay = 300000)
     void expireProposals() {
         platform.db.execute("delete from nf_proposal where expires_at<=current_timestamp");
+        platform.db.execute("delete from nf_visit_proposal where expires_at<=current_timestamp");
         platform.db.execute("delete from nf_release_review where expires_at<=clock_timestamp()");
     }
 
@@ -324,11 +325,11 @@ class WorkspaceController {
             var definition = platform.mapper.treeToValue(draft, Definition.class);
             require(definition != null, "缺少定义");
             definition.validate();
-            require(definition.source().isEmpty() && definition.releaseReviewer().isEmpty()
+            require(definition.source().isEmpty() && definition.releaseReviewer().isEmpty() && definition.visitBinding() == null
                             && definition.decisions().stream().allMatch(d -> d.answer().isEmpty()),
                     "模型不能代替用户确认制度或提供原文");
             require(definition.modules().stream().allMatch(m -> m.readRole().isEmpty() && m.writeRole().isEmpty()
-                            && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null
+                            && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null && m.allocation() == null
                             && m.layouts().isEmpty() && m.pattern() == null
                             && m.actions().stream().allMatch(a -> a.role().isEmpty() && !a.aiExposed() && a.approval() == null && a.move() == null)
                             && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty() && f.snapshot() == null)),
@@ -446,10 +447,44 @@ class WorkspaceController {
                 (runtime, user) -> runtime.page(user, app, module, release, search, state, page, size, sort, descending));
     }
 
+    @GetMapping({LIVE + "/summary", SIM + "/summary"})
+    List<Records.Summary> summary(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                                  @PathVariable String module, @RequestParam int release,
+                                  @RequestParam(required = false) String search, @RequestParam(required = false) String state,
+                                  @RequestParam(required = false) String measure) {
+        return withRecords(current(session), path,
+                (runtime, user) -> runtime.summary(user, app, module, release, search, state, measure));
+    }
+
+    @PostMapping(value = {LIVE + "/lookup", SIM + "/lookup"}, consumes = APPLICATION_JSON_VALUE)
+    List<Records.Row> lookup(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                             @PathVariable String module, @RequestParam int release, @RequestBody Records.Lookup input) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.lookup(user, app, module, release, input));
+    }
+
+    @PostMapping(value = {LIVE + "/selected", SIM + "/selected"}, consumes = APPLICATION_JSON_VALUE)
+    List<Records.Row> selected(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                               @PathVariable String module, @RequestParam int release, @RequestBody List<UUID> ids) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.selected(user, app, module, release, ids));
+    }
+
     @PostMapping(value = {LIVE + "/proposals", SIM + "/proposals"}, consumes = APPLICATION_JSON_VALUE)
     Records.Proposal proposeAction(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
                                    @PathVariable String module, @RequestBody Records.Suggestion input) {
         return withRecords(current(session), path, (runtime, user) -> runtime.propose(user, app, module, input));
+    }
+
+    @PostMapping(value = {LIVE + "/visits", SIM + "/visits"}, consumes = APPLICATION_JSON_VALUE)
+    VisitNotes.Card visit(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                          @PathVariable String module, @RequestParam int release, @RequestBody Prompt input) {
+        return withRecords(current(session), path, (runtime, user) ->
+                runtime.proposeVisit(user, app, module, release, input.text(), path.containsKey("sandbox")));
+    }
+
+    @PostMapping(value = {LIVE + "/visits/{id}/confirm", SIM + "/visits/{id}/confirm"}, consumes = APPLICATION_JSON_VALUE)
+    List<Records.Row> confirmVisit(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                                   @PathVariable String module, @PathVariable UUID id, @RequestBody VisitNotes.Selection input) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.confirmVisit(user, app, module, id, input));
     }
 
     @PostMapping(value = {LIVE + "/proposal-batches", SIM + "/proposal-batches"}, consumes = APPLICATION_JSON_VALUE)

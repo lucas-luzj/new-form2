@@ -13,7 +13,48 @@ import java.util.UUID;
 import java.util.function.Function;
 
 public record Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions,
-                         List<Report> reports, String releaseReviewer) {
+                         List<Report> reports, String releaseReviewer, VisitBinding visitBinding) {
+    public Definition(int bdl, String name, List<Module> modules, String source, List<Decision> decisions,
+                      List<Report> reports, String releaseReviewer) {
+        this(bdl, name, modules, source, decisions, reports, releaseReviewer, null);
+    }
+
+    public record VisitBinding(String visit, String customer, String customerName, String contact, String date,
+                               String estimate, String unit, String promise, String task) {
+        void validate(Definition app) {
+            var parent = app.module(visit);
+            var child = app.module(promise);
+            var ref = parent.binding(customer);
+            require(ref.type == Kind.REFERENCE && !visit.equals(promise) && !visit.equals(ref.target)
+                    && !promise.equals(ref.target), "拜访、客户和承诺必须是三个不同模块");
+            require(app.module(ref.target).binding(customerName).type == Kind.TEXT
+                    && parent.binding(contact).type == Kind.TEXT && parent.binding(date).type == Kind.DATE
+                    && parent.binding(estimate).type == Kind.NUMBER && parent.binding(unit).type == Kind.TEXT
+                    && !unit.equals(contact) && child.binding(task).type == Kind.TEXT,
+                    "拜访助手须分别绑定客户名称、联系人、拜访日期、估计数量、单位和承诺事项");
+            var reminder = child.reminder;
+            require(reminder != null && reminder.origin != null && reminder.calendar == null
+                    && visit.equals(child.binding(reminder.origin.reference).target)
+                    && child.binding(reminder.date).type == Kind.DATE
+                    && reminder.state.equals(child.states.getFirst()) && reminder.origin.state.equals(parent.states.getFirst()),
+                    "承诺须按原日期提醒，待办与来源状态均选初始状态，来源关联拜访");
+            checkInputs(parent, Set.of(customer, contact, date, estimate, unit));
+            checkInputs(child, Set.of(task, reminder.origin.reference, reminder.date));
+        }
+
+        private static void checkInputs(Module m, Set<String> keys) {
+            require(m.claim == null && m.ledger == null && m.allocation == null
+                    && m.fields.stream().allMatch(f -> !f.required || keys.contains(f.id)),
+                    m.name + "：拜访助手不能绑定领取、分账、分配或有其他必填字段的模块");
+        }
+
+        boolean allowed(Definition app, Platform.User user) {
+            var parent = app.module(visit);
+            var child = app.module(promise);
+            return parent.readable(user) && child.readable(user) && user.allows(parent.writeRole)
+                    && user.allows(child.writeRole) && app.module(parent.field(customer).target).readable(user);
+        }
+    }
     public record Decision(String question, String answer, String module, String evidence) {
         public Decision(String question, String answer) {
             this(question, answer, null, null);
@@ -244,7 +285,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     public record Reservation(String date, String year) {}
     public record Ledger(String resource, String opening, String quantity, String unit, List<String> accounts,
-                         Reservation reservation, String stocktakeRole) {
+                         Reservation reservation, String stocktakeRole, RefundPolicy refund) {
+        public Ledger(String resource, String opening, String quantity, String unit, List<String> accounts,
+                      Reservation reservation, String stocktakeRole) {
+            this(resource, opening, quantity, unit, accounts, reservation, stocktakeRole, null);
+        }
         public Ledger(String resource, String opening, String quantity, String unit, List<String> accounts,
                       Reservation reservation) {
             this(resource, opening, quantity, unit, accounts, reservation, null);
@@ -253,11 +298,18 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             this(resource, opening, quantity, unit, accounts, null);
         }
         Ledger withStocktake(String role) {
-            return new Ledger(resource, opening, quantity, unit, accounts, reservation, role);
+            return new Ledger(resource, opening, quantity, unit, accounts, reservation, role, refund);
         }
     }
     public record Side(String reference, String total, String match) {}
-    public record Allocation(Side demand, Side supply, String quantity, String unit) {}
+    public record Allocation(Side demand, Side supply, String quantity, String unit, Boolean fulfillment) {
+        public Allocation {
+            if (fulfillment == null) fulfillment = false;
+        }
+        public Allocation(Side demand, Side supply, String quantity, String unit) {
+            this(demand, supply, quantity, unit, false);
+        }
+    }
     public record Move(String from, String to, boolean partial) {}
     public record Step(String role, boolean all, Rule when, Integer timeoutHours) {
         public Step(String role, boolean all, Rule when) {
@@ -482,6 +534,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         private void validateLedger(Definition app) {
             checkLabel(ledger.unit);
             unique(ledger.accounts, Function.identity(), 2, 12, "账户");
+            if (ledger.refund != null) ledger.refund.validate(this);
             Field ref = field(ledger.resource);
             Field amount = field(ledger.quantity);
             require(ref.type == Kind.REFERENCE && ref.required && ref.visibleRole.isEmpty()
@@ -533,12 +586,16 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 var ref = binding(side.reference);
                 require(ref.type == Kind.REFERENCE && endpoints.add(ref.target), "分配双方须关联不同的台账，每个台账只能参与一种分配");
                 var target = app.module(ref.target);
+                var total = target.field(side.total);
+                boolean frozen = side == allocation.demand && !allocation.fulfillment && total.snapshot != null
+                        && total.type == Kind.NUMBER && total.visibleRole.isEmpty();
                 require(target.scope == Scope.ALL && readRole.equals(target.readRole) && target.ledger == null
-                                && target.claim == null && target.actions.isEmpty(),
-                        "分配双方须为无动作、无领取的普通台账，与分配单查看岗位相同且全部记录可见");
-                var total = target.binding(side.total);
-                require(total.type == Kind.NUMBER || total.type == Kind.DETAIL && total.total != null,
-                        "分配总量须为必填数字或明细合计");
+                                && target.claim == null && target.allocation == null
+                                && (target.actions.isEmpty() || frozen && target.actions.stream().noneMatch(a -> a.approval != null)),
+                        "分配双方须同查看岗位、全部可见且无领取；仅需求方使用动作快照时可有普通动作");
+                require(frozen || total.required && total.visibleRole.isEmpty()
+                                && (total.type == Kind.NUMBER || total.type == Kind.DETAIL && total.total != null),
+                        "分配总量须为公开的必填数字、明细合计或需求方的数字快照");
                 if (side.match == null) continue;
                 var key = target.binding(side.match);
                 require(key.type == Kind.TEXT || key.type == Kind.CHOICE || key.type == Kind.REFERENCE,
@@ -756,6 +813,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             if (d.evidence != null) checkEvidence(source, d.evidence);
         }
         modules.forEach(m -> m.validate(this));
+        if (visitBinding != null) visitBinding.validate(this);
         unique(reports, Report::id, 0, 24, "报表标识");
         unique(reports, Report::name, 0, 24, "报表名称");
         for (var report : reports) {
@@ -780,7 +838,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         var visible = modules.stream().filter(m -> m.readable(user))
                 .map(m -> m.project(user, this)).filter(m -> !m.fields.isEmpty()).toList();
         return new Definition(bdl, name, visible, "", List.of(), reports.stream()
-                .map(r -> r.project(visible)).filter(java.util.Objects::nonNull).toList());
+                .map(r -> r.project(visible)).filter(java.util.Objects::nonNull).toList(), "",
+                visitBinding != null && visitBinding.allowed(this, user) ? visitBinding : null);
     }
 
     void checkUpgrade(Definition old) {
@@ -792,8 +851,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             Module next = module(before.id);
             require(java.util.Objects.equals(before.pattern, next.pattern),
                     before.name + "：已发布模块不能增加、移除或替换业务模式及其固定参数");
-            if (before.pattern != null && before.pattern.kind() == BusinessPattern.Kind.CUSTODY) {
-                require(before.states.equals(next.states), before.name + "：不能调换已发布的借还状态含义");
+            if (before.pattern != null && before.pattern.kind() == BusinessPattern.Kind.CUSTODY
+                    || before.ledger != null && before.ledger.refund != null) {
+                require(before.states.equals(next.states), before.name + "：不能调换已发布的借还或退货状态含义");
             }
             require(before.ledger == null ? next.ledger == null : next.ledger != null
                             && before.ledger.withStocktake(next.ledger.stocktakeRole).equals(next.ledger),
