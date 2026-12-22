@@ -78,6 +78,11 @@ export interface Step { role: string; all: boolean; when: Rule | null; timeoutHo
 export interface WorkCalendar {
   firstYear: number; lastYear: number; weekdays: number[]; holidays: string[]; extraDays: string[]; offset: number
 }
+export interface Balance { keys: string[] }
+export interface Post {
+  ledger: string; field: string; lines: string; quantity: string
+  from: Record<string, string>; to: Record<string, string>; reverse?: boolean
+}
 export interface Action {
   name: string; from: string; to: string; role: string
   when: Rule | null
@@ -86,6 +91,7 @@ export interface Action {
   aiExposed?: boolean
   approval?: { approved: string; steps: Step[]; partial?: boolean } | null
   stock?: StockEffect | null
+  post?: Post[] | null
 }
 export interface Columns { order: string[]; hidden: string[] }
 export interface Layout extends Columns { view: 'DESKTOP' | 'CARD'; role: string }
@@ -101,6 +107,7 @@ export interface Module {
   id: string; name: string; fields: Field[]; states: string[]; actions: Action[]
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
+  balance?: Balance | null
   allocation?: Allocation | null
   layouts?: Layout[]
   pattern?: BusinessPattern | null
@@ -219,6 +226,20 @@ export function explain(module: Module, action: Action) {
   }
   const changes = action.transitions?.map(t => `${module.fields.find(f=>f.id===t.field)?.label || '未选择维度'}：${t.from} → ${t.to}`)
   const captures = module.fields.filter(f => f.snapshot?.action===action.name).map(f => f.label)
+  if (action.post?.length) {
+    if (action.post[0].reverse) {
+      return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}，并撤销本单已过账的数量变动。`
+    }
+    const parts = action.post.map(p => {
+      const detail = module.fields.find(f => f.id === p.lines)
+      const qty = detail?.columns.find(c => c.id === p.quantity)?.label || '未选择列'
+      const hasFrom = Object.keys(p.from ?? {}).length > 0
+      const hasTo = Object.keys(p.to ?? {}).length > 0
+      const move = hasFrom && hasTo ? '调拨' : hasFrom ? '扣减' : '增加'
+      return `按「${detail?.label || '未选择明细'}」每行的「${qty}」${move}余额记录`
+    })
+    return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}，${parts.join('；')}。`
+  }
   const posting = action.stock ? stockText(module, action.stock) : ''
   return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}${posting}。`
 }

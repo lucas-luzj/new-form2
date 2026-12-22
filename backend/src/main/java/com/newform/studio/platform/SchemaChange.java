@@ -55,6 +55,25 @@ final class SchemaChange {
         return change;
     }
 
+    /**
+     * 余额键变化时删除旧索引，新索引由 Records.migrate 在补齐列之后建立。
+     * 键列已经存在时提前查重，让发布审阅就能发现重复数据；本次新增或重建的列还没有值，无需预查。
+     */
+    private void balanceIndex(Module old, Module updated) {
+        var beforeKeys = old.balance() == null ? List.<String>of() : old.balance().keys();
+        var keys = updated.balance() == null ? List.<String>of() : updated.balance().keys();
+        if (keys.equals(beforeKeys)) return;
+        if (!beforeKeys.isEmpty()) {
+            before.add(() -> tx.execute("drop index if exists " + Records.balanceIndexName(app, old)));
+        }
+        boolean stored = keys.stream().allMatch(key -> {
+            var was = find(old.fields(), key);
+            return was != null && was.type() == Kind.REFERENCE
+                    && Objects.equals(was.target(), updated.field(key).target());
+        });
+        if (!keys.isEmpty() && stored) Records.requireUniqueKeys(tx, app, updated);
+    }
+
     List<Impact> impacts() {
         return List.copyOf(impacts);
     }
@@ -138,7 +157,10 @@ final class SchemaChange {
         }
         for (var f : updated.fields()) {
             if (find(old.fields(), f.id()) == null && f.required() && f.type() != Kind.STATE) {
-                report(updated, f.label(), "新增必填字段，已有记录为空，下次编辑时需补填", tx.fetchCount(table));
+                boolean key = updated.balance() != null && updated.balance().keys().contains(f.id());
+                report(updated, f.label(), key
+                        ? "新增余额键，已有记录为空，过账匹配不到；请先补填再办理过账"
+                        : "新增必填字段，已有记录为空，下次编辑时需补填", tx.fetchCount(table));
             }
         }
 
@@ -189,7 +211,8 @@ final class SchemaChange {
 
         retained.put(old.id(), new Module(old.id(), old.name(), kept, old.states(), old.actions(), old.readRole(),
                 old.writeRole(), old.scope(), old.ledger(), old.reminder(), old.claim(), old.allocation(),
-                old.layouts(), old.pattern()));
+                old.layouts(), old.pattern(), old.balance()));
+        balanceIndex(old, updated);
 
         for (var f : updated.fields()) {
             var before = find(old.fields(), f.id());

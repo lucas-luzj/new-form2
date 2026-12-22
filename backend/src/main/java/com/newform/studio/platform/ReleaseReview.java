@@ -7,6 +7,7 @@ import org.jooq.DSLContext;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -230,7 +231,7 @@ final class ReleaseReview {
         } + rule.value();
     }
 
-    private static String describe(Module m, Action action) {
+    private static String describe(Definition app, Module m, Action action) {
         String description = role(action.role()) + "：" + action.from() + " → " + action.to() + condition(m, action.when())
                 + (action.aiExposed() ? "，开放办理助手" : "");
         var approval = action.approval();
@@ -247,7 +248,44 @@ final class ReleaseReview {
         for (var t : action.transitions()) {
             description += "，" + m.field(t.field()).label() + "：" + t.from() + " → " + t.to();
         }
+        var stock = action.stock();
+        if (stock != null) {
+            if (stock.direction() == Definition.Direction.REVERSE) description += "，撤销库存过账";
+            else {
+                var detail = m.field(stock.detail());
+                var target = app.module(detail.column(stock.item()).target());
+                description += "，库存" + (stock.direction() == Definition.Direction.IN ? "增加 " : "扣减 ")
+                        + target.name() + "·" + target.field(stock.target()).label()
+                        + "（按" + detail.label() + "·" + detail.column(stock.quantity()).label() + "）";
+            }
+        }
+        for (var post : action.post()) {
+            if (post.reverse()) {
+                description += "，撤销过账";
+                continue;
+            }
+            var ledger = app.module(post.ledger());
+            var detail = m.field(post.lines());
+            description += "，过账 " + ledger.name() + "·" + ledger.field(post.field()).label() + "（按" + detail.label()
+                    + "·" + detail.column(post.quantity()).label()
+                    + (post.from().isEmpty() ? "" : "；扣减 " + keys(m, detail, ledger, post.from()))
+                    + (post.to().isEmpty() ? "" : "；增加 " + keys(m, detail, ledger, post.to())) + "）";
+        }
         return description;
+    }
+
+    private static String keys(Module m, Definition.Field detail, Module ledger, Map<String, String> side) {
+        return String.join("、", ledger.balance().keys().stream().map(key -> {
+            var binding = side.get(key);
+            return ledger.field(key).label() + "=" + (binding.contains(".")
+                    ? detail.label() + "·" + detail.column(binding.substring(binding.indexOf('.') + 1)).label()
+                    : m.field(binding).label());
+        }).toList());
+    }
+
+    private static String balanceKeys(Module m) {
+        if (m == null || m.balance() == null || m.balance().keys().isEmpty()) return "无";
+        return String.join("、", m.balance().keys().stream().map(key -> m.field(key).label()).toList());
     }
 
     private static List<String> changes(Definition previous, Definition next) {
@@ -292,6 +330,9 @@ final class ReleaseReview {
                 changes.add(prefix + "绑定业务模式 v" + pattern.version() + "：" + title);
             }
             if (old == null || !access(m).equals(access(old))) changes.add(prefix + (old == null ? "" : access(old) + " → ") + access(m));
+            if (!balanceKeys(m).equals(balanceKeys(old))) {
+                changes.add(prefix + "余额键：" + balanceKeys(old) + " → " + balanceKeys(m));
+            }
             for (var f : m.fields()) {
                 var before = old == null ? null : old.fields().stream().filter(x -> x.id().equals(f.id())).findFirst().orElse(null);
                 String item = prefix + f.label() + "：";
@@ -328,7 +369,8 @@ final class ReleaseReview {
             for (var a : m.actions()) {
                 var before = old == null ? null : old.actions().stream().filter(x -> x.name().equals(a.name())).findFirst().orElse(null);
                 if (a.equals(before)) continue;
-                changes.add(prefix + a.name() + "：" + (before == null ? "新增 " : describe(old, before) + " 改为 ") + describe(m, a));
+                changes.add(prefix + a.name() + "：" + (before == null ? "新增 " : describe(previous, old, before) + " 改为 ")
+                        + describe(next, m, a));
             }
             if (!Objects.equals(old == null ? null : old.reminder(), m.reminder())) changes.add(prefix + "待办口径变化，存量待办将按新规则显示");
             if (!Objects.equals(old == null ? null : old.claim(), m.claim())) changes.add(prefix + "领取或回收规则变化，请核对岗位与期限");

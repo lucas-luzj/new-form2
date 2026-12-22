@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View, MagicStick } from '@element-plus/icons-vue'
 import AiStudio from './AiStudio.vue'
-import { api, arithmetic, creditAccount, defaultColumns, directions, downloadDefinition, downloadJson, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Action, type Application, type Decision, type Definition,  type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Signoff, type StockEffect, type Version } from './platform'
+import { api, arithmetic, creditAccount, defaultColumns, directions, downloadDefinition, downloadJson, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Action, type Application, type Decision, type Definition,  type Field, type Layout, type Module, type PatternSuggestion, type Post, type ReleaseReview, type Sandbox, type Signoff, type StockEffect, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -315,6 +315,68 @@ function toggleStock(action: Action) {
 function setDirection(action: Action, direction: StockEffect['direction']) {
   action.stock = direction !== 'REVERSE' && !action.stock?.detail ? stockDefaults(direction) : { ...action.stock!, direction }
 }
+const balanceFields = computed(() => mod.value.fields.filter(f => f.type === 'REFERENCE' && f.required && f.target && !f.snapshot && !f.visibleRole))
+function toggleBalance() {
+  mod.value.balance = mod.value.balance ? null : { keys: [] }
+  if (mod.value.balance) mod.value.scope = 'ALL'
+}
+function toggleBalanceKey(id: string) {
+  if (!mod.value.balance) return
+  const keys = mod.value.balance.keys
+  const at = keys.indexOf(id)
+  if (at >= 0) keys.splice(at, 1)
+  else if (keys.length < 3) keys.push(id)
+}
+const ledgers = computed(() => app.value.definition.modules.filter(m => m.id !== mod.value.id && (m.balance?.keys?.length ?? 0) > 0))
+function ledgerOf(id: string | null | undefined) {
+  return app.value.definition.modules.find(m => m.id === id)
+}
+function postTargets(ledger: string | null | undefined) {
+  return ledgerOf(ledger)?.fields.filter(f => f.type === 'NUMBER' && !f.snapshot && !f.visibleRole) ?? []
+}
+function postBindings(ledger: string | null | undefined, detail: string | null | undefined, key: string) {
+  const keyField = ledgerOf(ledger)?.fields.find(f => f.id === key)
+  const target = keyField?.target
+  const options: { value: string; label: string }[] = []
+  if (!target) return options
+  for (const f of mod.value.fields) {
+    if (f.type === 'REFERENCE' && f.target === target && !f.snapshot && !f.visibleRole) options.push({ value: f.id, label: '表头·' + f.label })
+  }
+  const d = mod.value.fields.find(f => f.id === detail)
+  for (const c of d?.columns ?? []) {
+    if (c.type === 'REFERENCE' && c.target === target) options.push({ value: `${detail}.${c.id}`, label: '明细·' + c.label })
+  }
+  return options
+}
+function addPost(a: Action) {
+  const ledger = ledgers.value[0]
+  const detail = stockDetails()[0]
+  a.post = [...(a.post ?? []), {
+    ledger: ledger?.id ?? '', field: postTargets(ledger?.id)[0]?.id ?? '', lines: detail?.id ?? '',
+    quantity: stockColumns(detail?.id ?? null).find(c => numericColumn(c))?.id ?? '', from: {}, to: {},
+  }]
+}
+function dropPost(a: Action, i: number) {
+  a.post?.splice(i, 1)
+  if (!a.post?.length) a.post = null
+}
+function setPostLedger(p: Post, ledger: string) {
+  p.ledger = ledger
+  p.field = postTargets(ledger)[0]?.id ?? ''
+  p.from = {}
+  p.to = {}
+}
+function setPostBinding(p: Post, side: 'from' | 'to', key: string, value: string) {
+  const map = { ...(p[side] ?? {}) }
+  if (value) map[key] = value
+  else delete map[key]
+  p[side] = map
+}
+const postReverse = (a: Action) => !!a.post?.length && !!a.post[0].reverse
+function togglePostReverse(a: Action) {
+  a.post = postReverse(a) ? null : [{ ledger: '', field: '', lines: '', quantity: '', from: {}, to: {}, reverse: true }]
+}
+const postAllowed = (a: Action) => !mod.value.ledger && !mod.value.allocation && !a.stock && !a.approval && !a.move && !a.transitions?.length && !a.aiExposed
 function renameState(i: number, value: string) {
   const old = mod.value.states[i]
   if (mod.value.reminder?.state === old) mod.value.reminder.state = value
@@ -582,6 +644,13 @@ async function publishCandidate() {
           </div>
         </div>
         <button class="link" @click="mod.fields.push(field())"><Plus />添加字段</button>
+        <div v-if="!mod.ledger && !mod.allocation && !mod.claim && !mod.pattern && !mod.actions.length" class="full rule">
+          <label class="check"><input type="checkbox" :checked="!!mod.balance" @change="toggleBalance">作为余额模块（按唯一键定位记录）</label>
+          <template v-if="mod.balance">
+            <p>选择 1–3 个必填公开的关联字段作为余额键。除键字段外不能有必填字段或自动编号字段；其他单据的动作可按这组键自动定位或新建本模块的余额记录。</p>
+            <label v-for="f in balanceFields" :key="f.id" class="check"><input type="checkbox" :checked="mod.balance.keys.includes(f.id)" @change="toggleBalanceKey(f.id)">{{ f.label }}</label>
+          </template>
+        </div>
         <button v-if="app.active" class="link" @click="reviewConversion">预览文本类型迁移</button>
       </template>
       <template v-else-if="tab === '状态与动作'">
@@ -601,7 +670,7 @@ async function publishCandidate() {
             <label>转为<select v-model="a.to"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
           </div>
           <RuleEditor v-model="a.when" :fields="mod.fields" />
-          <label v-if="a.aiExposed || (!mod.ledger && !mod.allocation && !a.stock)" class="check">
+          <label v-if="a.aiExposed || (!mod.ledger && !mod.allocation && !a.stock && !a.post?.length)" class="check">
             <input type="checkbox" v-model="a.aiExposed">向执行岗位开放办理助手（需手动确认）
           </label>
           <div v-for="(t,n) in a.transitions" :key="n" class="row-line">
@@ -654,9 +723,49 @@ async function publishCandidate() {
               </select></label>
             </template>
           </div>
+          <div v-if="a.post?.length" class="full">
+            <template v-if="postReverse(a)">
+              <p>撤销过账：撤销本单尚未撤销的全部过账流水。</p>
+            </template>
+            <template v-else>
+              <div v-for="(p,pi) in a.post" :key="pi" class="rule">
+                <div class="row-line">
+                  <label>余额模块<select :value="p.ledger" @change="setPostLedger(p,($event.target as HTMLSelectElement).value)">
+                    <option value="">请选择</option>
+                    <option v-for="m in ledgers" :key="m.id" :value="m.id">{{ m.name }}</option>
+                  </select></label>
+                  <label>余额字段<select v-model="p.field"><option value="" disabled>请选择</option>
+                    <option v-for="f in postTargets(p.ledger)" :key="f.id" :value="f.id">{{ f.label }}</option>
+                  </select></label>
+                  <label>过账明细<select v-model="p.lines"><option v-for="f in stockDetails()" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
+                  <label>数量列<select v-model="p.quantity"><option v-for="c in stockColumns(p.lines).filter(numericColumn)" :key="c.id" :value="c.id">{{ c.label }}</option></select></label>
+                </div>
+                <div v-for="key in (ledgerOf(p.ledger)?.balance?.keys ?? [])" :key="key" class="row-line">
+                  <label>键「{{ ledgerOf(p.ledger)?.fields.find(f=>f.id===key)?.label }}」来源<select :value="p.from?.[key] ?? ''" @change="setPostBinding(p,'from',key,($event.target as HTMLSelectElement).value)">
+                    <option value="">不指定（入库侧）</option>
+                    <option v-for="o in postBindings(p.ledger,p.lines,key)" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select></label>
+                  <label>去向<select :value="p.to?.[key] ?? ''" @change="setPostBinding(p,'to',key,($event.target as HTMLSelectElement).value)">
+                    <option value="">不指定（出库侧）</option>
+                    <option v-for="o in postBindings(p.ledger,p.lines,key)" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select></label>
+                </div>
+                <p>只填去向为入库（找不到对应余额记录时自动新建）；只填来源为出库；两者都填为调拨。</p>
+                <button class="link" @click="dropPost(a,pi)">移除该过账</button>
+              </div>
+              <button class="link" @click="addPost(a)">+ 添加过账</button>
+            </template>
+          </div>
           <div class="row-line">
-            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length && !a.stock" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null,timeoutHours:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
-            <button v-if="a.stock || (!mod.ledger && !mod.allocation && !a.approval && !a.aiExposed)" class="link" @click="toggleStock(a)">{{ a.stock ? '取消库存过账' : '+ 库存过账' }}</button>
+            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length && !a.stock && !a.post?.length" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null,timeoutHours:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="a.stock || (!mod.ledger && !mod.allocation && !a.approval && !a.aiExposed && !a.post?.length)" class="link" @click="toggleStock(a)">{{ a.stock ? '取消库存过账' : '+ 库存过账' }}</button>
+            <template v-if="a.post?.length">
+              <button class="link" @click="a.post=null">取消数量过账</button>
+            </template>
+            <template v-else>
+              <button v-if="postAllowed(a) && ledgers.length" class="link" @click="addPost(a)">+ 数量过账</button>
+              <button v-if="postAllowed(a)" class="link" @click="togglePostReverse(a)">+ 撤销过账</button>
+            </template>
             <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
           <p>{{ explain(mod,a) }}</p>
         </div>
@@ -878,7 +987,7 @@ async function publishCandidate() {
         <div class="grid">
           <label>可查看岗位<input v-model="mod.readRole" maxlength="40"></label>
           <label>可新建及修改岗位<input v-model="mod.writeRole" maxlength="40"></label>
-          <label class="full">可见记录<select v-model="mod.scope">
+          <label class="full">可见记录<select v-model="mod.scope" :disabled="!!mod.balance && mod.scope === 'ALL'">
             <option value="OWN">本人创建</option><option value="DEPARTMENT">本部门</option><option value="ALL">全部记录</option>
           </select></label>
         </div>

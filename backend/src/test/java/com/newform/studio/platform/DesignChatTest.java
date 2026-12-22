@@ -85,6 +85,104 @@ class DesignChatTest {
     }
 
     @Test
+    void newActionsGetAnEmptyRoleInsteadOfFailingValidation() {
+        var goods = new Module("item", "物品资料", List.of(
+                new Field("name", "名称", Kind.TEXT, true, List.of(), null),
+                new Field("stock", "库存数量", Kind.NUMBER, false, List.of(), null)),
+                List.of("启用"), List.of(), "", "", Scope.ALL);
+        var result = converse(new Definition(1, "进销存", List.of(goods)), null, """
+                {"reply":"已添加入库单","modules":[{"id":"inbound","name":"入库单","fields":[
+                 {"id":"warehouse","label":"仓库","type":"TEXT","required":true},
+                 {"id":"lines","label":"明细","type":"DETAIL","required":true,"columns":[
+                  {"id":"goods","label":"物品","type":"REFERENCE","target":"item","required":true},
+                  {"id":"qty","label":"数量","type":"NUMBER","required":true}]}],
+                 "states":["草稿","完成"],
+                 "actions":[{"name":"确认入库","from":"草稿","to":"完成","when":null,
+                  "stock":{"detail":"lines","item":"goods","quantity":"qty","target":"stock","direction":"IN"}}]}]}
+                """);
+        var inbound = result.modules().get(1);
+        assertThat(inbound.actions()).hasSize(1);
+        assertThat(inbound.actions().getFirst().role()).isEmpty();
+        assertThat(inbound.actions().getFirst().stock().direction()).isEqualTo(Direction.IN);
+        assertThat(events).extracting(e -> e.get("type")).doesNotContain("issues");
+    }
+
+    @Test
+    void keepsExistingActionRoleAndDefaultsOnlyNewOnes() {
+        var doc = new Module("doc", "单据", List.of(new Field("name", "名称", Kind.TEXT, true, List.of(), null)),
+                List.of("草稿", "完成"), List.of(new Action("完成", "草稿", "完成", "仓管", null, null, null)),
+                "*", "*", Scope.ALL);
+        var result = converse(new Definition(1, "进销存", List.of(doc)), null, """
+                {"reply":"加撤销","modules":[{"id":"doc","name":"单据","fields":[
+                 {"id":"name","label":"名称"}],"states":["草稿","完成"],
+                 "actions":[{"name":"完成","from":"草稿","to":"完成","when":null,"role":"其他人"},
+                  {"name":"撤销","from":"完成","to":"草稿","when":null,"role":"其他人"}]}]}
+                """);
+        var actions = result.modules().getFirst().actions();
+        assertThat(actions).extracting(Action::name).containsExactly("完成", "撤销");
+        assertThat(actions).extracting(Action::role).containsExactly("仓管", "");
+    }
+
+    @Test
+    void namesTheOffendingFieldAndIdWhenAnIdentifierIsInvalid() {
+        var goods = new Module("item", "物品资料", List.of(new Field("name", "名称", Kind.TEXT, true, List.of(), null)),
+                List.of("启用"), List.of(), "", "", Scope.ALL);
+        var queue = new ArrayDeque<>(List.of("""
+                {"reply":"加规格","modules":[{"id":"item","name":"物品资料","fields":[
+                 {"id":"name","label":"名称"},{"id":"specName","label":"规格","type":"TEXT"}],
+                 "states":["启用"],"actions":[]}]}
+                """, """
+                {"reply":"改为小写","modules":[{"id":"item","name":"物品资料","fields":[
+                 {"id":"name","label":"名称"},{"id":"spec_name","label":"规格","type":"TEXT"}],
+                 "states":["启用"],"actions":[]}]}
+                """));
+        var request = new DesignChat.Request(null, new Definition(1, "进销存", List.of(goods)), List.of(
+                new DesignChat.Message("user", "给物品资料加规格")), true);
+        new DesignChat(mapper, request, null, 1, (turns, thinking, delta) -> {
+            delta.accept(new ModelDrafts.Delta(true, "分析需求"));
+            return new ModelDrafts.Completion(queue.remove(), false);
+        }, events::add).run();
+        assertThat(events).extracting(e -> e.get("type"))
+                .containsExactly("attempt", "thinking", "issues", "attempt", "thinking", "result");
+        assertThat(events.get(2).get("list").toString())
+                .contains("模块「物品资料」（item）", "字段「规格」的标识「specName」", "须以小写字母开头");
+    }
+
+    @Test
+    void buildsPerWarehouseStockWithBalanceKeysAndPosts() {
+        var goods = new Module("item", "物品资料", List.of(new Field("name", "名称", Kind.TEXT, true, List.of(), null)),
+                List.of("启用"), List.of(), "", "", Scope.ALL);
+        var house = new Module("warehouse", "仓库资料", List.of(new Field("name", "名称", Kind.TEXT, true, List.of(), null)),
+                List.of("启用"), List.of(), "", "", Scope.ALL);
+        var result = converse(new Definition(1, "仓库管理", List.of(goods, house)), null, """
+                {"reply":"已加库存台账和入库单","modules":[
+                 {"id":"stock","name":"库存台账","fields":[
+                   {"id":"item","label":"物品","type":"REFERENCE","target":"item","required":true},
+                   {"id":"warehouse","label":"仓库","type":"REFERENCE","target":"warehouse","required":true},
+                   {"id":"stock_qty","label":"库存数量","type":"NUMBER"}],
+                  "states":["启用"],"actions":[],"balance":{"keys":["item","warehouse"]}},
+                 {"id":"inbound","name":"入库单","fields":[
+                   {"id":"warehouse","label":"入库仓库","type":"REFERENCE","target":"warehouse","required":true},
+                   {"id":"lines","label":"明细","type":"DETAIL","required":true,"columns":[
+                     {"id":"item","label":"物品","type":"REFERENCE","target":"item","required":true},
+                     {"id":"qty","label":"数量","type":"NUMBER","required":true}]}],
+                  "states":["草稿","完成"],"actions":[
+                   {"name":"完成入库","from":"草稿","to":"完成","when":null,
+                    "post":[{"ledger":"stock","field":"stock_qty","lines":"lines","quantity":"qty",
+                      "to":{"item":"lines.item","warehouse":"warehouse"}}]},
+                   {"name":"撤销入库","from":"完成","to":"草稿","when":null,"post":[{"reverse":true}]}]}]}
+                """);
+        var stock = result.modules().stream().filter(m -> m.id().equals("stock")).findFirst().orElseThrow();
+        assertThat(stock.balance().keys()).containsExactly("item", "warehouse");
+        assertThat(stock.scope()).isEqualTo(Scope.ALL);
+        var inbound = result.modules().stream().filter(m -> m.id().equals("inbound")).findFirst().orElseThrow();
+        assertThat(inbound.actions().getFirst().post()).hasSize(1);
+        assertThat(inbound.actions().getFirst().role()).isEmpty();
+        assertThat(inbound.actions().get(1).post().getFirst().reverse()).isTrue();
+        assertThat(events).extracting(e -> e.get("type")).doesNotContain("issues");
+    }
+
+    @Test
     void keepsDetailColumnSettingsWhenTheModelOnlyNamesThem() {
         var columns = List.of(new Field("goods", "物品", Kind.REFERENCE, true, List.of(), "item"),
                 new Field("label", "品名", Kind.TEXT, false, List.of(), null, "", List.of(), null, null, null, null,

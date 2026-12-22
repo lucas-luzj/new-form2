@@ -10,6 +10,7 @@ import org.jooq.DataType;
 import org.jooq.Record;
 import org.jooq.Table;
 import org.jooq.TransactionalCallable;
+import org.jooq.exception.IntegrityConstraintViolationException;
 import org.jooq.impl.SQLDataType;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -137,6 +138,30 @@ class Records {
                 reminder.due(range.value2());
             }
         }
+        if (module.balance() != null && !module.balance().keys().isEmpty()) balanceIndex(tx, app, module);
+    }
+
+    static String balanceIndexName(UUID app, Module module) {
+        return "ux_" + app.toString().replace("-", "") + "_" + module.id() + "_balance";
+    }
+
+    /** 余额模块按唯一键建唯一索引，供按键定位、自动建行和并发防重。 */
+    private static void balanceIndex(DSLContext tx, UUID app, Module module) {
+        var index = balanceIndexName(app, module);
+        if (Boolean.TRUE.equals(tx.fetchOne("select to_regclass(?) is not null", index).get(0, Boolean.class))) return;
+        requireUniqueKeys(tx, app, module);
+        var cols = String.join(", ", module.balance().keys().stream().map(k -> "f_" + k).toList());
+        tx.execute("create unique index if not exists " + index + " on " + tableFor(app, module).getName()
+                + " (" + cols + ")");
+    }
+
+    static void requireUniqueKeys(DSLContext tx, UUID app, Module module) {
+        var cols = module.balance().keys().stream().map(k -> "f_" + k).toList();
+        // 唯一索引不限制空键，升级前尚未补填键的记录不算重复。
+        int duplicates = tx.fetchOne("select count(*) from (select 1 from " + tableFor(app, module).getName()
+                + " where " + String.join(" and ", cols.stream().map(c -> c + " is not null").toList())
+                + " group by " + String.join(", ", cols) + " having count(*) > 1) d").get(0, Integer.class);
+        require(duplicates == 0, "模块「" + module.name() + "」按余额键存在 " + duplicates + " 组重复记录，请先合并或删除后再发布");
     }
 
     static Condition scope(User user, Module module) {
@@ -935,9 +960,9 @@ class Records {
                         Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
                     }
                     operation = cmd.action;
-                    if (action.stock() != null) {
+                    if (action.stock() != null || !action.post().isEmpty()) {
                         StockMoves.apply(tx, app, definition, module, action, id, cmd.revision + 1, cmd.release, user,
-                                documentLabel(module, existing));
+                                documentLabel(module, existing), values(module.fields(), existing));
                     }
                 } else if (cmd.operation == Operation.HANDOFF) {
                     Approvals.handoff(platform, tx, app, definition, module, id, existing.get(DEPT), cmd.handoff);
@@ -1007,7 +1032,14 @@ class Records {
                         var old = before.get(f.id());
                         require(value == null ? old == null
                                         : old != null && ((BigDecimal) value).compareTo(new BigDecimal(old)) == 0,
-                                f.label() + "由出入库过账维护，不能直接修改");
+                                f.label() + "由数量过账维护，不能直接修改");
+                    }
+                    if (cmd.operation == Operation.UPDATE && module.balance() != null
+                            && module.balance().keys().contains(f.id())) {
+                        var old = before.get(f.id());
+                        // 空键允许补填（升级前的旧记录）；有流水后改键等于无凭据地搬走库存。
+                        require(old == null || old.equals(String.valueOf(value)) || !StockMoves.received(tx, app, key, id),
+                                f.label() + "是余额键，本记录已有过账流水，不能修改");
                     }
                     if (value instanceof UUID target) {
                         var linked = definition.module(f.target());
@@ -1026,8 +1058,14 @@ class Records {
             }
             changes.put(STATE, state);
             changes.put(REV, cmd.revision + 1);
-            if (cmd.operation == Operation.CREATE) tx.insertInto(table).set(changes).execute();
-            else tx.update(table).set(changes).where(ID.eq(id)).execute();
+            try {
+                if (cmd.operation == Operation.CREATE) tx.insertInto(table).set(changes).execute();
+                else tx.update(table).set(changes).where(ID.eq(id)).execute();
+            } catch (IntegrityConstraintViolationException e) {
+                if (module.balance() == null || !"23505".equals(e.sqlState())) throw e;
+                throw new IllegalArgumentException(module.name() + "：相同" + String.join("、", module.balance().keys()
+                        .stream().map(k -> module.field(k).label()).toList()) + "的记录已存在");
+            }
             if (writing) {
                 Attachments.replace(tx, app, projected, id, cmd, uploads, metadata);
                 for (var f : projected.fields()) {

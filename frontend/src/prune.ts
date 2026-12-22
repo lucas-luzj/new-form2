@@ -8,6 +8,7 @@ export function pruneModule(definition: Definition, id: string): string[] {
   if (!removed) return notes
   const others = definition.modules.filter(m => m.id !== id)
   for (const m of others) {
+    prunePosts(m, p => p.ledger === id, notes)
     for (const f of [...m.fields]) {
       if (f.type === 'REFERENCE' && f.target === id) {
         notes.push(`移除「${m.name}」的关联字段「${f.label}」`)
@@ -90,6 +91,15 @@ export function pruneField(definition: Definition, moduleId: string, fieldId: st
       }
     }
     if (action.stock?.detail === fieldId) dropStock(m, action, notes)
+    if (action.post?.length) pruneActionPosts(m, action, p =>
+      p.lines === fieldId || p.quantity === fieldId
+      || Object.values(p.from ?? {}).some(v => v === fieldId || v.startsWith(fieldId + '.'))
+      || Object.values(p.to ?? {}).some(v => v === fieldId || v.startsWith(fieldId + '.')), notes)
+  }
+  if (m.balance?.keys.includes(fieldId)) {
+    m.balance = null
+    notes.push(`取消「${m.name}」的余额键设置`)
+    for (const other of definition.modules) if (other.id !== m.id) prunePosts(other, p => p.ledger === m.id, notes)
   }
   if (m.reminder?.date === fieldId) {
     m.reminder = null
@@ -141,6 +151,10 @@ export function pruneColumn(definition: Definition, moduleId: string, detailId: 
   for (const action of m.actions) {
     const stock = action.stock
     if (stock?.detail === detailId && (stock.item === columnId || stock.quantity === columnId)) dropStock(m, action, notes)
+    if (action.post?.length) pruneActionPosts(m, action, p =>
+      p.lines === detailId && (p.quantity === columnId
+        || Object.values(p.from ?? {}).some(v => v === `${detailId}.${columnId}`)
+        || Object.values(p.to ?? {}).some(v => v === `${detailId}.${columnId}`)), notes)
   }
   return notes
 }
@@ -184,6 +198,7 @@ function pruneExternal(definition: Definition, owner: Module, removed: Field, no
       const item = m.fields.find(f => f.id === stock.detail)?.columns.find(c => c.id === stock.item)
       if (item?.target === owner.id) dropStock(m, action, notes)
     }
+    if (m.id !== owner.id) prunePosts(m, p => p.ledger === owner.id && p.field === id, notes)
     for (const detail of m.fields) {
       for (const column of detail.columns ?? []) {
         const reference = detail.columns.find(c => c.id === column.lookup?.column)
@@ -224,6 +239,21 @@ function pruneReports(definition: Definition, stale: (metric: NonNullable<Defini
 function dropStock(m: Module, action: Module['actions'][number], notes: string[]) {
   action.stock = null
   notes.push(`取消「${m.name}」动作「${action.name}」的库存过账`)
+}
+
+function prunePosts(m: Module, stale: (p: NonNullable<Module['actions'][number]['post']>[number]) => boolean, notes: string[]) {
+  for (const action of m.actions) {
+    if (action.post?.length) pruneActionPosts(m, action, stale, notes)
+  }
+}
+
+function pruneActionPosts(m: Module, action: Module['actions'][number], stale: (p: NonNullable<Module['actions'][number]['post']>[number]) => boolean,
+  notes: string[]) {
+  if (!action.post?.length) return
+  const kept = action.post.filter(p => !stale(p))
+  if (kept.length === action.post.length) return
+  action.post = kept.length ? kept : null
+  notes.push(`「${m.name}」动作「${action.name}」移除相关数量过账`)
 }
 
 function dropLedger(m: Module, notes: string[]) {

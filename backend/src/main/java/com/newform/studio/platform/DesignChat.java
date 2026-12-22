@@ -60,7 +60,9 @@ final class DesignChat {
             {"id":"contract","name":"合同",
              "fields":[{"id":"title","label":"合同名称","type":"TEXT","required":true,"options":[],"target":null}],
              "states":["草稿","已归档"],"actions":[{"name":"归档","from":"草稿","to":"已归档","when":null}]}
-            id：以小写字母开头，仅小写字母、数字、下划线，不超过 20 位。名称、标签、选项、状态用中文，不超过 40 字。
+            id：模块、字段、明细列、报表的 id 都必须全小写，以小写字母开头，仅小写字母、数字、下划线，不超过 20 位
+            （例如 item_id、unit_price、goods；不要驼峰、中文、连字符或空格）。动作没有 id，用 name 标识。
+            名称、标签、选项、状态用中文，不超过 40 字。
             最多 24 个模块，每个 1–60 个字段、1–30 个状态；模块名、字段标签各自不得重复。
             states 第一项为初始状态，每个状态都必须能由动作从初始状态到达；动作 from 和 to 不同；无动作时只有一个状态。
             when 形如 {"field":"字段id","op":"GT","value":"0"}，数字和日期可用 GT GE LT LE EQ NE，其他只能 EQ NE，不能用于关联或附件。
@@ -89,20 +91,35 @@ final class DesignChat {
             STATE 独立受控状态：required=false，options 2–30 个且首项为初始值，由动作的
               "transitions":[{"field":"字段id","from":"待发","to":"已发"}] 改变，每个选项都须能到达。
             日期待办 "reminder":{"date":"日期字段id","state":"生效状态"}。
-            出入库过账（动作属性 "stock"，由动作按明细逐行增减物品资料上的数量字段，库存不足时拒绝出库）：
-              入库 {"name":"确认入库","from":"草稿","to":"已入库","when":null,
-                "stock":{"detail":"明细字段id","item":"明细中物品关联列id","quantity":"数量列id","target":"物品模块中的库存数量 NUMBER 字段id","direction":"IN"}}；
-              出库 direction 为 "OUT"；反审核/作废用 {"name":"撤销入库","from":"已入库","to":"草稿","stock":{"direction":"REVERSE"}}。
-              过账后单据不能修改，撤销后才能改；库存字段由过账维护（新建物品时可录期初库存）。带 stock 的动作不能设 aiExposed。
-            经销存类应用建议：物品资料（含库存数量、参考价）、供应商、客户、采购单、入库单、销售单、出库单，单据带明细和自动编号。
+            数量过账（库存、按仓库库存、调拨优先用它；动作属性 "post" 是数组，一个动作可以同时过账多本余额、多个字段）：
+              余额记录仍是普通模块（如库存台账），模块上声明唯一键 "balance":{"keys":["item","warehouse"]}，
+                keys 为 1–3 个指向其他模块的必填公开关联字段；余额模块不能有动作、分账、分配、领取、业务模式，
+                除键字段外不能有必填字段，也不能有自动编号字段；系统会把它设为全部记录可见。
+              动作 "post":[{"ledger":"余额模块id","field":"余额数字字段id","lines":"明细字段id","quantity":"数量列id",
+                "from":{"键名":"绑定"},"to":{"键名":"绑定"}}]。
+              from/to 的键名必须与 balance.keys 完全一致；绑定写 "明细字段id.关联列id"（必须是 lines 明细中的关联列，
+                目标与键字段一致）或本模块公开的表头关联字段id。
+              只写 to 是入库（按键找不到余额记录时自动新建，只填键和系统字段）；只写 from 是出库（找不到或不足报库存不足）；
+                from 和 to 都写是调拨（同一行来源减、去向加）。撤销过账用 "post":[{"reverse":true}]。
+              余额字段由过账维护（新建余额记录时可录期初值）；过账后单据不能修改，撤销后才能改。
+              带 post 的动作不能同时分账、分配、审批、受控状态变更或设 aiExposed。
+              示例：库存台账 stock 声明 {"keys":["item","warehouse"]}，含 stock_qty；入库单明细 items 列为 item(关联物品)、qty，
+                表头有 warehouse（关联仓库），入库动作 "post":[{"ledger":"stock","field":"stock_qty","lines":"items",
+                "quantity":"qty","to":{"item":"items.item","warehouse":"warehouse"}}]；
+                出库单把 to 换成 from；调拨单表头 from_wh/to_wh，同一 post 同时写
+                "from":{"item":"items.item","warehouse":"from_wh"},"to":{"item":"items.item","warehouse":"to_wh"}。
+              单据表头保留仓库字段即可按仓库定位余额记录，不需要在明细里手选库存行。
+              旧的 "stock" 单条过账仍支持（只用于不按仓库分账的简单库存），新应用优先用 post，两者不能同时配置。
+            经销存类应用建议：物品资料（参考价）、仓库资料、库存台账（物品×仓库，balance.keys）、供应商、客户、采购单、
+              入库单、销售单、出库单、调拨单，单据带明细和自动编号。
             跨模块报表（顶层 reports）：{"id":"summary","name":"月度统计","monthly":true,"dimension":"地区",
               "metrics":[{"name":"收入","module":"模块id","group":"地区字段id","date":"日期字段id","measure":"SUM",
               "value":"数字字段id","unit":"元","state":null}],"ratio":null}。measure 为 COUNT SUM AVG MIN MAX DISTINCT，
               COUNT 时 value 为 null；dimension 为 null 时各指标 group 也为 null；monthly=false 时 date 为 null。
 
             权限、岗位、分账台账、领取、分配、布局、审批、账户转移只能由管理员在设计器中配置，你不能设置；
-            定义中标记“已配置”的内容会自动保留，其用到的状态和字段不要删除。库存出入库用上面的 stock 动作实现，不需要分账。
-            目前不支持：移动加权成本核算、批次、按仓库分库存、跨单据数量校验（如入库不超过采购数量），涉及时在 reply 中说明。
+            定义中标记“已配置”的内容会自动保留，其用到的状态和字段不要删除。库存出入库用上面的 post 动作实现，不需要分账。
+            目前不支持：移动加权成本核算、批次、预留或冻结库存、跨单据数量校验（如入库不超过采购数量），涉及时在 reply 中说明。
             不要臆造平台不支持的逻辑；完全无法表达时返回 {"unsupported":true,"reply":"原因"}。
             未确定的口径不得猜测，放入 decisions；不得代替用户回答。
             """;
@@ -348,7 +365,8 @@ final class DesignChat {
         for (var action : next.path("actions")) if (action instanceof ObjectNode a) a.remove(ACTION_LOCKED);
         if (old == null) {
             next.put("readRole", "").put("writeRole", "").put("scope", "OWN");
-            return next;
+            defaultActionRoles(next.path("actions"));
+            return balanceScope(next);
         }
         var merged = old.deepCopy();
         for (var entry : next.properties()) {
@@ -363,6 +381,7 @@ final class DesignChat {
                     if ((action.hasNonNull("approval") || action.hasNonNull("move"))
                             && find(actions, "name", action.path("name")) == null) actions.add(action);
                 }
+                defaultActionRoles(actions);
                 merged.set(key, actions);
             } else if (key.equals("reminder") && value instanceof ObjectNode reminder
                     && old.path("reminder") instanceof ObjectNode before
@@ -373,7 +392,21 @@ final class DesignChat {
                 merged.set(key, value);
             }
         }
-        return merged;
+        return balanceScope(merged);
+    }
+
+    /** 余额模块按键定位记录，必须全部记录可见；模型无权设置范围，由这里补齐。 */
+    private static ObjectNode balanceScope(ObjectNode module) {
+        if (!module.path("balance").path("keys").isEmpty()) module.put("scope", "ALL");
+        return module;
+    }
+
+    /**
+     * 岗位只由管理员在设计器中配置。模型新建的动作拿不到岗位，与手工新建动作一致按空岗位处理
+     * （留空仅管理员可办理），不能留 null 导致校验失败。
+     */
+    private static void defaultActionRoles(JsonNode actions) {
+        for (var action : actions) if (action instanceof ObjectNode a && !a.hasNonNull("role")) a.put("role", "");
     }
 
     private ArrayNode overlay(JsonNode before, JsonNode after, String identity, boolean typed) {

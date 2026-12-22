@@ -242,8 +242,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             var operands = new HashSet<String>();
             columns.stream().filter(c -> c.type == Kind.NUMBER).forEach(c -> operands.add(c.id));
             for (Field column : columns) {
-                checkId(column.id);
                 String at = label + "的「" + column.label + "」列：";
+                checkId(column.id, at);
                 require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE
                         || column.type == Kind.REFERENCE || column.type == Kind.FORMULA)
                         && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.total == null
@@ -417,11 +417,35 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     public enum Direction { IN, OUT, REVERSE }
     /** 动作按明细逐行增减关联记录上的数量字段；REVERSE 撤销本单尚未撤销的过账。 */
     public record StockEffect(String detail, String item, String quantity, String target, Direction direction) {}
+    /** 余额模块的唯一键：按这组字段定位唯一一条余额记录。 */
+    public record Balance(List<String> keys) {
+        public Balance {
+            if (keys == null) keys = List.of();
+        }
+    }
+    /** 动作的数量过账：按键定位余额记录，只写 to 为入库、只写 from 为出库、都写为调拨；reverse 为撤销本单过账。 */
+    public record Post(String ledger, String field, String lines, String quantity, Map<String, String> from,
+                       Map<String, String> to, Boolean reverse) {
+        public Post {
+            if (reverse == null) reverse = false;
+            if (from == null) from = Map.of();
+            if (to == null) to = Map.of();
+        }
+        public Post(String ledger, String field, String lines, String quantity, Map<String, String> from,
+                    Map<String, String> to) {
+            this(ledger, field, lines, quantity, from, to, false);
+        }
+    }
     public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
-                         List<Transition> transitions, Boolean aiExposed, StockEffect stock) {
+                         List<Transition> transitions, Boolean aiExposed, StockEffect stock, List<Post> post) {
         public Action {
             if (transitions == null) transitions = List.of();
             if (aiExposed == null) aiExposed = false;
+            if (post == null) post = List.of();
+        }
+        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
+                      List<Transition> transitions, Boolean aiExposed, StockEffect stock) {
+            this(name, from, to, role, when, move, approval, transitions, aiExposed, stock, List.of());
         }
         public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
                       List<Transition> transitions, Boolean aiExposed) {
@@ -460,12 +484,18 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     public record Module(String id, String name, List<Field> fields, List<String> states,
                          List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
-                         Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern) {
+                         Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern,
+                         Balance balance) {
         public Module {
             if (fields == null) fields = List.of();
             if (states == null) states = List.of();
             if (actions == null) actions = List.of();
             if (layouts == null) layouts = List.of();
+        }
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
+                      Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, ledger, reminder, claim, allocation, layouts, pattern, null);
         }
         public Module(String id, String name, List<Field> fields, List<String> states,
                       List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
@@ -516,7 +546,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     readRole, writeRole, scope, ledger,
                     reminder != null && field(reminder.date).visible(user) && (reminder.origin == null
                             || allowed.contains(field(reminder.origin.reference))) ? reminder : null, claim, allocation,
-                    selected.values().stream().map(layout -> layout.project(allowed)).toList(), pattern);
+                    selected.values().stream().map(layout -> layout.project(allowed)).toList(), pattern, balance);
         }
 
         List<Action> available(String state, Map<String, String> values) {
@@ -613,7 +643,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     && amount.required && amount.visibleRole.isEmpty(), "分账需要公开的必填关联和必填数量或明细合计");
             Module target = app.module(ref.target);
             Field opening = target.field(ledger.opening);
-            require(target.ledger == null && target.allocation == null && target.scope == scope
+            require(target.ledger == null && target.allocation == null && target.balance == null
+                    && target.scope == scope
                     && (scope == Scope.ALL || ledger.reservation != null && scope == Scope.DEPARTMENT)
                     && readRole.equals(target.readRole) && opening.type == Kind.NUMBER && opening.required
                     && opening.visibleRole.isEmpty(), "资源台账须有公开的必填数字期初量，两个模块须同查看岗位、同为全部记录或审批占用时同为本部门");
@@ -661,7 +692,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 boolean frozen = side == allocation.demand && !allocation.fulfillment && total.snapshot != null
                         && total.type == Kind.NUMBER && total.visibleRole.isEmpty();
                 require(target.scope == Scope.ALL && readRole.equals(target.readRole) && target.ledger == null
-                                && target.claim == null && target.allocation == null
+                                && target.balance == null && target.claim == null && target.allocation == null
                                 && (target.actions.isEmpty() || frozen),
                         "分配双方须同查看岗位、全部可见且无领取；仅需求方使用动作快照时可有动作");
                 if (frozen) target.validateSnapshotApproval(total.snapshot);
@@ -688,7 +719,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         "共享额度需要需求方数字快照和双方指向同一台账的匹配关联");
                 var account = app.module(match.target);
                 require(endpoints.add(account.id) && account.ledger == null && account.claim == null
-                                && account.allocation == null && account.actions.isEmpty()
+                                && account.allocation == null && account.balance == null && account.actions.isEmpty()
                                 && account.binding(allocation.creditLimit).type == Kind.NUMBER,
                         "额度台账须独立、无动作且额度须为公开的必填数字");
             }
@@ -712,8 +743,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
         private void validateStock(Definition app, Action a) {
             var effect = a.stock;
-            require(ledger == null && allocation == null && a.move == null && a.approval == null && !a.aiExposed,
-                    a.name + "：库存过账仅支持普通动作，不能同时分账、分配、审批或开放办理助手");
+            require(ledger == null && allocation == null && a.move == null && a.approval == null && !a.aiExposed
+                            && a.post.isEmpty(),
+                    a.name + "：库存过账仅支持普通动作，不能同时分账、分配、审批、数量过账或开放办理助手");
             require(effect.direction != null, a.name + "：请选择入库、出库或撤销");
             if (effect.direction == Direction.REVERSE) return;
             var detail = field(effect.detail);
@@ -722,8 +754,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             var quantity = detail.column(effect.quantity);
             require(item.type == Kind.REFERENCE && quantity.numeric(), a.name + "：请选择明细中的物品关联列和数量列");
             var stocked = app.module(item.target);
-            require(!stocked.id.equals(id) && stocked.ledger == null && stocked.allocation == null,
-                    a.name + "：库存须记在另一个未启用分账和分配的模块上");
+            require(!stocked.id.equals(id) && stocked.ledger == null && stocked.allocation == null
+                            && stocked.balance == null,
+                    a.name + "：库存须记在另一个未启用分账、分配或余额键的模块上");
             var target = stocked.field(effect.target);
             require(target.type == Kind.NUMBER && target.snapshot == null && target.visibleRole.isEmpty(),
                     a.name + "：库存字段须为「" + stocked.name + "」中公开的数字字段");
@@ -734,10 +767,64 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     a.name + "：分账台账的期初量不能同时做库存过账");
         }
 
+        private void validatePosts(Definition app, Action a) {
+            require(a.stock == null, a.name + "：不能同时配置库存过账和数量过账");
+            require(ledger == null && allocation == null && a.move == null && a.approval == null
+                            && a.transitions.isEmpty() && !a.aiExposed,
+                    a.name + "：数量过账仅支持普通动作，不能同时分账、分配、审批、状态维度或开放办理助手");
+            if (a.post.size() == 1 && Boolean.TRUE.equals(a.post.getFirst().reverse())) return;
+            var seen = new HashSet<Post>();
+            for (Post p : a.post) {
+                require(p != null && !Boolean.TRUE.equals(p.reverse()), a.name + "：撤销过账必须单独配置为唯一的反向条目");
+                require(p.ledger != null && !p.ledger.equals(id), a.name + "：请选择其他模块作为余额模块");
+                var stocked = app.module(p.ledger);
+                require(stocked.balance != null && !stocked.balance.keys().isEmpty(),
+                        a.name + "：「" + stocked.name() + "」未声明余额键，不能按键过账");
+                var target = stocked.field(p.field);
+                require(target.type == Kind.NUMBER && target.snapshot == null && target.visibleRole.isEmpty(),
+                        a.name + "：余额字段须为「" + stocked.name() + "」中公开的数字字段");
+                var detail = field(p.lines);
+                require(detail.type == Kind.DETAIL, a.name + "：请选择过账明细");
+                var quantity = detail.column(p.quantity);
+                require(quantity.numeric(), a.name + "：请选择明细中的数量列");
+                require(seen.add(p), a.name + "：同一过账条目重复配置");
+                require(!p.from.isEmpty() || !p.to.isEmpty(), a.name + "：请至少指定来源键或去向键");
+                for (var side : List.of(p.from, p.to)) {
+                    if (side.isEmpty()) continue;
+                    require(side.keySet().equals(new HashSet<>(stocked.balance.keys())),
+                            a.name + "：来源和去向的键必须与「" + stocked.name() + "」的余额键一致");
+                    for (var key : stocked.balance.keys()) {
+                        var keyField = stocked.field(key);
+                        var linked = app.module(keyField.target);
+                        var binding = side.get(key);
+                        require(binding != null && !binding.isBlank(),
+                                a.name + "：请为余额键「" + keyField.label + "」指定来源");
+                        if (binding.contains(".")) {
+                            var parts = binding.split("\\.", -1);
+                            require(parts.length == 2 && parts[0].equals(detail.id),
+                                    a.name + "：键「" + keyField.label + "」须绑定本明细的关联列");
+                            var column = detail.column(parts[1]);
+                            require(column.type == Kind.REFERENCE && keyField.target.equals(column.target),
+                                    a.name + "：键「" + keyField.label + "」须绑定指向「" + linked.name() + "」的关联列");
+                        } else {
+                            var header = fields.stream().filter(f -> f.id.equals(binding)).findFirst()
+                                    .orElseThrow(() -> new IllegalArgumentException(
+                                            a.name + "：键「" + keyField.label + "」绑定了不存在的字段 " + binding));
+                            require(header.type == Kind.REFERENCE && header.target != null
+                                            && keyField.target.equals(header.target) && header.snapshot == null
+                                            && header.visibleRole.isEmpty(),
+                                    a.name + "：键「" + keyField.label + "」须绑定指向「" + linked.name() + "」的公开表头关联字段");
+                        }
+                    }
+                }
+            }
+        }
+
         private void validateEffect(Definition app, Action a) {
             require(!a.aiExposed || a.move == null && allocation == null && ledger == null,
                     "办理助手仅支持普通流转或不涉及分账的发起审批");
             if (a.stock != null) validateStock(app, a);
+            if (!a.post.isEmpty()) validatePosts(app, a);
             if (!a.transitions.isEmpty()) {
                 require(a.approval == null && ledger == null && allocation == null, "受控状态只能由非分账、非分配的普通动作修改");
                 unique(a.transitions, Transition::field, 1, 60, a.name + "的受控状态");
@@ -778,9 +865,31 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             }
         }
 
+        private void validateBalance() {
+            require(ledger == null && allocation == null && claim == null && pattern == null && actions.isEmpty(),
+                    name + "：余额模块不能启用分账、分配、领取、业务模式或配置动作");
+            // 按键定位不区分可见范围：非全部可见时，入库自动建的行其他人看不到、手工又录不进同样的键。
+            require(scope == Scope.ALL, name + "：余额模块须设为全部记录可见");
+            var keys = balance.keys();
+            require(!keys.isEmpty() && keys.size() <= 3 && keys.stream().distinct().count() == keys.size(),
+                    name + "：余额键需要 1 至 3 个不重复字段");
+            for (String key : keys) {
+                var f = field(key);
+                require(f.type == Kind.REFERENCE && f.required && f.target != null && f.snapshot == null
+                                && f.visibleRole.isEmpty() && !id.equals(f.target),
+                        name + "：余额键「" + f.label + "」须为指向其他模块的必填公开关联字段");
+            }
+            for (var f : fields) {
+                if (keys.contains(f.id)) continue;
+                require(!f.required, name + "：余额模块除键字段外不能有必填字段「" + f.label + "」");
+                require(f.numbering == null, name + "：余额模块不能使用自动编号字段「" + f.label + "」");
+            }
+        }
+
         void validate(Definition app) {
             checkId(id);
             checkLabel(name);
+            if (balance != null) validateBalance();
             require(scope != null && validRole(readRole) && validRole(writeRole), name + "：请检查权限范围");
             unique(fields, Field::id, 1, 60, name + "字段标识");
             unique(fields, Field::label, 1, 60, name + "字段名称");
@@ -794,7 +903,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             unique(states, Function.identity(), 1, 30, name + "状态");
             unique(actions, Action::name, 0, 60, name + "动作");
             for (Field field : fields) {
-                checkId(field.id);
+                checkId(field.id, "字段「" + field.label + "」的");
                 require(field.type != null, "请选择字段类型");
                 require(validRole(field.visibleRole), "字段岗位格式不正确");
                 field.validateDetail(app);
@@ -924,9 +1033,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
     /** 该字段是否由某个出入库动作维护，维护中的字段不能在编辑记录时手工改写。 */
     boolean stockTarget(String module, String field) {
-        return modules.stream().anyMatch(source -> source.actions.stream().anyMatch(a -> a.stock != null
-                && a.stock.direction != Direction.REVERSE && field.equals(a.stock.target)
-                && module.equals(source.field(a.stock.detail).column(a.stock.item).target)));
+        return modules.stream().anyMatch(source -> source.actions.stream().anyMatch(a ->
+                a.stock != null && a.stock.direction != Direction.REVERSE && field.equals(a.stock.target)
+                        && module.equals(source.field(a.stock.detail).column(a.stock.item).target)
+                || a.post.stream().anyMatch(p -> !Boolean.TRUE.equals(p.reverse())
+                        && module.equals(p.ledger) && field.equals(p.field))));
     }
 
     Module module(String id) {
@@ -954,7 +1065,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         unique(reports, Report::id, 0, 24, "报表标识");
         unique(reports, Report::name, 0, 24, "报表名称");
         for (var report : reports) {
-            checkId(report.id());
+            checkId(report.id(), "报表「" + report.name() + "」的");
             report.validate(this);
         }
         var resources = new HashSet<String>();
@@ -1001,7 +1112,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     private static void checkId(String id) {
-        require(id.matches("[a-z][a-z0-9_]{0,19}"), "标识须以小写字母开头，最多 20 位小写字母、数字或下划线");
+        checkId(id, "");
+    }
+
+    private static void checkId(String id, String at) {
+        require(id != null && id.matches("[a-z][a-z0-9_]{0,19}"),
+                at + "标识「" + id + "」须以小写字母开头，仅含小写字母、数字或下划线，最多 20 位");
     }
 
     static void require(boolean valid, String message) {
