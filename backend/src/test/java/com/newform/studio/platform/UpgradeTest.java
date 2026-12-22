@@ -91,35 +91,40 @@ class UpgradeTest {
                 assertThat(db.selectFrom(lines).fetch().fields()).extracting(org.jooq.Field::getName).doesNotContain("line_id");
                 assertThat(db.fetchCount(lines)).isEqualTo(2);
                 db.execute("alter table nf_posting rename constraint simulate_failure to nf_posting_line_check");
-                var upgraded = new Platform(scoped, login, password, new JsonMapper());
-                var runtime = new Records(upgraded);
-                var row = runtime.list(reviewer, app, "bill", 1).getFirst();
-                assertThat(row.details().get("items")).extracting(line -> line.get(DetailLines.ID))
-                        .hasSize(2).doesNotContainNull().doesNotHaveDuplicates();
-                assertThat(runtime.list(reviewer, app, "bill", 1).getFirst().details()).isEqualTo(row.details());
-                assertThat(upgraded.identities(reviewer.id())).contains(new Platform.Identity("分部", "成员"));
-                assertThat(row.pending().assigned()).isTrue();
-                assertThat(row.position().balances()).containsEntry("冻结", "30");
-                assertThat(runtime.download(reviewer, app, "bill", 1, record, "file", attachment).content())
-                        .containsExactly(65,66,67);
-                if (System.getenv("NEWFORM_RESTORE_BIN") != null) {
-                    verifyRestore(upgraded, schema, url, login, password, app, reviewer, row, attachment);
+                try (var upgraded = new Platform(scoped, login, password, new JsonMapper())) {
+                    var runtime = new Records(upgraded);
+                    var row = runtime.list(reviewer, app, "bill", 1).getFirst();
+                    assertThat(row.details().get("items")).extracting(line -> line.get(DetailLines.ID))
+                            .hasSize(2).doesNotContainNull().doesNotHaveDuplicates();
+                    assertThat(runtime.list(reviewer, app, "bill", 1).getFirst().details()).isEqualTo(row.details());
+                    assertThat(upgraded.identities(reviewer.id())).contains(new Platform.Identity("分部", "成员"));
+                    assertThat(row.pending().assigned()).isTrue();
+                    assertThat(runtime.output(reviewer, app, "bill", 1,
+                            new Records.Filter(null, null, true, null, null, null, null, null),
+                            new Records.OutputRequest(Records.Output.PRINT, reviewer,
+                                    List.of(new Records.BatchItem(record, row.revision()))))).isOne();
+                    assertThat(row.position().balances()).containsEntry("冻结", "30");
+                    assertThat(runtime.download(reviewer, app, "bill", 1, record, "file", attachment).content())
+                            .containsExactly(65,66,67);
+                    if (System.getenv("NEWFORM_RESTORE_BIN") != null) {
+                        verifyRestore(upgraded, schema, url, login, password, app, admin, reviewer, row, attachment);
+                    }
+                    var approved = runtime.execute(reviewer, app, "bill", new Records.Command(UUID.randomUUID(), 1,
+                            Records.Operation.APPROVE, record, 2, Map.of(), null));
+                    assertThat(approved.position().balances()).isEqualTo(Map.of("可用","70","冻结","0","已用","30"));
+                    assertThat(approved.pending()).isNull();
+                    assertThat(approved.details()).isEqualTo(row.details());
+                    var hundred = runtime.execute(admin, app, "bill", new Records.Command(UUID.randomUUID(), 1,
+                            Records.Operation.CREATE, null, 0, Map.of("ref", resource.toString()), null,
+                            Map.of("items", java.util.Collections.nCopies(100, Map.of("amount","0.5")))));
+                    var held = runtime.execute(admin, app, "bill", new Records.Command(UUID.randomUUID(), 1,
+                            Records.Operation.ACTION, hundred.id(), 1, Map.of(), "提交"));
+                    var paid = runtime.execute(reviewer, app, "bill", new Records.Command(UUID.randomUUID(), 1,
+                            Records.Operation.APPROVE, held.id(), 2, Map.of(), null, Map.of(), "49.75", null));
+                    assertThat(paid.position().balances()).isEqualTo(Map.of("可用","20.25","冻结","0","已用","49.75"));
+                    assertThat(db.fetchSingle("select count(*) from nf_posting where record_id=? and revision=3", held.id())
+                            .get(0, int.class)).isEqualTo(101);
                 }
-                var approved = runtime.execute(reviewer, app, "bill", new Records.Command(UUID.randomUUID(), 1,
-                        Records.Operation.APPROVE, record, 2, Map.of(), null));
-                assertThat(approved.position().balances()).isEqualTo(Map.of("可用","70","冻结","0","已用","30"));
-                assertThat(approved.pending()).isNull();
-                assertThat(approved.details()).isEqualTo(row.details());
-                var hundred = runtime.execute(admin, app, "bill", new Records.Command(UUID.randomUUID(), 1,
-                        Records.Operation.CREATE, null, 0, Map.of("ref", resource.toString()), null,
-                        Map.of("items", java.util.Collections.nCopies(100, Map.of("amount","0.5")))));
-                var held = runtime.execute(admin, app, "bill", new Records.Command(UUID.randomUUID(), 1,
-                        Records.Operation.ACTION, hundred.id(), 1, Map.of(), "提交"));
-                var paid = runtime.execute(reviewer, app, "bill", new Records.Command(UUID.randomUUID(), 1,
-                        Records.Operation.APPROVE, held.id(), 2, Map.of(), null, Map.of(), "49.75", null));
-                assertThat(paid.position().balances()).isEqualTo(Map.of("可用","20.25","冻结","0","已用","49.75"));
-                assertThat(db.fetchSingle("select count(*) from nf_posting where record_id=? and revision=3", held.id())
-                        .get(0, int.class)).isEqualTo(101);
             } finally {
                 sql.execute("drop schema " + schema + " cascade");
             }
@@ -127,19 +132,35 @@ class UpgradeTest {
     }
 
     private static void verifyRestore(Platform original, String schema, String url, String login, String password,
-                                      UUID app, Platform.User reviewer, Records.Row expected, UUID attachment) throws Exception {
+                                      UUID app, Platform.User admin, Platform.User reviewer, Records.Row expected, UUID attachment) throws Exception {
         assertThat(url).isEqualTo("jdbc:postgresql://127.0.0.1:55438/postgres");
         assertThat(login).isEqualTo("newform");
         String database = "restore_" + UUID.randomUUID().toString().replace("-", "");
+        var packages = new AppPackages(original, new Scenarios(original, new Rehearsals(original)));
+        var bundle = packages.export(admin, app, 1);
+        var draft = packages.install(admin, bundle);
+        original.membership(admin, new Platform.Membership(reviewer.id(), new Platform.Identity("总部", "复核"), false));
+        var temporary = List.of("nf_rehearsal", "nf_proposal", "nf_visit_proposal", "nf_release_review");
+        original.db.execute("insert into nf_rehearsal(id,owner_id) values(gen_random_uuid(),?)", reviewer.id());
+        original.db.execute("""
+                insert into nf_proposal(id,actor,identity_context,app_id,release,module_id,record_id,revision,action_name)
+                values(gen_random_uuid(),?,'{}',?,1,'bill',?,2,'提交')
+                """, reviewer.id(), app, expected.id());
+        original.db.execute("""
+                insert into nf_visit_proposal(id,actor,identity_context,app_id,release,draft)
+                values(gen_random_uuid(),?,'{}',?,1,'{}')
+                """, reviewer.id(), app);
+        original.db.execute("""
+                insert into nf_release_review(id,reviewer,candidate,report) values(gen_random_uuid(),?,'{}','{}')
+                """, reviewer.id());
         Path dump = Files.createTempFile("newform-fixture-", ".dump");
         try {
-            pg("pg_dump", "-d", "postgres", "-n", schema, "-Fc", "-f", dump.toString());
+            var options = new ArrayList<>(List.of("-d", "postgres", "-n", schema, "-Fc", "-f", dump.toString()));
+            for (var name : temporary) options.add("--exclude-table-data=" + schema + "." + name);
+            pg("pg_dump", options.toArray(String[]::new));
             long start = System.nanoTime();
             pg("createdb", "-T", "template0", database);
-            try {
-                pg("pg_restore", "-d", database, "--single-transaction", "--no-owner", "--no-privileges", dump.toString());
-                var copy = new Platform("jdbc:postgresql://127.0.0.1:55438/" + database + "?currentSchema=" + schema,
-                        login, password, new JsonMapper());
+            try (var copy = restore(database, schema, dump, login, password)) {
                 var reader = new Records(copy);
                 assertThat(copy.identities(reviewer.id())).containsExactlyInAnyOrderElementsOf(original.identities(reviewer.id()));
                 assertThat(reader.list(reviewer, app, "bill", 1)).containsExactly(expected);
@@ -148,10 +169,31 @@ class UpgradeTest {
                 for (String name : original.db.fetch("select tablename from pg_tables where schemaname=current_schema()")
                         .getValues(0, String.class)) {
                     var table = DSL.table(DSL.name(name)).as("t");
+                    if (temporary.contains(name)) {
+                        assertThat(original.db.fetchCount(table)).as(name).isOne();
+                        assertThat(copy.db.fetchCount(table)).as(name).isZero();
+                        continue;
+                    }
                     var json = DSL.field("to_jsonb(t)::text", String.class);
                     assertThat(copy.db.select(json).from(table).fetch(json)).as(name)
                             .containsExactlyInAnyOrderElementsOf(original.db.select(json).from(table).fetch(json));
                 }
+                var restoredPackages = new AppPackages(copy, new Scenarios(copy, new Rehearsals(copy)));
+                assertThat(restoredPackages.export(admin, draft.id(), 1).definition()).isEqualTo(bundle.definition());
+                assertThatThrownBy(() -> restoredPackages.install(admin, bundle)).hasMessageContaining("已安装");
+                var all = new AccessAudit.Query(null, null, null, null, null, null);
+                var originalAudit = AccessAudit.list(original.db, admin, all);
+                assertThat(originalAudit).extracting(AccessAudit.Event::event).containsExactly("GRANT", "INSTALL", "PRINT");
+                copy.membership(admin, new Platform.Membership(reviewer.id(), new Platform.Identity("总部", "复核"), true));
+                assertThat(AccessAudit.list(copy.db, admin, all)).extracting(AccessAudit.Event::event)
+                        .containsExactly("REVOKE", "GRANT", "INSTALL", "PRINT");
+                assertThat(AccessAudit.list(original.db, admin, all)).isEqualTo(originalAudit);
+                assertThatThrownBy(() -> copy.db.execute("truncate nf_access_audit")).hasMessageContaining("只允许追加");
+                var approved = reader.execute(reviewer, app, "bill", new Records.Command(UUID.randomUUID(), 1,
+                        Records.Operation.APPROVE, expected.id(), expected.revision(), Map.of(), null));
+                assertThat(approved.pending()).isNull();
+                assertThat(approved.position().balances()).isEqualTo(Map.of("可用","70","冻结","0","已用","30"));
+                assertThat(new Records(original).list(reviewer, app, "bill", 1)).containsExactly(expected);
                 System.out.printf("RESTORE synthetic snapshot: %d bytes, %d ms including verification%n",
                         Files.size(dump), (System.nanoTime()-start)/1_000_000);
             } finally {
@@ -160,6 +202,12 @@ class UpgradeTest {
         } finally {
             Files.deleteIfExists(dump);
         }
+    }
+
+    private static Platform restore(String database, String schema, Path dump, String login, String password) throws Exception {
+        pg("pg_restore", "-d", database, "--single-transaction", "--no-owner", "--no-privileges", dump.toString());
+        return new Platform("jdbc:postgresql://127.0.0.1:55438/" + database + "?currentSchema=" + schema,
+                login, password, new JsonMapper());
     }
 
     private static void pg(String tool, String... args) throws Exception {

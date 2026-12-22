@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { api, measures, type Application, type Metric, type ReportGroup } from './platform'
 
 const props = defineProps<{ app: Application; prefix: string }>()
-const emit = defineEmits<{ drill: [metric: Metric, group: ReportGroup, source: string] }>()
+const emit = defineEmits<{ drill: [metric: Metric, group: ReportGroup, source: Record<string, string>] }>()
 const dialog = ref<HTMLDialogElement>()
 const index = ref(0)
 const report = computed(() => props.app.definition.reports?.[index.value])
@@ -31,11 +31,11 @@ function openSource(index: number, group: ReportGroup) {
   const selected = report.value
   const metric = selected?.metrics[index]
   if (!selected || !metric?.module) return
-  const query = new URLSearchParams({ release: String(props.app.active), metric: String(index) })
-  if (group.key !== null) query.set('key', group.key)
-  if (group.month !== null) query.set('month', group.month)
-  if (loadedPoint.value) query.set('asOf', loadedPoint.value)
-  emit('drill', metric, group, `${props.prefix}reports/${props.app.id}/${selected.id}/sources?${query}`)
+  const source: Record<string, string> = { report: selected.id, metric: String(index) }
+  if (group.key !== null) source.key = group.key
+  if (group.month !== null) source.month = group.month
+  if (loadedPoint.value) source.asOf = loadedPoint.value
+  emit('drill', metric, group, source)
   dialog.value?.close()
 }
 function describe(m: Metric) {

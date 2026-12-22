@@ -40,7 +40,8 @@ final class Approvals {
         var candidates = tx.fetch("""
                 select distinct u.id,u.login,i.department,u.administrator from nf_identity i join nf_user u on u.id=i.id
                 where i.role_name=? and (? or i.department=?) and u.id<>?
-                  and not exists(select 1 from nf_task t where t.process_id=? and t.step=? and t.assignee=u.id)
+                  and not exists(select 1 from nf_task t where t.process_id=? and t.step=?
+                      and (t.assignee=u.id or t.decided_by=u.id))
                 order by u.login
                 """, role, all, department, process.get(3, UUID.class), id, step);
         var replacements = candidates.stream().map(r -> new User(r.get(0, UUID.class), r.get(1, String.class),
@@ -117,17 +118,15 @@ final class Approvals {
         if (rows.isEmpty()) return result;
         var pending = tx.fetch("""
                 select p.record_id,p.release,p.current_step,t.role_name,t.unanimous,
-                  not p.suspended and bool_or(t.decision is null and t.role_name=? and
-                    (t.assignee=? or exists(select 1 from nf_delegation d
-                      where d.principal=t.assignee and d.delegate=? and d.role_name=t.role_name
-                        and d.expires_at>current_timestamp))) as assigned,
+                  exists(select 1 from nf_approval_candidate c
+                      where c.process_id=p.id and c.role_name=? and c.actor=?) as assigned,
                   p.initiator=? and p.current_step=1 and bool_and(t.decision is null) as withdrawable,
                   p.partial_allowed and not exists(select 1 from nf_task n where n.process_id=p.id and n.step>p.current_step),
                   p.approved_quantity,p.suspended
                 from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
                 where p.app_id=? and p.module_id=? and p.outcome is null and p.record_id=any(?::uuid[])
                 group by p.id,t.role_name,t.unanimous
-                """, user.role(), user.id(), user.id(), user.id(), app, module.id(),
+                """, user.role(), user.id(), user.id(), app, module.id(),
                 rows.stream().map(Records.Row::id).toArray(UUID[]::new));
         for (var r : pending) {
             var agreed = r.get(8, BigDecimal.class);
@@ -139,6 +138,7 @@ final class Approvals {
     }
 
     static String decide(DSLContext tx, UUID app, Module module, Records.Row row, User user, Operation operation, String input) {
+        Platform.confirmIdentity(tx, user);
         var p = tx.fetchOne("""
                 select * from nf_approval where app_id=? and module_id=? and record_id=? and outcome is null for update
                 """, app, module.id(), row.id());
@@ -151,18 +151,15 @@ final class Approvals {
                     select 1 from nf_task where process_id=? and decision is not null limit 1
                     """, id) != null) throw new ResponseStatusException(FORBIDDEN, "只有发起人可在首次处理前撤回");
         } else {
+            if (user.id().equals(p.get("initiator"))) throw new ResponseStatusException(FORBIDDEN, "发起人不能审批自己的申请");
             var task = tx.fetchOne("""
                     update nf_task set decision=?,decided_at=current_timestamp,decided_by=?
                     where process_id=? and step=? and role_name=? and decision is null
-                      and assignee=(select candidate.assignee from nf_task candidate
-                        where candidate.process_id=? and candidate.step=? and candidate.role_name=? and candidate.decision is null
-                          and (candidate.assignee=? or exists(select 1 from nf_delegation d
-                            where d.principal=candidate.assignee and d.delegate=? and d.role_name=candidate.role_name
-                              and d.expires_at>current_timestamp))
-                        order by case when candidate.assignee=? then 0 else 1 end,candidate.assignee limit 1)
+                      and assignee=(select c.assignee from nf_approval_candidate c
+                        where c.process_id=? and c.step=? and c.role_name=? and c.actor=?
+                        order by (c.assignee=c.actor) desc,c.assignee limit 1)
                     returning unanimous
-                    """, operation.name(), user.id(), id, step, user.role(), id, step, user.role(),
-                    user.id(), user.id(), user.id());
+                    """, operation.name(), user.id(), id, step, user.role(), id, step, user.role(), user.id());
             if (task == null) throw new ResponseStatusException(FORBIDDEN, "不是当前审批人或已处理");
             if (operation == Operation.APPROVE) {
                 boolean more = tx.fetchOne("select 1 from nf_task where process_id=? and step=? limit 1", id, step + 1) != null;
@@ -201,11 +198,12 @@ final class Approvals {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
             var processes = tx.fetch("""
-                    select distinct p.id,p.app_id,p.module_id,p.record_id,p.initiator
-                    from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
-                    where p.outcome is null and not p.suspended and t.decision is null
-                      and t.expires_at is not null and t.expires_at<=current_timestamp
-                    limit 50
+                    select p.id,p.app_id,p.module_id,p.record_id,p.initiator
+                    from nf_approval p
+                    where p.outcome is null and not p.suspended and exists (
+                      select 1 from nf_task t where t.process_id=p.id and t.step=p.current_step
+                        and t.decision is null and t.expires_at<=current_timestamp)
+                    order by p.id limit 50 for update skip locked
                     """);
             int count = 0;
             for (var process : processes) {

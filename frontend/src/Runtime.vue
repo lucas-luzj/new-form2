@@ -7,7 +7,7 @@ import Assistant from './Assistant.vue'
 import ListPreferences from './ListPreferences.vue'
 import ScanDesk from './ScanDesk.vue'
 import type { Handoff, Metric, ReportGroup } from './platform'
-import { api, can, condition, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Module, type Row, type Todo, type User } from './platform'
+import { api, can, condition, creditAccount, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Module, type Row, type Todo, type User } from './platform'
 
 interface RowPage { rows: Row[]; total: number; page: number; size: number }
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
@@ -44,7 +44,7 @@ const related = ref<Record<string, Row[]>>({})
 const search = ref('')
 const appliedSearch = ref('')
 const status = ref('')
-const drill = ref<{ metric: Metric; group: ReportGroup; source: string }>()
+const drill = ref<{ metric: Metric; group: ReportGroup; source: Record<string, string> }>()
 function switchModule(next: Module) {
   if (mod.value.id !== next.id) sort.value = ''
   mod.value = next
@@ -66,7 +66,7 @@ function toggleScan() {
   page.value = 1
   refresh()
 }
-function openSource(metric: Metric, group: ReportGroup, source: string) {
+function openSource(metric: Metric, group: ReportGroup, source: Record<string, string>) {
   const module = modules.find(m=>m.id===metric.module)
   if (!module) return
   switchModule(module)
@@ -81,7 +81,10 @@ const handoffDialog = ref<HTMLDialogElement>()
 const handoff = ref<{ row: Row; assignees: string[]; replacements: string[]; input: Handoff }>()
 const partial = ref<{ row: Row; action?: string; source: string; amount: string; counting?: boolean }>()
 const assigned = ref(false)
-const fullList = computed(() => scanning.value || !!focused.value || assigned.value || !!drill.value)
+const fullList = computed(() => scanning.value || !!focused.value)
+const listFilter = computed(() => ({
+  ...drill.value?.source, search: appliedSearch.value, state: status.value, assigned: String(assigned.value),
+}))
 const timeline = ref<HTMLDialogElement>()
 const history = ref<HistoryItem[]>([])
 function decimalSum(left: string, right: string) {
@@ -119,19 +122,37 @@ const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
 const voucher = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
   && (f.id === m.allocation?.demand.reference || f.id === m.allocation?.supply.reference))))
-const allocationUnit = computed(() => voucher.value?.allocation?.unit)
+const credit = computed(() => modules.find(m => m.allocation?.creditLimit && creditAccount(modules, m)?.id === mod.value.id))
+const allocationUnit = computed(() => (credit.value ?? voucher.value)?.allocation?.unit)
 const delivered = computed(() => voucher.value?.allocation?.fulfillment)
-const remainingLabel = computed(() => !delivered.value ? '待分配' :
+const progressLabel = computed(() => credit.value ? '额度使用' : delivered.value ? '交付进度' : '分配进度')
+const remainingLabel = computed(() => credit.value ? '可用额度' : !delivered.value ? '待分配' :
   voucher.value?.fields.find(f => f.id===voucher.value?.allocation?.supply.reference)?.target===mod.value.id ? '可用库存' : '待交付')
 const prefix = props.sandbox ? `rehearsals/${props.sandbox}/${props.user.id}/` : ''
 const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
-const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
 const selectRows = (key: string, ids: string[]) => api<Row[]>(`${path(key)}/selected?release=${props.app.active}`, ids)
-function printList() { window.print() }
 const visible = computed(() => rows.value.filter(row => scanning.value ? row.id===scanned.value :
   (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned)
     && (!fullList.value || (!status.value || row.state === status.value) && (!search.value.trim() || mod.value.fields.some(f =>
       display(f, row).toLowerCase().includes(search.value.trim().toLowerCase()))))))
+
+async function output(kind: 'PRINT' | 'CSV', run: () => void) {
+  if (busy.value || !visible.value.length) return
+  busy.value = true
+  error.value = ''
+  try {
+    const query = new URLSearchParams({ release: String(props.app.active), ...(fullList.value ? {} : listFilter.value) })
+    const selected = visible.value
+    const items = selected.map(row => ({ record: row.id, revision: row.revision }))
+    const result = await api<{ count: number }>(`${path(mod.value.id)}/output?${query}`, {
+      kind, identity: props.user, rows: items,
+    })
+    if (result.count !== items.length || visible.value !== selected) throw new Error('输出记录已变化，请刷新重试')
+    if (form.value?.isConnected) run()
+  } catch (e) { error.value = (e as Error).message }
+  finally { busy.value = false }
+}
+function printList() { output('PRINT', () => window.print()) }
 
 function caption(id: string, row: Row) {
   const label = modules.find(m => m.id === id)?.fields.find(f => f.type !== 'REFERENCE')
@@ -176,21 +197,23 @@ async function refresh() {
       scanSession.value++
       return
     }
-    if (fullList.value) {
-      if (drill.value) rows.value = await api<Row[]>(drill.value.source)
-      else if (focused.value) rows.value = await selectRows(mod.value.id, [focused.value])
-      else rows.value = await load(mod.value.id)
+    if (focused.value) {
+      rows.value = await selectRows(mod.value.id, [focused.value])
       total.value = rows.value.length
     } else {
+      appliedSearch.value = search.value.trim()
       const query = new URLSearchParams({
+        ...listFilter.value,
         release: String(props.app.active), page: String(page.value), size: String(pageSize.value),
         descending: String(descending.value),
       })
-      appliedSearch.value = search.value.trim()
-      if (appliedSearch.value) query.set('search', appliedSearch.value)
-      if (status.value) query.set('state', status.value)
       if (sort.value) query.set('sort', sort.value)
-      const result = await api<RowPage>(`${path(mod.value.id)}/page?${query}`)
+      let result = await api<RowPage>(`${path(mod.value.id)}/page?${query}`)
+      const lastPage = Math.max(1, Math.ceil(result.total / result.size))
+      if (result.page > lastPage) {
+        query.set('page', String(lastPage))
+        result = await api<RowPage>(`${path(mod.value.id)}/page?${query}`)
+      }
       rows.value = result.rows
       total.value = result.total
       page.value = result.page
@@ -378,14 +401,15 @@ async function showHistory(row: Row) {
         <option v-for="f in mod.fields.filter(f=>f.type!=='FILE' && (f.type!=='DETAIL' || f.total))" :key="f.id" :value="f.id">{{ f.label }}</option>
       </select>
       <button class="link" :disabled="fullList" @click="descending=!descending; page=1; refresh()">{{ descending ? '降序' : '升序' }}</button>
-      <button class="link" @click="printList">打印</button>
+      <button class="link" :disabled="!visible.length" @click="printList">打印</button>
       <button @click="refresh"><Refresh />刷新</button>
       <ListPreferences :fields="mod.fields" :mobile="mobile" :storage-key="layoutKey" :defaults="defaults" @change="columns=$event" />
       <button v-if="focused" @click="focused=undefined; page=1; refresh()">显示全部记录</button>
       <button :aria-pressed="assigned"
-        @click="assigned=!assigned; page=1; refresh()">待我审批{{ assigned ? ` · ${visible.length}` : '' }}</button>
-      <RecordTools :key="mod.id" :module="mod" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"
-        :filter="fullList ? undefined : { search: appliedSearch, state: status }"
+        @click="assigned=!assigned; page=1; refresh()">待我审批{{ assigned ? ` · ${fullList ? visible.length : total}` : '' }}</button>
+      <RecordTools :key="mod.id" :module="mod" :modules="modules" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"
+        :filter="fullList ? undefined : listFilter"
+        @export="output('CSV', $event)"
         @filter="if (!fullList) search=appliedSearch; status=$event; page=1; refresh()"
         @imported="focused=undefined; assigned=false; search=''; status=''; page=1; refresh()" />
       <small v-if="fullList">共 {{ visible.length }} 条</small>
@@ -394,7 +418,7 @@ async function showHistory(row: Row) {
     <p v-if="error && !form?.open && !transfer?.open && !handoffDialog?.open" class="error" role="alert">{{ error }}</p>
     <div v-if="!scanning || scanned" class="table-wrap">
       <table>
-        <thead><tr><th v-for="f in shown" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">{{ remainingLabel }}（{{ allocationUnit }}）</th><th v-if="allocationUnit">{{ delivered ? '交付' : '分配' }}进度</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th v-for="f in shown" :key="f.id">{{ f.label }}</th><th v-if="mod.ledger">余额（{{ mod.ledger.unit }}）</th><th v-if="allocationUnit">{{ remainingLabel }}（{{ allocationUnit }}）</th><th v-if="allocationUnit">{{ progressLabel }}</th><th>状态</th><th>操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
           <td v-for="f in shown" :key="f.id" :data-label="f.label">
             <details v-if="f.type==='DETAIL' && row.details[f.id].length">
@@ -414,7 +438,7 @@ async function showHistory(row: Row) {
             <div v-if="row.position.refundDue!=null">累计应退：{{ row.position.refundDue }} 元（未执行退款）</div>
           </td>
           <td v-if="allocationUnit" :data-label="`${remainingLabel}（${allocationUnit}）`">{{ row.allocation?.remaining ?? '—' }}</td>
-          <td v-if="allocationUnit" :data-label="delivered ? '交付进度' : '分配进度'">{{ row.allocation?.progress }}<template v-if="row.allocation?.allocated != null"> · {{ delivered ? '已交付' : '已分配' }} {{ row.allocation.allocated }} {{ allocationUnit }}</template></td>
+          <td v-if="allocationUnit" :data-label="progressLabel">{{ row.allocation?.progress }}<template v-if="row.allocation?.allocated != null"> · {{ credit ? '已占用' : delivered ? '已交付' : '已分配' }} {{ row.allocation.allocated }} {{ allocationUnit }}</template></td>
           <td data-label="状态"><span class="badge">{{ row.state }}</span>
             <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}{{ row.pending.suspended ? ' · 已超时挂起，待管理员转交' : '' }}</p>
             <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}${row.holder.review ? ' · 自动回收待核实' : ''}` : '共享池' }}</p>

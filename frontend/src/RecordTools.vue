@@ -3,11 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { api, type Field, type Module, type Row } from './platform'
 
 const props = defineProps<{
-  module: Module; rows: Row[]; path: string; release: number; canCreate: boolean
-  filter?: { search: string; state: string }
+  module: Module; modules: Module[]; rows: Row[]; path: string; release: number; canCreate: boolean
+  filter?: Record<string, string>
   display: (field: Field, row: Row) => string
 }>()
-const emit = defineEmits<{ filter: [state: string]; imported: [] }>()
+const emit = defineEmits<{ filter: [state: string]; imported: []; export: [run: () => void] }>()
 const report = ref<HTMLDialogElement>()
 const upload = ref<HTMLDialogElement>()
 const measure = ref('')
@@ -19,6 +19,10 @@ const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !
 const canImport = computed(() => props.canCreate && writable.value.length && !props.module.fields.some(f => f.required && !writable.value.includes(f)))
 const headers = computed(() => writable.value.flatMap(f => f.type === 'DETAIL'
   ? f.columns.map(c => `${f.label}.1.${c.label}`) : [f.label]))
+const references = computed(() => writable.value.filter(f => f.type === 'REFERENCE').map(field => ({
+  field, options: props.modules.find(m => m.id === field.target)?.fields.filter(f => f.type === 'TEXT') ?? [],
+})).filter(item => item.options.length))
+const matchBy = ref<Record<string, string>>(Object.fromEntries(references.value.map(({field}) => [field.id, ''])))
 const summary = ref<{ state: string; count: number; total: string | null }[]>([])
 const groups = computed(() => props.module.states.map(state => {
   if (props.filter) {
@@ -67,7 +71,7 @@ function csv() {
   URL.revokeObjectURL(link.href)
 }
 let ids: string[] = []
-watch(text, () => { ids = []; error.value = '' })
+watch([text, matchBy], () => { ids = []; error.value = '' }, { deep: true })
 async function submit() {
   if (busy.value) return
   busy.value = true
@@ -99,7 +103,8 @@ async function submit() {
       columns.forEach(({field: input, index, column},j) => {
         const id = input.id
         if (input.type !== 'DETAIL') {
-          values[id] = cells[j]
+          const match = input.type === 'REFERENCE' && matchBy.value[id]
+          values[match ? `${id}.${match}` : id] = cells[j]
           return
         }
         if (column) {
@@ -136,7 +141,7 @@ async function submit() {
 
 <template>
   <button @click="measure=numeric[0]?.id || ''; report?.showModal(); summarize()">汇总分析</button>
-  <button :disabled="!rows.length" @click="csv">导出当前页</button>
+  <button :disabled="!rows.length" @click="emit('export', csv)">导出当前页</button>
   <button v-if="canImport" @click="error=''; upload?.showModal()">批量新建</button>
   <dialog ref="report" @cancel="busy && $event.preventDefault()">
     <h2>{{ module.name }} · {{ filter ? '当前筛选的全部页' : '当前显示记录' }}</h2>
@@ -154,7 +159,14 @@ async function submit() {
   </dialog>
   <dialog ref="upload" class="wide" @cancel="busy && $event.preventDefault()">
     <h2>批量新建{{ module.name }}</h2>
-    <p>从表格复制，首行为字段名，列用制表符分隔，单元格不要换行。每次最多 100 条，任一行失败均不写入。关联字段填记录 UUID。</p>
+    <p>从表格复制，首行为字段名，列用制表符分隔，单元格不要换行。每次最多 100 条，任一行失败均不写入。</p>
+    <label v-for="{field, options} in references" :key="field.id">{{ field.label }}匹配方式
+      <select v-model="matchBy[field.id]" :disabled="busy">
+        <option value="">记录 UUID</option>
+        <option v-for="f in options" :key="f.id" :value="f.id">{{ f.label }}</option>
+      </select>
+    </label>
+    <p v-if="writable.some(f => f.type==='REFERENCE')">关联列默认填记录 UUID。按文本匹配时须唯一且完全匹配当前可见记录。</p>
     <p v-if="writable.some(f=>f.type==='DETAIL')">每行一张单据。明细列用“明细名.行号.列名”，复制第 1 行的表头并把行号改为 2、3… 即可增加明细。尾部空行可省略。</p>
     <p>可填列：{{ headers.join('、') }}</p>
     <button :disabled="busy || !!text" @click="text=headers.join('\t')+'\n'">插入表头</button>

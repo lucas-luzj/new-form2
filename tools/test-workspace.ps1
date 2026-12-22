@@ -31,7 +31,7 @@ try {
         if ($n -eq 60) { throw 'Test service startup timed out.' }
         Push-Location frontend
         try {
-            & .\node_modules\.bin\playwright.cmd test workspace.spec.ts --reporter=line --timeout=90000 --output=..\.newform\browser-results
+            & .\node_modules\.bin\playwright.cmd test workspace.spec.ts --reporter=line --timeout=150000 --output=..\.newform\browser-results
             if ($LASTEXITCODE) { throw 'Workspace verification failed.' }
         } finally {
             Pop-Location

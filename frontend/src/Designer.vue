@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, defaultColumns, downloadDefinition, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Signoff, type Version } from './platform'
+import { api, arithmetic, creditAccount, defaultColumns, downloadDefinition, downloadJson, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Signoff, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -106,6 +106,7 @@ function bindingFields(m: Module | undefined, type: string) {
   return m?.fields.filter(f=>f.type===type && f.required && !f.visibleRole) ?? []
 }
 const sides = [{ key: 'demand', label: '需求方' }, { key: 'supply', label: '供给方' }] as const
+const limits = computed(() => bindingFields(creditAccount(app.value.definition.modules, mod.value), 'NUMBER'))
 const numeric = computed(() => quantities.value.filter(f => f.type === 'NUMBER'))
 function endpointFields(reference: string, allowSnapshot = false) {
   const target = resources.value.find(f => f.id === reference)?.target
@@ -121,7 +122,7 @@ function toggleAllocation() {
   const side = (f?: Field) => ({ reference: f?.id ?? '', total: '', match: null })
   mod.value.allocation = {
     demand: side(refs[0]), supply: side(refs.find(f => f.target !== refs[0].target)),
-    quantity: numeric.value[0].id, unit: '',
+    quantity: numeric.value[0].id, unit: '', creditLimit: null,
   }
   if (!mod.value.actions.length) {
     addAction()
@@ -273,6 +274,16 @@ async function reviewConversion() {
   } catch (e) { message.value = (e as Error).message }
   finally { busy.value = false }
 }
+async function exportPackage() {
+  if (!app.value.id || dirty.value || busy.value || !confirm('应用包包含已保存的需求原文、岗位、复核人和全部彩排案例。请确认仅含可分享的虚构材料。')) return
+  busy.value = true
+  message.value = ''
+  try {
+    const bundle = await api(`packages/${app.value.id}?revision=${app.value.revision}`)
+    downloadJson(`${app.value.definition.name}.newform.json`, JSON.stringify(bundle))
+  } catch (e) { message.value = (e as Error).message }
+  finally { busy.value = false }
+}
 async function save(publish: boolean, migrate = false) {
   if (!props.signedIn) { emit('login'); return }
   busy.value = true
@@ -350,6 +361,7 @@ async function publishCandidate() {
       <button v-if="signedIn" :disabled="busy" @click="rehearse">发布前彩排</button>
       <button :disabled="busy" @click="role=''; projection=undefined; previewError=''; preview?.showModal()"><View />预览</button>
       <button @click="downloadDefinition(app.definition)"><Download />导出</button>
+      <button v-if="signedIn && app.id" :disabled="busy || dirty" @click="exportPackage">导出应用包</button>
       <button :disabled="busy" @click="save(false)"><Check />保存草稿</button>
       <button class="primary" :disabled="busy" @click="save(true)"><VideoPlay />审阅发布</button>
     </div>
@@ -697,21 +709,21 @@ async function publishCandidate() {
       </template>
       <template v-else-if="tab==='跨单分配'">
         <h3>把一笔供给分配给一笔需求</h3>
-        <p>例如到账核销应收。先建两个台账，各设必填总量，再在新模块添加两个必填关联和一个必填数字。台账通常不设动作；核销的需求方可选择普通动作生成的数字快照。三个模块须查看岗位一致、全部记录可见，绑定字段不能另设可见岗位。</p>
+        <p>例如到账核销应收。先建两个台账，各设必填总量，再在新模块添加两个必填关联和一个必填数字。台账通常不设动作；需求方可选择普通动作生成的数字快照。若需先审批，只设一条有必经节点的送审路线，审批通过后可锁定应收或退回改单。三个模块须查看岗位一致、全部记录可见，绑定字段不能另设可见岗位。</p>
         <button :disabled="!mod.allocation && (!!mod.ledger || !!mod.claim || mod.actions.length>1 || mod.actions.some(a=>a.approval) || mod.states.length>2 || new Set(resources.map(f=>f.target)).size<2 || !numeric.length)"
           @click="toggleAllocation">{{ mod.allocation ? '移除跨单分配' : '启用跨单分配' }}</button>
         <template v-if="mod.allocation">
-          <label class="check"><input type="checkbox" v-model="mod.allocation.fulfillment">数量交付：确认时扣减供给方库存，冲销时回补</label>
+          <label class="check"><input type="checkbox" v-model="mod.allocation.fulfillment" @change="mod.allocation.creditLimit=null">数量交付：确认时扣减供给方库存，冲销时回补</label>
           <div class="rule" v-for="side in sides" :key="side.key">
             <div class="grid">
               <label>{{ side.label }}关联<select v-model="mod.allocation[side.key].reference"
-                @change="mod.allocation[side.key].total=''; mod.allocation[side.key].match=null">
+                @change="mod.allocation[side.key].total=''; mod.allocation[side.key].match=null; mod.allocation.creditLimit=null">
                 <option v-for="f in resources" :key="f.id" :value="f.id">{{ f.label }}</option>
               </select></label>
               <label>{{ side.label }}总量<select v-model="mod.allocation[side.key].total">
                 <option v-for="f in endpointFields(mod.allocation[side.key].reference,side.key==='demand' && !mod.allocation.fulfillment).filter(f=>f.type==='NUMBER' || f.total)" :key="f.id" :value="f.id">{{ f.label }}{{ f.snapshot ? '（动作快照）' : '' }}</option>
               </select></label>
-              <label>{{ side.label }}匹配字段<select v-model="mod.allocation[side.key].match">
+              <label>{{ side.label }}匹配字段<select v-model="mod.allocation[side.key].match" @change="mod.allocation.creditLimit=null">
                 <option :value="null">不限</option>
                 <option v-for="f in endpointFields(mod.allocation[side.key].reference).filter(f=>['TEXT','CHOICE','REFERENCE'].includes(f.type))" :key="f.id" :value="f.id">{{ f.label }}</option>
               </select></label>
@@ -722,6 +734,13 @@ async function publishCandidate() {
             <label>分配单位<input v-model="mod.allocation.unit" maxlength="40" placeholder="元、件、小时…"></label>
           </div>
           <p>如需限定同一客户或物品，请成对选择匹配字段。“状态与动作”中唯一的动作负责扣减双方剩余量，可设置执行岗位与条件。管理员冲销后恢复双方余额。发布后不可更换绑定或单位。</p>
+          <template v-if="!mod.allocation.fulfillment">
+            <label>共享额度字段<select v-model="mod.allocation.creditLimit">
+              <option :value="null">不限制</option>
+              <option v-for="f in limits" :key="f.id" :value="f.id">{{ f.label }}</option>
+            </select></label>
+            <p>可选：需求方总量选动作快照，双方按同一台账的关联匹配。选择该台账的必填数字作为额度。锁定快照时占用，核销释放，冲销恢复占用，超额后不能新增占用。</p>
+          </template>
         </template>
       </template>
       <template v-else>

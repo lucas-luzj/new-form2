@@ -24,7 +24,17 @@ export interface Ledger {
   refund?: { price: string; paid: string; threshold: string; discount: string; method: 'PRORATE' | 'REPRICE' } | null
 }
 export interface AllocationSide { reference: string; total: string; match: string | null }
-export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string; fulfillment?: boolean }
+export interface Allocation {
+  demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string
+  fulfillment?: boolean; creditLimit?: string | null
+}
+export function creditAccount(modules: Module[], voucher: Module) {
+  const demand = voucher.allocation?.demand
+  if (!demand?.match) return
+  const target = voucher.fields.find(f => f.id === demand.reference)?.target
+  const account = modules.find(m => m.id === target)?.fields.find(f => f.id === demand.match)?.target
+  return modules.find(m => m.id === account)
+}
 export interface Move { from: string; to: string; partial: boolean }
 export interface Step { role: string; all: boolean; when: Rule | null; timeoutHours?: number | null }
 export interface WorkCalendar {
@@ -184,10 +194,14 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 }
 
 export function downloadDefinition(definition: Definition) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(definition, null, 2)], { type: 'application/json' }))
+  downloadJson(`${definition.name || '应用'}.bdl.json`, JSON.stringify(definition, null, 2))
+}
+
+export function downloadJson(name: string, content: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: 'application/json' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = `${definition.name || '应用'}.bdl.json`
+  link.download = name
   link.click()
   URL.revokeObjectURL(url)
 }

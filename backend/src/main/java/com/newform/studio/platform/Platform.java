@@ -1,6 +1,7 @@
 package com.newform.studio.platform;
 
 import com.newform.studio.platform.Definition.Module;
+import com.zaxxer.hikari.HikariDataSource;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -20,7 +21,7 @@ import java.util.UUID;
 import static com.newform.studio.platform.Definition.require;
 import static org.springframework.http.HttpStatus.*;
 
-class Platform {
+class Platform implements AutoCloseable {
     record User(UUID id, String login, String department, String role, boolean admin) {
         boolean allows(String granted) {
             return admin || "*".equals(granted) || role.equals(granted);
@@ -50,11 +51,13 @@ class Platform {
 
     final DSLContext db;
     final JsonMapper mapper;
+    private final HikariDataSource pool;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
 
     Platform(DSLContext scoped, JsonMapper mapper) {
         this.db = scoped;
         this.mapper = mapper;
+        this.pool = null;
     }
 
     Platform(String url, String user, String password, JsonMapper mapper) {
@@ -63,8 +66,19 @@ class Platform {
         source.setUser(user);
         source.setPassword(password);
         Flyway.configure().dataSource(source).load().migrate();
-        this.db = DSL.using(source, SQLDialect.POSTGRES);
+        // A release can change the result type of a previously executed query on the same connection.
+        source.setPrepareThreshold(0);
+        this.pool = new HikariDataSource();
+        pool.setDataSource(source);
+        pool.setMinimumIdle(1);
+        pool.setMaximumPoolSize(10);
+        this.db = DSL.using(pool, SQLDialect.POSTGRES);
         this.mapper = mapper;
+    }
+
+    @Override
+    public void close() {
+        if (pool != null) pool.close();
     }
 
     boolean empty() {
@@ -72,6 +86,11 @@ class Platform {
     }
 
     User account(Account account, boolean first) {
+        return account(account, first, null);
+    }
+
+    User account(Account account, boolean first, User admin) {
+        if (admin != null) admin.requireAdmin();
         Definition.checkLabel(account.login);
         Definition.checkLabel(account.department);
         Definition.checkLabel(account.role);
@@ -91,6 +110,8 @@ class Platform {
                     values(?, ?, ?, ?, ?, ?) on conflict (login) do nothing
                     """, id, account.login, hash, account.department, account.role, first);
             require(created == 1, "账号已存在");
+            if (admin != null) AccessAudit.change(tx, admin, AccessAudit.Change.MEMBER,
+                    account.login + " · " + account.department + " · " + account.role);
             return new User(id, account.login, account.department, account.role, first);
         });
     }
@@ -121,6 +142,16 @@ class Platform {
         return db.fetch("select department,role_name from nf_identity where id=? order by department,role_name", id).into(Identity.class);
     }
 
+    static void confirmIdentity(DSLContext tx, User user) {
+        // Membership changes lock this same user before updating the identity list.
+        if (tx.fetchOne("select id from nf_user where id=? and login=? and administrator=? for share",
+                user.id, user.login, user.admin) == null || tx.fetchOne(
+                "select 1 from nf_identity where id=? and department=? and role_name=?",
+                user.id, user.department, user.role) == null) {
+            throw new ResponseStatusException(FORBIDDEN, "该身份未授权或已撤销，请重新登录");
+        }
+    }
+
     List<Identity> membership(User admin, Membership change) {
         admin.requireAdmin();
         require(change.user != null && change.identity != null, "请选择成员和身份");
@@ -130,12 +161,32 @@ class Platform {
         Definition.checkLabel(identity.role);
         require(!identity.role.equals("*") && !target.admin && !identity.equals(new Identity(target.department, target.role)),
                 "不能修改主身份、管理员或使用通配符");
-        int count = change.remove
-                ? db.execute("delete from nf_membership where user_id=? and department=? and role_name=?",
-                    target.id, identity.department, identity.role)
-                : db.execute("insert into nf_membership values(?,?,?) on conflict do nothing",
-                    target.id, identity.department, identity.role);
-        require(count == 1, change.remove ? "身份不存在" : "身份已存在");
+        db.transaction(c -> {
+            var tx = c.dsl();
+            tx.fetchSingle("select id from nf_user where id=? for update", target.id);
+            // Old installations could retain delegations after the last identity was revoked.
+            boolean restoringRole = !change.remove && tx.fetchOne(
+                    "select 1 from nf_identity where id=? and role_name=? limit 1", target.id, identity.role) == null;
+            int count = change.remove
+                    ? tx.execute("delete from nf_membership where user_id=? and department=? and role_name=?",
+                        target.id, identity.department, identity.role)
+                    : tx.execute("insert into nf_membership values(?,?,?) on conflict do nothing",
+                        target.id, identity.department, identity.role);
+            require(count == 1, change.remove ? "身份不存在" : "身份已存在");
+            AccessAudit.change(tx, admin, change.remove ? AccessAudit.Change.REVOKE : AccessAudit.Change.GRANT,
+                    target.login + " · " + identity.department + " · " + identity.role);
+            if (change.remove || restoringRole) {
+                var revoked = tx.fetch("""
+                        delete from nf_delegation d using nf_user p,nf_user r
+                        where p.id=d.principal and r.id=d.delegate and ? in (p.id,r.id) and d.role_name=?
+                          and (? or not exists(select 1 from nf_identity where id=? and role_name=d.role_name))
+                        returning p.login,r.login,d.expires_at::text
+                        """, target.id, identity.role, restoringRole, target.id);
+                for (var row : revoked) AccessAudit.change(tx, admin, AccessAudit.Change.UNDELEGATE,
+                        row.get(0) + " → " + row.get(1) + " · " + identity.role + " · 原截止 " + row.get(2)
+                                + (restoringRole ? " · 清理失效委托" : " · 岗位撤销"));
+            }
+        });
         return identities(target.id);
     }
 
@@ -167,27 +218,32 @@ class Platform {
         var from = principal.get(0, UUID.class);
         var to = delegate.get(0, UUID.class);
         require(!from.equals(to), "不能委托给本人");
-        require(db.fetchExists(org.jooq.impl.DSL.table("nf_identity"), org.jooq.impl.DSL.field("id", UUID.class).eq(from)
-                        .and(org.jooq.impl.DSL.field("role_name", String.class).eq(change.role))),
-                "委托人未拥有该审批岗位");
-        require(db.fetchExists(org.jooq.impl.DSL.table("nf_identity"), org.jooq.impl.DSL.field("id", UUID.class).eq(to)
-                        .and(org.jooq.impl.DSL.field("role_name", String.class).eq(change.role))),
-                "接收人未拥有该审批岗位");
-        int changed;
-        if (change.remove) {
-            changed = db.execute("""
-                    delete from nf_delegation where principal=? and delegate=? and role_name=?
-                    """, from, to, change.role);
-        } else {
-            require(change.days != null && change.days > 0 && change.days <= 365, "委托有效期须为 1 至 365 天");
-            changed = db.execute("""
-                    insert into nf_delegation(principal,delegate,role_name,expires_at)
-                    values(?,?,?,current_timestamp + ? * interval '1 day')
-                    on conflict(principal,delegate,role_name) do update
-                    set expires_at=excluded.expires_at,created_at=current_timestamp
-                    """, from, to, change.role, change.days);
-        }
-        require(changed == 1, change.remove ? "委托不存在" : "无法保存委托");
+        db.transaction(c -> {
+            var tx = c.dsl();
+            tx.fetch("select id from nf_user where id in (?,?) order by id for update", from, to);
+            var previous = tx.fetchOne("select expires_at::text from nf_delegation where principal=? and delegate=? and role_name=?",
+                    from, to, change.role);
+            String detail = change.principal + " → " + change.delegate + " · " + change.role
+                    + (previous == null ? "" : " · 原截止 " + previous.get(0));
+            if (change.remove) {
+                require(tx.execute("delete from nf_delegation where principal=? and delegate=? and role_name=?",
+                        from, to, change.role) == 1, "委托不存在");
+                AccessAudit.change(tx, admin, AccessAudit.Change.UNDELEGATE, detail);
+            } else {
+                var eligible = tx.fetch("select id from nf_identity where id in (?,?) and role_name=?", from, to, change.role)
+                        .getValues(0, UUID.class);
+                require(eligible.contains(from), "委托人未拥有该审批岗位");
+                require(eligible.contains(to), "接收人未拥有该审批岗位");
+                require(change.days != null && change.days > 0 && change.days <= 365, "委托有效期须为 1 至 365 天");
+                var saved = tx.fetchSingle("""
+                        insert into nf_delegation(principal,delegate,role_name,expires_at)
+                        values(?,?,?,current_timestamp + ? * interval '1 day')
+                        on conflict(principal,delegate,role_name) do update
+                        set expires_at=excluded.expires_at,created_at=current_timestamp returning expires_at::text
+                        """, from, to, change.role, change.days);
+                AccessAudit.change(tx, admin, AccessAudit.Change.DELEGATE, detail + " · 截止 " + saved.get(0));
+            }
+        });
         return delegations(admin, change.principal);
     }
 
@@ -353,6 +409,8 @@ class Platform {
                         """, id, active, json, user.id, reason, report == null ? null : mapper.writeValueAsString(report));
             }
             tx.execute("update nf_app set draft=?::jsonb, revision=revision+1, active=? where id=?", json, active, id);
+            if (!publish) AccessAudit.design(tx, user, AccessAudit.Design.DRAFT, id,
+                    input.definition.name() + " · 修订 " + (input.revision + 1) + " · " + input.definition.modules().size() + " 个模块");
             return new App(id, input.revision + 1, active, input.definition, List.of());
         });
     }

@@ -5,6 +5,7 @@ import BorrowLab from './App.vue'
 import Designer from './Designer.vue'
 import Runtime from './Runtime.vue'
 import Notifications from './Notifications.vue'
+import AccessAudit from './AccessAudit.vue'
 import ReleaseSignoffs from './ReleaseSignoffs.vue'
 import ModelSettings from './ModelSettings.vue'
 import { api, fresh, type Application, type Definition, type Identity, type Todo, type User } from './platform'
@@ -35,10 +36,12 @@ const identityIndex = computed(() => identities.value.findIndex(i => i.role===us
 const credentials = ref({ login: '', password: '', department: '', role: '' })
 const prompt = ref('')
 const importing = ref<HTMLInputElement>()
+const installing = ref(false)
 const cards = [
   { icon: Connection, text: '关联客户资料和每次跟进，记录下次联系日期。' },
   { icon: Tickets, text: '按明细合计提交，同部门主管审批，超过 5000 还需总经理。请先添加相应成员。' },
   { icon: Box, text: '从物品台账发出，分批归还到待检或转购，按单核对余额。' },
+  { icon: Tickets, text: '先登记客户额度，再报价、改单重审、成交和核销。示例记录全员可见，仅用虚构数据。' },
 ]
 async function perform(task: () => Promise<void>) {
   if (busy.value) return
@@ -78,7 +81,13 @@ function editMember(target?: User) {
   })
 }
 async function changeIdentity(identity: Identity, remove: boolean) {
+  if (remove && assigned.value.filter(i => i.role === identity.role).length === 1
+      && !confirm('撤销此岗位的最后一个身份会同时撤销该成员在此岗位的所有审批委托。确认撤销？')) return
   assigned.value = await api<Identity[]>('identities', { user: member.value?.id, identity, remove })
+  if (remove && member.value) {
+    delegations.value = await api(`delegations?principal=${encodeURIComponent(member.value.login)}`)
+    delegation.value.role = ''
+  }
   credentials.value.department = credentials.value.role = ''
 }
 async function changeDelegation(remove = false, value?: Delegation) {
@@ -144,16 +153,23 @@ function start(definition?: Definition) {
   error.value = ''
   design.value = fresh(definition)
 }
+function chooseFile(install: boolean) {
+  installing.value = install
+  importing.value?.click()
+}
 function importFile(file: File) {
   perform(async () => {
     if (importing.value) importing.value.value = ''
-    if (file.size > 1_000_000) throw new Error('应用定义文件过大')
-    const result = await fetch('/api/platform/check', {
+    const install = installing.value
+    if (file.size > (install ? 5_000_000 : 1_000_000)) throw new Error(install ? '应用包不能超过 5 MB' : '应用定义文件过大')
+    if (install && !confirm('仅安装可信的虚构应用包。将按名称核对岗位和复核账号，并隔离回放案例。成功后只保存新草稿，发布前请核对同名岗位的部门和成员。')) return
+    const result = await fetch(install ? '/api/platform/packages' : '/api/platform/check', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text(),
     })
     const data = await result.json()
     if (!result.ok) throw new Error(data.message || '无法读取应用定义')
-    start(data)
+    if (install) design.value = data
+    else start(data)
   })
 }
 function saved(app: Application, publish: boolean) {
@@ -197,8 +213,10 @@ function home() {
         <div class="heading">
           <div><h1>应用中心</h1><p>{{ user ? `${user.department} · ${user.role}` : '可直接体验设计。保存、发布和使用应用需要登录。' }}</p></div>
           <div v-if="!user || user.admin" class="actions">
+            <AccessAudit v-if="user" />
             <input ref="importing" type="file" accept=".json" hidden @change="importing?.files?.[0] && importFile(importing.files[0])">
-            <button v-if="user" @click="importing?.click()"><Upload />导入定义</button>
+            <button v-if="user" :disabled="busy" @click="chooseFile(false)"><Upload />导入定义</button>
+            <button v-if="user" :disabled="busy" @click="chooseFile(true)">安装应用包</button>
             <button class="ai" @click="open(user ? 'ai' : 'login')"><MagicStick />AI 起草</button>
             <button class="primary" @click="start()"><Plus />新建应用</button>
           </div>

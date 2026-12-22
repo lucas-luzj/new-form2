@@ -5,10 +5,12 @@ import { api, type Application, type Todo } from './platform'
 
 interface Notice { id: string; app: string; module: string; record: string; subject: string; time: string }
 interface Failure { id: string; subject: string; login: string; attempts: number; error: string; time: string }
+interface Health { failed: number; overdue: number; suspended: number; expired: number }
 const props = defineProps<{ apps: Application[]; admin: boolean }>()
 const emit = defineEmits<{ open: [focus: Todo] }>()
 const notices = ref<Notice[]>([])
 const failures = ref<Failure[]>([])
+const health = ref<Health>()
 const busy = ref(false)
 const error = ref('')
 function moduleName(n: Notice) {
@@ -20,12 +22,11 @@ async function update(action?: 'read' | 'retry', id?: string) {
   try {
     if (action === 'read') notices.value = await api(`notices/${id}/read`, {})
     else if (action === 'retry') failures.value = await api(`notices/${id}/retry`, {})
-    else {
-      const [unread, failed] = await Promise.all([
-        api<Notice[]>('notices'), props.admin ? api<Failure[]>('notices/failed') : [],
-      ])
-      notices.value = unread
-      failures.value = failed
+    else notices.value = await api('notices')
+    if (props.admin && action !== 'read') {
+      health.value = undefined
+      if (!action) failures.value = await api('notices/failed')
+      health.value = await api('notices/health')
     }
   } catch (e) {
     error.value = (e as Error).message
@@ -41,6 +42,10 @@ onMounted(() => update())
       <button class="link" :disabled="busy" @click="update()"><Refresh />刷新通知</button>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="admin && health" :class="{ notice: health.failed || health.overdue || health.suspended || health.expired }">
+      运行概况 · 通知失败 {{ health.failed }} · 逾期未投递（超过 1 分钟）{{ health.overdue }}
+      · 审批挂起 {{ health.suspended }} · 超时未挂起（超过 2 分钟）{{ health.expired }}
+    </p>
     <div v-if="failures.length" class="card">
       <h3>通知投递失败</h3>
       <div v-for="f in failures" :key="f.id" class="row-line">

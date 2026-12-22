@@ -67,4 +67,49 @@ export const templates: Definition[] = [
       ],
     }],
   },
+  {
+    bdl: 1, name: '销售报价',
+    modules: [
+      { ...moduleOf('报价单', [
+        field('报价编号', 'TEXT', true, 'code'), { ...field('客户', 'REFERENCE', true, 'client'), target: 'clients' },
+        { ...field('原报价', 'REFERENCE', false, 'previous'), target: 'orders' },
+        field('负责人', 'TEXT', true, 'owner'), field('业务日期', 'DATE', true, 'day'),
+        field('单价', 'NUMBER', true, 'price'),
+        { ...field('订单明细', 'DETAIL', true, 'items'), total: 'quantity', columns: [
+          field('品名', 'TEXT', true, 'product'), field('数量', 'NUMBER', true, 'quantity'),
+        ] },
+        { ...field('报价金额', 'FORMULA', false, 'amount'), formula: { left: 'items', op: 'MULTIPLY', right: 'price' } },
+        { ...field('成交单价', 'NUMBER', false, 'unitprice'), snapshot: { action: '客户接受', source: 'price' } },
+        { ...field('应收金额', 'NUMBER', false, 'income'), snapshot: { action: '客户接受', source: 'amount' } },
+        { ...field('成交归属', 'TEXT', false, 'rep'), snapshot: { action: '客户接受', source: 'owner' } },
+        { ...field('成交日期', 'DATE', false, 'won'), snapshot: { action: '客户接受', source: 'day' } },
+      ], 'orders'), readRole: '*', writeRole: '销售', scope: 'ALL', states: ['草稿', '待审核', '已批准', '已成交'],
+        actions: [
+          { name: '提交报价', from: '草稿', to: '待审核', role: '销售', when: { field: 'price', op: 'GT', value: '0' },
+            approval: { approved: '已批准', steps: [
+              { role: '主管', all: false, when: null },
+              { role: '总经理', all: false, when: { field: 'amount', op: 'GT', value: '3500' } },
+            ] } },
+          { name: '退回改单', from: '已批准', to: '草稿', role: '销售', when: null },
+          { name: '客户接受', from: '已批准', to: '已成交', role: '销售', when: { field: 'amount', op: 'GT', value: '0' } },
+        ] },
+      { ...moduleOf('到账', [
+        field('到账编号', 'TEXT', true, 'code'), { ...field('客户', 'REFERENCE', true, 'client'), target: 'clients' }, field('到账金额', 'NUMBER', true, 'amount'),
+      ], 'payments'), readRole: '*', writeRole: '财务', scope: 'ALL' },
+      { ...moduleOf('核销单', [
+        { ...field('成交单', 'REFERENCE', true, 'invoice'), target: 'orders' },
+        { ...field('到账记录', 'REFERENCE', true, 'payment'), target: 'payments' },
+        field('核销金额', 'NUMBER', true, 'amount'),
+      ], 'receipts'), readRole: '*', writeRole: '财务', scope: 'ALL', states: ['待核销', '已核销'],
+        actions: [{ name: '确认核销', from: '待核销', to: '已核销', role: '财务', when: null }],
+        allocation: { demand: { reference: 'invoice', total: 'income', match: 'client' },
+          supply: { reference: 'payment', total: 'amount', match: 'client' }, quantity: 'amount', unit: '元', creditLimit: 'credit' } },
+      { ...moduleOf('客户额度', [
+        field('客户编号', 'TEXT', true, 'code'), field('信用额度', 'NUMBER', true, 'credit'),
+      ], 'clients'), readRole: '*', writeRole: '财务', scope: 'ALL' },
+    ],
+    reports: [{ id: 'sales', name: '月度成交', dimension: '负责人', monthly: true, ratio: null, metrics: [
+      { name: '成交额', module: 'orders', measure: 'SUM', value: 'income', group: 'rep', date: 'won', state: null, unit: '元' },
+    ] }],
+  },
 ]

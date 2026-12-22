@@ -42,10 +42,11 @@ final class ReleaseReview {
             require(candidate.revision() == 0 && candidate.conversion() == null, "新应用不能指定旧版本或迁移");
         } else {
             var current = platform.db.fetchOne("""
-                    select active, (select count(*) from nf_approval where app_id=a.id and outcome is null)
+                    select active, (select count(*) from nf_approval where app_id=a.id and outcome is null),package_id
                     from nf_app a where id=? and revision=?
                     """, candidate.id(), candidate.revision());
             require(current != null, "草稿已变化，请重新打开应用");
+            if (current.get(2) != null) AppPackages.checkDependencies(platform.db, user, definition);
             active = current.get(0, int.class);
             waiting = current.get(1, int.class);
             if (active > 0) {
@@ -67,8 +68,14 @@ final class ReleaseReview {
                     "发布复核人须为其他已存在的成员，请核对账号：" + login);
         }
         var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases, signer, null);
-        platform.db.execute("insert into nf_release_review(id,reviewer,candidate,report) values(?,?,?::jsonb,?::jsonb)",
-                report.id, user.id(), platform.mapper.writeValueAsString(candidate), platform.mapper.writeValueAsString(report));
+        platform.db.transaction(c -> {
+            var tx = c.dsl();
+            tx.execute("insert into nf_release_review(id,reviewer,candidate,report) values(?,?,?::jsonb,?::jsonb)",
+                    report.id, user.id(), platform.mapper.writeValueAsString(candidate), platform.mapper.writeValueAsString(report));
+            AccessAudit.design(tx, user, AccessAudit.Design.REVIEW, report.id,
+                    definition.name() + " · " + (candidate.id() == null ? "新应用" : candidate.id())
+                            + " · 基线 v" + report.active + " · 变更 " + report.changes.size() + " 项 · 回放 " + cases.size() + " 例");
+        });
         return report;
     }
 
@@ -80,12 +87,16 @@ final class ReleaseReview {
     Signoff request(User user, UUID id, Request request) {
         user.requireAdmin();
         var reason = reason(request.reason);
-        int count = platform.db.execute("""
-                update nf_release_review r set signer=u.id, request_reason=? from nf_user u
-                where r.id=? and r.reviewer=? and r.signer is null and r.expires_at>clock_timestamp()
-                  and u.login=r.report->>'signer' and u.id<>r.reviewer
-                """, reason, id, user.id());
-        require(count == 1, "无法发起复核，请检查复核人、审阅有效期和提交状态");
+        platform.db.transaction(c -> {
+            var tx = c.dsl();
+            var signer = tx.fetchOne("""
+                    update nf_release_review r set signer=u.id, request_reason=? from nf_user u
+                    where r.id=? and r.reviewer=? and r.signer is null and r.expires_at>clock_timestamp()
+                      and u.login=r.report->>'signer' and u.id<>r.reviewer returning u.login
+                    """, reason, id, user.id());
+            require(signer != null, "无法发起复核，请检查复核人、审阅有效期和提交状态");
+            AccessAudit.design(tx, user, AccessAudit.Design.REQUEST, id, "复核人：" + signer.get(0));
+        });
         return new Signoff(reason, null, null, null);
     }
 
@@ -101,11 +112,15 @@ final class ReleaseReview {
     void decide(User user, UUID id, Verdict verdict) {
         require(verdict.approved != null && verdict.note != null && !verdict.note.isBlank() && verdict.note.length() <= 500,
                 "请选择复核结果并填写复核意见，最多 500 字");
-        int count = platform.db.execute("""
-                update nf_release_review set approved=?,signoff_note=?,decided_at=clock_timestamp()
-                where id=? and signer=? and reviewer<>? and approved is null and expires_at>clock_timestamp()
-                """, verdict.approved, verdict.note.strip(), id, user.id(), user.id());
-        require(count == 1, "复核已过期、已处理或不属于当前成员");
+        platform.db.transaction(c -> {
+            var tx = c.dsl();
+            int count = tx.execute("""
+                    update nf_release_review set approved=?,signoff_note=?,decided_at=clock_timestamp()
+                    where id=? and signer=? and reviewer<>? and approved is null and expires_at>clock_timestamp()
+                    """, verdict.approved, verdict.note.strip(), id, user.id(), user.id());
+            require(count == 1, "复核已过期、已处理或不属于当前成员");
+            AccessAudit.design(tx, user, AccessAudit.Design.SIGNOFF, id, verdict.approved ? "同意" : "不同意");
+        });
     }
 
     Signoff status(User user, UUID id) {
@@ -120,7 +135,12 @@ final class ReleaseReview {
 
     void cancel(User user, UUID id) {
         user.requireAdmin();
-        platform.db.execute("delete from nf_release_review where id=? and reviewer=?", id, user.id());
+        platform.db.transaction(c -> {
+            var tx = c.dsl();
+            if (tx.execute("delete from nf_release_review where id=? and reviewer=?", id, user.id()) == 1) {
+                AccessAudit.design(tx, user, AccessAudit.Design.CANCEL, id, "撤回审阅");
+            }
+        });
     }
 
     Platform.App approve(User user, Approval approval) {
@@ -144,8 +164,13 @@ final class ReleaseReview {
             require(approval.acceptDifferences || report.cases.stream().allMatch(test -> test.differences.isEmpty()),
                     "存在回放差异，请确认后再发布");
             if (input.id() != null) {
-                require(tx.fetchOne("select id from nf_app where id=? and active=? and revision=? for update",
-                        input.id(), report.active, input.revision()) != null, "审阅后草稿已变化，请重新打开应用");
+                var current = tx.fetchOne("select package_id from nf_app where id=? and active=? and revision=? for update",
+                        input.id(), report.active, input.revision());
+                require(current != null, "审阅后草稿已变化，请重新打开应用");
+                if (current.get(0) != null) {
+                    tx.execute("lock table nf_membership in share mode");
+                    AppPackages.checkDependencies(tx, user, input.definition());
+                }
                 var counts = tx.fetchSingle("""
                         select (select count(*) from nf_scenario where app_id=?),
                                (select count(*) from nf_approval where app_id=? and outcome is null)
@@ -153,7 +178,10 @@ final class ReleaseReview {
                 require(counts.get(0, int.class) == report.cases.size() && counts.get(1, int.class) == report.waiting,
                         "审阅后案例或在途数量已变化，请重新审阅");
             }
-            return new Platform(tx, platform.mapper).save(user, input, true, reason, report);
+            var published = new Platform(tx, platform.mapper).save(user, input, true, reason, report);
+            AccessAudit.design(tx, user, AccessAudit.Design.RELEASE, report.id,
+                    input.definition().name() + " · " + published.id() + " · 已激活 v" + published.active());
+            return published;
         });
     }
 
@@ -282,6 +310,9 @@ final class ReleaseReview {
             }
             if (old == null && m.allocation() != null) changes.add(prefix + (m.allocation().fulfillment()
                     ? "新增数量交付，确认扣减库存、冲销回补" : "新增跨单分配"));
+            if (old == null && m.allocation() != null && m.allocation().creditLimit() != null) {
+                changes.add(prefix + "按匹配关联共享额度，锁定快照时占用，核销释放，冲销恢复占用");
+            }
             if (!m.layouts().equals(old == null ? List.of() : old.layouts())) {
                 changes.add(prefix + "列表布局变化，现有 " + m.layouts().size() + " 份，不改变字段授权");
             }

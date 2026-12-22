@@ -67,8 +67,12 @@ class Records {
     record Suggestion(int release, UUID record, int revision, String action) {}
     record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
     record Page(List<Row> rows, int total, int page, int size) {}
+    record Filter(String search, String state, Boolean assigned, String report, Integer metric,
+                  String month, String key, OffsetDateTime asOf) {}
     record Summary(String state, int count, String total) {}
     record BatchItem(UUID record, int revision) {}
+    enum Output { CSV, PRINT }
+    record OutputRequest(Output kind, User identity, List<BatchItem> rows) {}
     record BatchSuggestion(int release, List<BatchItem> records, String action) {}
     record BatchProposal(UUID id, String expires, List<Row> records, Definition.Action action) {}
 
@@ -202,18 +206,18 @@ class Records {
                 allocations.get(r.id), r.files, stock.get(r.id))).toList();
     }
 
+    private static org.jooq.Select<org.jooq.Record3<UUID, String, UUID>> assignedTasks(User user) {
+        return select(field(name("p", "app_id"), UUID.class), field(name("p", "module_id"), String.class),
+                field(name("p", "record_id"), UUID.class))
+                .from("nf_approval p join nf_approval_candidate c on c.process_id=p.id")
+                .where("c.role_name=? and c.actor=?", user.role(), user.id());
+    }
+
     List<Todo> inbox(User user) {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
             var result = new ArrayList<Todo>();
-            var waiting = tx.fetch("""
-                    select p.app_id,p.module_id,p.record_id from nf_approval p join nf_task t
-                    on t.process_id=p.id and t.step=p.current_step
-                    where p.outcome is null and not p.suspended and t.decision is null and t.role_name=?
-                      and (t.assignee=? or exists(select 1 from nf_delegation d
-                        where d.principal=t.assignee and d.delegate=? and d.role_name=t.role_name
-                          and d.expires_at>current_timestamp))
-                    """, user.role(), user.id(), user.id());
+            var waiting = tx.fetch(assignedTasks(user));
             for (var a : tx.fetch("select id, active from nf_app where active>0 order by id for share")) {
                 var app = a.get(0, UUID.class);
                 var definition = platform.release(tx, app, a.get(1, int.class));
@@ -505,8 +509,24 @@ class Records {
         return when(ref.in(select(ID).from(tableFor(app, target)).where(scope(user, target))), ref);
     }
 
-    private static Condition filtered(User user, UUID app, Definition definition, Module module, String search, String state) {
+    private static Condition filtered(User user, UUID app, Definition definition, Module module, Filter filter) {
         var where = scope(user, module);
+        if (Boolean.TRUE.equals(filter.assigned)) {
+            where = where.and(row(val(app), val(module.id()), ID).in(assignedTasks(user)));
+        }
+        if (filter.report != null) {
+            var report = Report.visibleReport(definition.project(user), filter.report);
+            require(filter.metric != null, "请选择下钻指标");
+            var metric = report.visibleMetric(filter.metric);
+            require(module.id().equals(metric.module()), "指标来源与模块不符");
+            where = where.and(report.sourceFilter(user, app, module, metric, filter.asOf))
+                    .and(Report.groupFilter(metric, new Report.Group(filter.month, filter.key)));
+        } else {
+            require(filter.metric == null && filter.month == null && filter.key == null && filter.asOf == null,
+                    "下钻筛选必须指定报表");
+        }
+        var state = filter.state;
+        var search = filter.search;
         if (state != null && !state.isBlank()) {
             require(module.states().contains(state), "筛选状态不存在");
             where = where.and(STATE.eq(state));
@@ -524,11 +544,15 @@ class Records {
     }
 
     List<Summary> summary(User user, UUID app, String key, int release, String search, String state, String measure) {
+        return summary(user, app, key, release, new Filter(search, state, false, null, null, null, null, null), measure);
+    }
+
+    List<Summary> summary(User user, UUID app, String key, int release, Filter filter, String measure) {
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
             var definition = active(tx, app, release);
             var module = definition.module(key).project(user, definition);
-            var where = filtered(user, app, definition, module, search, state);
+            var where = filtered(user, app, definition, module, filter);
             org.jooq.Field<BigDecimal> total = inline((BigDecimal) null);
             if (measure != null && !measure.isBlank()) {
                 var f = module.field(measure);
@@ -545,13 +569,19 @@ class Records {
 
     Page page(User user, UUID app, String key, int release, String search, String state, int page, int size,
               String sort, boolean descending) {
+        return page(user, app, key, release, new Filter(search, state, false, null, null, null, null, null),
+                page, size, sort, descending);
+    }
+
+    Page page(User user, UUID app, String key, int release, Filter filter, int page, int size,
+              String sort, boolean descending) {
         require(page >= 1 && size >= 1 && size <= 100, "分页须从第 1 页开始，每页最多 100 条");
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
             Definition definition = active(tx, app, release);
             Module module = definition.module(key).project(user, definition);
             var table = tableFor(app, module);
-            var where = filtered(user, app, definition, module, search, state);
+            var where = filtered(user, app, definition, module, filter);
             org.jooq.Field<?> ordering = ID;
             if (sort != null && !sort.isBlank()) {
                 if (sort.equals("revision")) ordering = REV;
@@ -570,6 +600,39 @@ class Records {
                     .orderBy(order).limit(size).offset((page - 1) * size).forShare()
                     .fetch(row -> projected(module, row));
             return new Page(hydrate(tx, app, definition, module, rows, user), total, page, size);
+        });
+    }
+
+    int output(User user, UUID app, String key, int release, Filter filter, OutputRequest request) {
+        require(request != null && request.kind != null && request.rows != null
+                && !request.rows.isEmpty() && request.rows.size() <= 100, "请选择 1 至 100 条输出记录");
+        require(user.equals(request.identity), "当前身份已变化，请重新打开应用");
+        var revisions = new LinkedHashMap<UUID, Integer>();
+        for (var item : request.rows) {
+            require(item != null && item.record != null && revisions.put(item.record, item.revision) == null,
+                    "输出记录无效或重复");
+        }
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            Platform.confirmIdentity(tx, user);
+            var definition = active(tx, app, release);
+            var module = definition.module(key).project(user, definition);
+            var where = filtered(user, app, definition, module, filter);
+            var current = tx.select(ID, REV).from(tableFor(app, module)).where(where.and(ID.in(revisions.keySet())))
+                    .orderBy(ID).forShare().fetchMap(ID, REV);
+            require(current.equals(revisions), "记录或权限已变化，请刷新列表后重新操作");
+            var selection = new ArrayList<String>();
+            if (Boolean.TRUE.equals(filter.assigned)) selection.add("待我审批");
+            if (filter.report != null) selection.add(filter.asOf == null ? "报表下钻" : "时点下钻");
+            if (filter.search != null && !filter.search.isBlank()) selection.add("关键词");
+            if (filter.state != null && !filter.state.isBlank()) selection.add("状态");
+            tx.execute("""
+                    insert into nf_access_audit(actor,department,role_name,event,app_id,release,module_id,resource,selection,record_ids)
+                    values(?,?,?,?,?,?,?,?,?,?)
+                    """, user.id(), user.department(), user.role(), request.kind.name(), app, release, key,
+                    definition.name() + " / " + module.name(), selection.isEmpty() ? "当前记录" : String.join("、", selection),
+                    current.keySet().toArray(UUID[]::new));
+            return current.size();
         });
     }
 
@@ -680,6 +743,34 @@ class Records {
 
     Row execute(User user, UUID app, String key, Command cmd, Map<String, List<Attachments.Upload>> uploads) {
         return platform.db.transactionResult(command(user, app, key, cmd, uploads));
+    }
+
+    private static Map<String, String> resolveReferences(DSLContext tx, User user, UUID app, Definition definition,
+                                                         Module module, Map<String, String> values) {
+        if (values.keySet().stream().noneMatch(key -> key.contains("."))) return values;
+        var resolved = new LinkedHashMap<>(values);
+        for (var key : values.keySet()) {
+            int separator = key.indexOf('.');
+            if (separator < 0) continue;
+            var reference = module.field(key.substring(0, separator));
+            require(reference.type() == Definition.Kind.REFERENCE && !resolved.containsKey(reference.id()),
+                    reference.label() + "：请只指定一种关联方式");
+            var target = definition.module(reference.target()).project(user, definition);
+            var match = target.field(key.substring(separator + 1));
+            require(match.type() == Definition.Kind.TEXT, "关联匹配仅支持单行文本");
+            var text = resolved.remove(key);
+            if (text == null || text.isBlank()) {
+                resolved.put(reference.id(), null);
+                continue;
+            }
+            var matches = tx.select(ID).from(tableFor(app, target)).where(scope(user, target))
+                    .and(field(name("f_" + match.id()), String.class).eq((String) match.parse(text)))
+                    .orderBy(ID).limit(2).forShare().fetch(ID);
+            require(!matches.isEmpty(), reference.label() + "：未找到完全匹配的可见记录");
+            require(matches.size() == 1, reference.label() + "：匹配到多条记录，请改用唯一编号或记录 UUID");
+            resolved.put(reference.id(), matches.getFirst().toString());
+        }
+        return resolved;
     }
 
     private TransactionalCallable<Row> command(User user, UUID app, String key, Command cmd,
@@ -812,8 +903,11 @@ class Records {
                 }
             }
             if (writing) {
-                LedgerBook.checkOpening(tx, app, definition, module, id, cmd.values, before);
-                for (String field : cmd.values.keySet()) {
+                // Resolve only after checking the original request so a retry cannot bind to a renamed record.
+                var inputs = cmd.operation == Operation.CREATE
+                        ? resolveReferences(tx, user, app, definition, projected, cmd.values) : cmd.values;
+                LedgerBook.checkOpening(tx, app, definition, module, id, inputs, before);
+                for (String field : inputs.keySet()) {
                     var f = projected.field(field);
                     require(f.snapshot() == null, "不能直接修改动作快照");
                     require(f.type() != Definition.Kind.STATE, "受控状态只能通过动作修改");
@@ -831,8 +925,8 @@ class Records {
                     }
                     if (f.type() == DETAIL || f.type() == FILE || f.type() == Definition.Kind.STATE
                             || f.formula() != null || f.dateSpan() != null || f.decision() != null || f.snapshot() != null) continue;
-                    if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
-                    Object value = f.parse(cmd.values.get(f.id()));
+                    if (cmd.operation == Operation.UPDATE && !inputs.containsKey(f.id())) continue;
+                    Object value = f.parse(inputs.get(f.id()));
                     if (value instanceof UUID target) {
                         var linked = definition.module(f.target());
                         require(tx.fetchExists(tableFor(app, linked), scope(user, linked).and(ID.eq(target))),

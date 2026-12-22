@@ -302,9 +302,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
     public record Side(String reference, String total, String match) {}
-    public record Allocation(Side demand, Side supply, String quantity, String unit, Boolean fulfillment) {
+    public record Allocation(Side demand, Side supply, String quantity, String unit, Boolean fulfillment, String creditLimit) {
         public Allocation {
             if (fulfillment == null) fulfillment = false;
+        }
+        public Allocation(Side demand, Side supply, String quantity, String unit, Boolean fulfillment) {
+            this(demand, supply, quantity, unit, fulfillment, null);
         }
         public Allocation(Side demand, Side supply, String quantity, String unit) {
             this(demand, supply, quantity, unit, false);
@@ -591,8 +594,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         && total.type == Kind.NUMBER && total.visibleRole.isEmpty();
                 require(target.scope == Scope.ALL && readRole.equals(target.readRole) && target.ledger == null
                                 && target.claim == null && target.allocation == null
-                                && (target.actions.isEmpty() || frozen && target.actions.stream().noneMatch(a -> a.approval != null)),
-                        "分配双方须同查看岗位、全部可见且无领取；仅需求方使用动作快照时可有普通动作");
+                                && (target.actions.isEmpty() || frozen),
+                        "分配双方须同查看岗位、全部可见且无领取；仅需求方使用动作快照时可有动作");
+                if (frozen) target.validateSnapshotApproval(total.snapshot);
                 require(frozen || total.required && total.visibleRole.isEmpty()
                                 && (total.type == Kind.NUMBER || total.type == Kind.DETAIL && total.total != null),
                         "分配总量须为公开的必填数字、明细合计或需求方的数字快照");
@@ -609,6 +613,32 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 require(match == null || key.type == match.type && java.util.Objects.equals(key.target, match.target),
                         "双方匹配字段须同类型，关联须指向同一模块");
                 match = key;
+            }
+            if (allocation.creditLimit != null) {
+                var demand = app.module(field(allocation.demand.reference).target);
+                require(match != null && match.type == Kind.REFERENCE && demand.field(allocation.demand.total).snapshot != null,
+                        "共享额度需要需求方数字快照和双方指向同一台账的匹配关联");
+                var account = app.module(match.target);
+                require(endpoints.add(account.id) && account.ledger == null && account.claim == null
+                                && account.allocation == null && account.actions.isEmpty()
+                                && account.binding(allocation.creditLimit).type == Kind.NUMBER,
+                        "额度台账须独立、无动作且额度须为公开的必填数字");
+            }
+        }
+
+        private void validateSnapshotApproval(Snapshot snapshot) {
+            var submissions = actions.stream().filter(a -> a.approval != null).toList();
+            if (submissions.isEmpty()) return;
+            var flow = submissions.getFirst().approval;
+            require(submissions.size() == 1 && flow.steps.stream().anyMatch(step -> step.when == null),
+                    name + "：快照核销须使用一条送审路线并保留必经节点");
+            for (var action : actions) {
+                if (action.approval != null) continue;
+                boolean capture = action.name.equals(snapshot.action);
+                require(action.from.equals(flow.approved) && (capture
+                                ? !action.to.equals(states.getFirst()) && !action.to.equals(flow.approved)
+                                : action.to.equals(states.getFirst())),
+                        name + "：普通动作只能从审批通过状态锁定应收或退回初始状态改单");
             }
         }
 
@@ -847,6 +877,24 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     void checkUpgrade(Definition old, Conversion.Target conversion) {
+        for (var voucher : modules) {
+            if (voucher.allocation == null) continue;
+            var demand = voucher.allocation.demand;
+            var target = module(voucher.field(demand.reference).target);
+            if (target.field(demand.total).snapshot == null) continue;
+            if (voucher.allocation.creditLimit != null && old.modules.stream().noneMatch(m -> m.id.equals(voucher.id))) {
+                String account = target.field(demand.match).target;
+                require(old.modules.stream().noneMatch(m -> m.id.equals(target.id) || m.id.equals(account)),
+                        "共享额度须使用新建的额度和需求台账，存量余额需要单独迁移");
+            }
+            var before = old.modules.stream().filter(m -> m.id.equals(target.id)).findFirst().orElse(null);
+            if (before == null) continue;
+            var approved = target.actions.stream().filter(a -> a.approval != null).map(a -> a.approval.approved).toList();
+            var previous = before.actions.stream().filter(a -> a.approval != null).map(a -> a.approval.approved).toList();
+            require(approved.equals(previous) && (approved.isEmpty()
+                            || old.modules.stream().anyMatch(m -> m.id.equals(voucher.id))),
+                    target.name + "：已有台账不能直接改变快照核销的审批绑定");
+        }
         for (Module before : old.modules) {
             Module next = module(before.id);
             require(java.util.Objects.equals(before.pattern, next.pattern),

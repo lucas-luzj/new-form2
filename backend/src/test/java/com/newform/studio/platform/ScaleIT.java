@@ -29,8 +29,7 @@ class ScaleIT {
         var schema = "scale_" + UUID.randomUUID().toString().replace("-", "");
         try (var db = DriverManager.getConnection(url, user, password); var sql = db.createStatement()) {
             sql.execute("create schema " + schema);
-            try {
-                var store = new Platform(url + "?currentSchema=" + schema, user, password, new JsonMapper());
+            try (var store = new Platform(url + "?currentSchema=" + schema, user, password, new JsonMapper())) {
                 var runtime = new Records(store);
                 var admin = Rehearsals.insert(store.db, new Rehearsals.Member("管理", "总部", "管理员"), true);
                 var name = new Field("name", "名称", Kind.TEXT, true, List.of(), null);

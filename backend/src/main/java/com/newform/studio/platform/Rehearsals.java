@@ -16,6 +16,7 @@ import static org.jooq.impl.DSL.name;
 import static org.springframework.http.HttpStatus.NOT_FOUND;
 
 final class Rehearsals {
+    static final String ADMIN_LOGIN = "彩排管理员";
     record Session(UUID id, User actor, List<User> members, Platform.App app, int messages, OffsetDateTime clock, int recycled) {}
     record Member(String login, String department, String role) {}
     record Advance(OffsetDateTime from, int hours) {}
@@ -68,7 +69,7 @@ final class Rehearsals {
                 }
             });
             tx.execute("insert into sim_clock(moment,hours) values(coalesce(?::timestamptz,current_timestamp),0)", start);
-            var actor = insert(tx, new Member("彩排管理员", "模拟部门", "管理员"), true);
+            var actor = insert(tx, new Member(ADMIN_LOGIN, "模拟部门", "管理员"), true);
             isolated.save(actor, new Platform.Save(null, 0, definition), true);
             return snapshot(isolated, id, actor);
         });
