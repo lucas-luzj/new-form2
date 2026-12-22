@@ -1074,7 +1074,7 @@ class PlatformTest {
                 create(Map.of("budget", timeoutBudget.id().toString(), "cost", "3000", "date", "2026-12-28")));
         var waiting = runtime.execute(worker, timeoutId, "bill", act(timeoutRequest, "提交", null));
         assertThat(store.db.fetchSingle("""
-                select expires_at is null from nf_task where process_id=(
+                select count(*)>0 and bool_and(expires_at is null) from nf_task where process_id=(
                   select id from nf_approval where app_id=? and record_id=?) and step=2
                 """, timeoutId, timeoutRequest.id()).get(0, boolean.class)).isTrue();
         var timeoutReceiver = store.account(new Account("审核接手", UUID.randomUUID().toString(),
@@ -1101,10 +1101,10 @@ class PlatformTest {
         var nextStep = runtime.execute(timeoutReceiver, timeoutId, "bill", decide(handed, 1, Operation.APPROVE));
         assertThat(nextStep.pending().step()).isEqualTo(2);
         assertThat(store.db.fetchSingle("""
-                select expires_at>current_timestamp from nf_task where process_id=(
+                select count(*)>0 and bool_and(expires_at>current_timestamp) from nf_task where process_id=(
                   select id from nf_approval where app_id=? and record_id=?) and step=2
                 """, timeoutId, timeoutRequest.id()).get(0, boolean.class)).isTrue();
-        var finished = runtime.execute(cashier, timeoutId, "bill", decide(nextStep, 2, Operation.APPROVE));
+        var finished = runtime.execute(cashier, timeoutId, "bill", decide(nextStep, 1, Operation.APPROVE));
         assertThat(finished.position().balances()).isEqualTo(Map.of("可用", "2000", "冻结", "0", "已用", "3000"));
         var small = runtime.execute(worker, partialId, "bill", create(Map.of("budget", source.id().toString(),
                 "cost", "100", "date", "2026-12-28")));

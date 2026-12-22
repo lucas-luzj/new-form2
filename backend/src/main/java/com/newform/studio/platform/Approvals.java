@@ -97,7 +97,7 @@ final class Approvals {
             int stepNumber = ++number;
             int count = tx.execute("""
                     insert into nf_task(process_id,step,assignee,role_name,unanimous,timeout_hours)
-                    select distinct ?,?,id,role_name,?,?
+                    select distinct ?,?,id,role_name,?,?::integer
                     from nf_identity
                     where role_name=? and id<>? and (? or department=?)
                     """, process, stepNumber, step.all(), step.timeoutHours(),
