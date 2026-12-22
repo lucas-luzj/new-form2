@@ -167,9 +167,8 @@ rg -n 'verifyAssignments|void race|static void apply' .\backend\src -g '*.java'
 ```powershell
 # 涉及数据库时在同一个 PowerShell 会话准备隔离测试
 $ErrorActionPreference = 'Stop'
-. .\tools\local-postgres.ps1
-if ($env:NEWFORM_DB_URL -ne 'jdbc:postgresql://127.0.0.1:55438/postgres') { throw '请使用独立开发库' }
-$env:NEWFORM_TEST_URL = $env:NEWFORM_DB_URL
+. .\tools\datasource.ps1
+if ($env:SPRING_DATASOURCE_URL -ne 'jdbc:postgresql://127.0.0.1:5432/newform') { throw '请使用指定开发库' }
 # 现有 PostgreSQL 集成入口；若新建了独立测试，改成对应选择器
 mvn -B -ntp -f .\backend\pom.xml '-Dtest=PlatformTest#fourthAppRunsWithRealTablesVersioningAndPermissions' test
 if ($LASTEXITCODE) { throw '集成测试失败' }
@@ -195,7 +194,7 @@ npm --prefix frontend run build &&
   git diff --check
 ```
 
-- 纯规则先跑相应 JUnit；涉及浏览器、权限或发布时补真实交互。检查 `Tests run`、`Skipped` 和失败堆栈，未设置 `NEWFORM_TEST_URL` 时数据库测试会跳过。失败只保留首个根因和必要上下文；修完重跑相关命令。不要每次改字都重跑全量。
+- 纯规则先跑相应 JUnit；涉及浏览器、权限或发布时补真实交互。检查 `Tests run`、`Skipped` 和失败堆栈，未设置 `SPRING_DATASOURCE_URL` 时数据库测试会跳过。失败只保留首个根因和必要上下文；修完重跑相关命令。不要每次改字都重跑全量。
 - `tools/test-workspace.ps1` 用 18081 和临时 schema，结束清理；不要指向已有服务或用户库。`start.ps1` 默认 8080，不保证空库。会话预览端口不是依赖。不要清空 `.newform`；备份恢复用 `tools/local-backup.ps1`，恢复到新库，不覆盖原库。
 - 当前 AI 可选，默认 `deepseek-flash`。只用本地模拟做回归。独立真实评测须获授权、限定费用、使用虚构材料；密钥通过本机“模型设置”或环境变量注入，不从历史记录提取。不要把运行平台用的模型和编写代码的模型混为一谈。
 - 结束前检查 `git diff --stat`、`git diff --check` 和新增文件；按用户授权提交。不要提交 `.newform`、构建产物、凭据或原始模型日志。回复只报「完成的行为 / 验收证据 / 未解决及下一任务」，不要复述本文件。

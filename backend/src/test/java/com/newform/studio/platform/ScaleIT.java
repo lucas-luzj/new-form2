@@ -22,14 +22,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ScaleIT {
     @Test
     void concurrentListDetailAndAction() throws Exception {
-        var url = System.getenv("NEWFORM_TEST_URL");
-        assertThat(url).isEqualTo("jdbc:postgresql://127.0.0.1:55438/postgres");
-        var user = System.getenv("NEWFORM_DB_USER");
-        var password = System.getenv("NEWFORM_DB_PASSWORD");
+        var url = TestDatabase.url();
+        assertThat(url).isEqualTo("jdbc:postgresql://127.0.0.1:5432/newform");
+        var user = TestDatabase.user();
+        var password = TestDatabase.password();
         var schema = "scale_" + UUID.randomUUID().toString().replace("-", "");
         try (var db = DriverManager.getConnection(url, user, password); var sql = db.createStatement()) {
             sql.execute("create schema " + schema);
-            try (var store = new Platform(url + "?currentSchema=" + schema, user, password, new JsonMapper())) {
+            var store = TestDatabase.open(url + "?currentSchema=" + schema);
+            try {
                 var runtime = new Records(store);
                 var admin = Rehearsals.insert(store.db, new Rehearsals.Member("管理", "总部", "管理员"), true);
                 var name = new Field("name", "名称", Kind.TEXT, true, List.of(), null);

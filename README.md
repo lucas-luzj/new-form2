@@ -8,15 +8,26 @@
 
 ## 在 Windows 启动
 
-需要 PowerShell 7、JDK 25、Maven 3.9+、Node.js 22.12+、npm 和 PostgreSQL 16+（包含 `initdb`、`pg_ctl` 和命令行工具）。安装在非默认目录时将 `NEWFORM_PG_BIN` 指向 PostgreSQL 的 `bin` 目录。在仓库根目录执行：
+需要 PowerShell 7、JDK 25、Maven 3.9+、Node.js 22.12+、npm 和 PostgreSQL 16+（包含 `psql`、`pg_dump`、`pg_restore` 等命令行工具）。安装在非默认目录时将 `NEWFORM_PG_BIN` 指向 PostgreSQL 的 `bin` 目录。在仓库根目录执行：
 
 ```powershell
 pwsh -NoProfile -File .\start.ps1
 ```
 
-脚本准备私有开发数据库、构建前端、运行后端测试并启动服务。打开 <http://127.0.0.1:8080>，先点 **创建管理员** 自设账号和密码。没有预设密码。按 Ctrl+C 停止 Web 服务；数据库独立运行。
+脚本构建前端、打包并启动服务。打开 <http://127.0.0.1:8080>，先点 **创建管理员** 自设账号和密码。没有预设密码。按 Ctrl+C 停止 Web 服务；数据库独立运行。
 
-默认数据库监听 `127.0.0.1:55438`，数据和当前 Windows 用户加密保护的开发口令在 `.newform`，不会提交到 Git。**移除工作树前请备份到工作树以外的安全位置**。指定外部开发库时，启动前设置 `NEWFORM_DB_URL`（PostgreSQL JDBC 地址）、`NEWFORM_DB_USER`、`NEWFORM_DB_PASSWORD`，使用专门的空库和有建表权限的账号。启动会执行 Flyway 迁移，不要指向其他系统的数据库。
+数据库使用标准 Spring Boot 配置，定义在 `backend/src/main/resources/application.properties`：
+
+```properties
+spring.datasource.url=jdbc:postgresql://127.0.0.1:5432/newform
+spring.datasource.username=newform
+spring.datasource.password=<本地开发口令>
+spring.datasource.hikari.minimum-idle=1
+spring.datasource.hikari.maximum-pool-size=10
+spring.datasource.hikari.data-source-properties.prepareThreshold=0
+```
+
+启动时由 Spring Boot 自动配置 Hikari 数据源并运行 Flyway 迁移（V1～V27）。目标必须是专门的空库和具备建表/建 schema 权限的账号：发布应用时会动态创建真实业务表，彩排会创建 `sim_` schema。不要指向其他系统的数据库。也可通过 Spring Boot 标准方式覆盖，例如 `-Dspring.datasource.url=...`、`--spring.datasource.password=...` 或环境变量 `SPRING_DATASOURCE_URL` / `SPRING_DATASOURCE_USERNAME` / `SPRING_DATASOURCE_PASSWORD`。
 
 ## 从空白搭建一个应用
 
@@ -131,15 +142,14 @@ try { .\start.ps1 } finally { Remove-Item Env:DEEPSEEK_API_KEY }
 ## 开发与验收
 
 ```powershell
-# 同一个 PowerShell 会话内，准备私有开发库环境
-. .\tools\local-postgres.ps1
-$env:NEWFORM_TEST_URL = $env:NEWFORM_DB_URL
+# 同一个 PowerShell 会话内，用 Spring Boot 环境变量启用真实数据库集成测试
+. .\tools\datasource.ps1
 npm --prefix frontend run build
 mvn -B -ntp -f .\backend\pom.xml clean package
 pwsh -NoProfile -File .\tools\test-workspace.ps1
 ```
 
-首次分开构建需先执行 `npm --prefix frontend ci`，确认 `JAVA_HOME` 指向有效的 JDK。未设置 `NEWFORM_TEST_URL` 时跳过真实数据库集成场景。浏览器验收依赖本机 Edge 和刚打包的 JAR，使用端口 18081，在独立临时 schema 中运行并清理。分开开发用 `mvn -f .\backend\pom.xml spring-boot:run` 和 `npm --prefix frontend run dev`，访问 <http://127.0.0.1:5173>。
+首次分开构建需先执行 `npm --prefix frontend ci`，确认 `JAVA_HOME` 指向有效的 JDK。未设置 `SPRING_DATASOURCE_URL` 时跳过真实数据库集成场景。浏览器验收依赖本机 Edge 和刚打包的 JAR，使用端口 18081，在独立临时 schema 中运行并清理。分开开发用 `mvn -f .\backend\pom.xml spring-boot:run` 和 `npm --prefix frontend run dev`，访问 <http://127.0.0.1:5173>。
 
 服务启动后 `node .\tools\evaluate.mjs` 只验证旧借还实验的离线定义；加 `--live` 会向配置的模型发送虚构评测材料并可能产生费用，不属于整个平台验收。
 
@@ -147,10 +157,10 @@ pwsh -NoProfile -File .\tools\test-workspace.ps1
 
 ## 本地备份和恢复演练
 
-仅针对默认私有开发库。`pwsh -NoProfile -File .\tools\local-backup.ps1` 将 `public` 下的定义、账号、数据、历史及迁移表写到 `.newform\backups`，不保留临时彩排、助手确认卡和待发布审阅。备份本身没有加密，请限制访问并另存安全副本。仅恢复自己生成且可信的文件：
+仅针对 `application.properties` 配置的本机开发库。`pwsh -NoProfile -File .\tools\local-backup.ps1` 将 `public` 下的定义、账号、数据、历史及迁移表写到 `.newform\backups`，不保留临时彩排、助手确认卡和待发布审阅。备份本身没有加密，请限制访问并另存安全副本。仅恢复自己生成且可信的文件：
 
 ```powershell
 pwsh -NoProfile -File .\tools\local-backup.ps1 -Restore <上一步生成的文件名，不含目录>
 ```
 
-恢复会新建独立数据库并显示记录计数和 JDBC 地址，不覆盖原库，也不自动切换应用。升级前停止写入，记下备份时间、激活版本、待审单与余额。先在副本核对这些项目、附件、访问审计及应用包草稿，再用虚构单据演练办理。失败时保留原库和错误日志，不切换到未核对的副本，不使用 `.partial` 文件。记录备份截止时间、恢复起止时间及对账结果；本地快照没有连续归档，不能保证生产恢复目标。停止私有实例可在载入 `. .\tools\local-postgres.ps1` 后执行 `& "$bin\pg_ctl.exe" -D $data -w stop`。
+恢复会新建独立数据库并显示记录计数和 JDBC 地址，不覆盖原库，也不自动切换应用。升级前停止写入，记下备份时间、激活版本、待审单与余额。先在副本核对这些项目、附件、访问审计及应用包草稿，再用虚构单据演练办理。失败时保留原库和错误日志，不切换到未核对的副本，不使用 `.partial` 文件。记录备份截止时间、恢复起止时间及对账结果；本地快照没有连续归档，不能保证生产恢复目标。

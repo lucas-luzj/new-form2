@@ -1,16 +1,13 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot)
 try {
-    . .\tools\local-postgres.ps1
-    if ($env:NEWFORM_DB_URL -ne 'jdbc:postgresql://127.0.0.1:55438/postgres') {
-        throw 'Browser verification requires the local development database.'
-    }
-    $env:PGPASSWORD = $env:NEWFORM_DB_PASSWORD
+    . .\tools\datasource.ps1
+    $env:PGPASSWORD = $env:SPRING_DATASOURCE_PASSWORD
     $schema = 'verify_' + [guid]::NewGuid().ToString('N')
-    $pgArgs = @('-h','127.0.0.1','-p','55438','-d','postgres','-U','newform','-X','-w','-q')
+    $pgArgs = @('-h',$dbHost,'-p',$dbPort,'-d',$dbName,'-U',$env:SPRING_DATASOURCE_USERNAME,'-X','-w','-q')
     & "$bin\psql.exe" @pgArgs -c "create schema $schema"
     if ($LASTEXITCODE) { throw 'Could not create the test schema.' }
-    $env:NEWFORM_DB_URL += "?currentSchema=$schema"
+    $env:SPRING_DATASOURCE_URL += "?currentSchema=$schema"
     $env:NEWFORM_E2E = 'isolated'
     $service = $null
     try {
@@ -21,7 +18,8 @@ try {
         }
         $service = Start-Process -FilePath "$jdk\bin\java.exe" -PassThru -NoNewWindow `
             -ArgumentList '-jar','backend\target\studio-0.1.0-SNAPSHOT.jar','--server.port=18081',`
-                '--studio.model.url=','--studio.model.name=','--studio.model.key=','--DEEPSEEK_API_KEY=','--DEEPSEEK_MODEL=' `
+                "--spring.datasource.url=$env:SPRING_DATASOURCE_URL",`
+                '--DEEPSEEK_API_KEY=','--DEEPSEEK_MODEL=' `
             -RedirectStandardOutput '.newform\e2e.log'
         for ($n=0; $n -lt 60; $n++) {
             Start-Sleep -Milliseconds 500
@@ -49,7 +47,7 @@ try {
             foreach ($space in $spaces) {
                 if ($space -notmatch '^sim_[0-9a-f]{32}$') { throw 'Invalid test rehearsal schema.' }
                 & "$bin\psql.exe" @pgArgs -c "drop schema if exists $space cascade"
-                if ($LASTEXITCODE) { throw 'Could not clean up a test rehearsal.' }
+                if ($LASTEXITCODE) { throw 'Could not clean up test rehearsal.' }
             }
         }
         & "$bin\psql.exe" @pgArgs -c "drop schema $schema cascade"

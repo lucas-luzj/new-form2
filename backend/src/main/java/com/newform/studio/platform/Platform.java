@@ -1,16 +1,14 @@
 package com.newform.studio.platform;
 
 import com.newform.studio.platform.Definition.Module;
-import com.zaxxer.hikari.HikariDataSource;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
-import org.postgresql.ds.PGSimpleDataSource;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.json.JsonMapper;
 
+import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -21,7 +19,7 @@ import java.util.UUID;
 import static com.newform.studio.platform.Definition.require;
 import static org.springframework.http.HttpStatus.*;
 
-class Platform implements AutoCloseable {
+class Platform {
     record User(UUID id, String login, String department, String role, boolean admin) {
         boolean allows(String granted) {
             return admin || "*".equals(granted) || role.equals(granted);
@@ -51,34 +49,16 @@ class Platform implements AutoCloseable {
 
     final DSLContext db;
     final JsonMapper mapper;
-    private final HikariDataSource pool;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder(12);
 
     Platform(DSLContext scoped, JsonMapper mapper) {
         this.db = scoped;
         this.mapper = mapper;
-        this.pool = null;
     }
 
-    Platform(String url, String user, String password, JsonMapper mapper) {
-        var source = new PGSimpleDataSource();
-        source.setURL(url);
-        source.setUser(user);
-        source.setPassword(password);
-        Flyway.configure().dataSource(source).load().migrate();
-        // A release can change the result type of a previously executed query on the same connection.
-        source.setPrepareThreshold(0);
-        this.pool = new HikariDataSource();
-        pool.setDataSource(source);
-        pool.setMinimumIdle(1);
-        pool.setMaximumPoolSize(10);
-        this.db = DSL.using(pool, SQLDialect.POSTGRES);
+    Platform(DataSource dataSource, JsonMapper mapper) {
+        this.db = DSL.using(dataSource, SQLDialect.POSTGRES);
         this.mapper = mapper;
-    }
-
-    @Override
-    public void close() {
-        if (pool != null) pool.close();
     }
 
     boolean empty() {

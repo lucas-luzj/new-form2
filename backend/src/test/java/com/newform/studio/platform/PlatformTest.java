@@ -198,20 +198,21 @@ class PlatformTest {
     }
 
     @Test
-    @EnabledIfEnvironmentVariable(named = "NEWFORM_TEST_URL", matches = "jdbc:postgresql:.*")
+    @EnabledIfEnvironmentVariable(named = "SPRING_DATASOURCE_URL", matches = "jdbc:postgresql:.*")
     void fourthAppRunsWithRealTablesVersioningAndPermissions() throws Exception {
-        String url = System.getenv("NEWFORM_TEST_URL");
-        String user = System.getenv("NEWFORM_DB_USER");
-        String password = System.getenv("NEWFORM_DB_PASSWORD");
+        String url = TestDatabase.url();
+        String user = TestDatabase.user();
+        String password = TestDatabase.password();
         String schema = "test_" + UUID.randomUUID().toString().replace("-", "");
         try (var db = DriverManager.getConnection(url, user, password); var sql = db.createStatement()) {
             sql.execute("create schema " + schema);
             String scoped = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
-            try (var store = new Platform(scoped, user, password, new JsonMapper())) {
+            var store = TestDatabase.open(scoped);
+            try {
                 var runtime = new Records(store);
                 String pass = UUID.randomUUID().toString();
                 var admin = store.account(new Account("管理员", pass, "总部", "平台"), true);
-                verifyDraftQuestions(scoped, user, password, admin);
+                verifyDraftQuestions(scoped, admin);
                 var worker = store.account(new Account("员工", pass, "一部", "维修员"), false);
                 var other = store.account(new Account("乙", pass, "二部", "普通"), false);
                 assertThat(store.login("员工", pass)).isEqualTo(worker);
@@ -273,9 +274,8 @@ class PlatformTest {
                         .isInstanceOf(IllegalArgumentException.class);
                 store.save(admin, new Save(id, 2, repair("新名称", Kind.TEXT)), true);
                 assertThatThrownBy(() -> runtime.list(worker, id, "job", 1)).isInstanceOf(ResponseStatusException.class);
-                try (var reopened = new Platform(scoped, user, password, new JsonMapper())) {
-                    assertThat(new Records(reopened).list(worker, id, "equipment", 2)).containsExactly(item);
-                }
+                var reopened = TestDatabase.open(scoped);
+                assertThat(new Records(reopened).list(worker, id, "equipment", 2)).containsExactly(item);
                 var secondApp = store.save(admin, draft, true).id();
                 assertThat(runtime.list(worker, secondApp, "equipment", 1)).isEmpty();
                 assertThatThrownBy(() -> runtime.execute(worker, secondApp, "job", create(inputs)))
@@ -360,7 +360,7 @@ class PlatformTest {
                 .extracting(AccessAudit.Event::event).containsExactly("SIGNOFF", "REQUEST", "REVIEW");
     }
 
-    private void verifyDraftQuestions(String url, String user, String password, Platform.User admin) {
+    private void verifyDraftQuestions(String url, Platform.User admin) {
         var source = "延期超过 3 天要主管批。";
         var model = mock(ModelDrafts.class);
         var mapper = new JsonMapper();
@@ -372,27 +372,23 @@ class PlatformTest {
         when(model.propose(anyString(), eq(source))).thenReturn(draft);
         var session = new MockHttpSession();
         session.setAttribute("user", admin.id());
-        var controller = new WorkspaceController(url, user, password, mapper, model);
-        try {
-            var prompt = new WorkspaceController.Prompt(source);
-            var result = controller.propose(session, prompt);
-            assertThat(result.source()).isEqualTo(source);
-            assertThat(result.decisions()).containsExactly(new Decision("按自然日还是工作日？是否包含申请当天？",
-                    "", null, "延期超过 3 天"));
-            assertThatThrownBy(result::requireResolved).hasMessageContaining("E050");
-            draft.putArray("decisions").addObject().put("question", "按什么日历？").put("answer", "工作日");
-            assertThatThrownBy(() -> controller.propose(session, prompt)).isInstanceOf(ResponseStatusException.class);
-            var calls = controller.accessAudit(session, new AccessAudit.Query(null, admin.login(), null, null, null, null));
-            assertThat(calls).hasSize(4).allSatisfy(event -> {
-                assertThat(event.event()).isEqualTo("MODEL");
-                assertThat(event.detail()).doesNotContain(source, "工作日");
-            });
-            assertThat(calls.getFirst().detail()).contains("失败", "502");
-            assertThat(calls.get(2).detail()).contains("尚未人工确认");
-            assertThat(calls.getFirst().trace()).isEqualTo(calls.get(1).trace()).isNotEqualTo(calls.get(2).trace());
-        } finally {
-            controller.closePool();
-        }
+        var controller = new WorkspaceController(TestDatabase.dataSource(url), mapper, model);
+        var prompt = new WorkspaceController.Prompt(source);
+        var result = controller.propose(session, prompt);
+        assertThat(result.source()).isEqualTo(source);
+        assertThat(result.decisions()).containsExactly(new Decision("按自然日还是工作日？是否包含申请当天？",
+                "", null, "延期超过 3 天"));
+        assertThatThrownBy(result::requireResolved).hasMessageContaining("E050");
+        draft.putArray("decisions").addObject().put("question", "按什么日历？").put("answer", "工作日");
+        assertThatThrownBy(() -> controller.propose(session, prompt)).isInstanceOf(ResponseStatusException.class);
+        var calls = controller.accessAudit(session, new AccessAudit.Query(null, admin.login(), null, null, null, null));
+        assertThat(calls).hasSize(4).allSatisfy(event -> {
+            assertThat(event.event()).isEqualTo("MODEL");
+            assertThat(event.detail()).doesNotContain(source, "工作日");
+        });
+        assertThat(calls.getFirst().detail()).contains("失败", "502");
+        assertThat(calls.get(2).detail()).contains("尚未人工确认");
+        assertThat(calls.getFirst().trace()).isEqualTo(calls.get(1).trace()).isNotEqualTo(calls.get(2).trace());
     }
 
     private void verifyVisitNotes(Platform store, Platform.User admin) {

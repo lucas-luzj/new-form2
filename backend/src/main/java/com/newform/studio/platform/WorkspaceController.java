@@ -3,10 +3,8 @@ package com.newform.studio.platform;
 import com.newform.studio.ModelDrafts;
 import com.newform.studio.platform.Platform.Account;
 import com.newform.studio.platform.Platform.User;
-import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.MediaType;
@@ -22,6 +20,7 @@ import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
+import javax.sql.DataSource;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -54,20 +53,14 @@ class WorkspaceController {
     private final ReleaseReview reviews;
     private final ModelDrafts model;
 
-    WorkspaceController(@Value("${NEWFORM_DB_URL}") String url, @Value("${NEWFORM_DB_USER}") String user,
-                        @Value("${NEWFORM_DB_PASSWORD}") String password, JsonMapper mapper, ModelDrafts model) {
-        this.platform = new Platform(url, user, password, mapper);
+    WorkspaceController(DataSource dataSource, JsonMapper mapper, ModelDrafts model) {
+        this.platform = new Platform(dataSource, mapper);
         this.records = new Records(platform);
         this.rehearsals = new Rehearsals(platform);
         this.scenarios = new Scenarios(platform, rehearsals);
         this.packages = new AppPackages(platform, scenarios);
         this.reviews = new ReleaseReview(platform, scenarios);
         this.model = model;
-    }
-
-    @PreDestroy
-    void closePool() {
-        platform.close();
     }
 
     private User current(HttpSession session) {
