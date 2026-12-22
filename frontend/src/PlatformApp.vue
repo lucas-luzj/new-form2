@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Box, Check, Collection, Connection, EditPen, Grid, MagicStick, Plus, Right, SwitchButton, Tickets, Upload, User as UserIcon, VideoPlay } from '@element-plus/icons-vue'
-import BorrowLab from './App.vue'
 import Designer from './Designer.vue'
 import Runtime from './Runtime.vue'
 import Notifications from './Notifications.vue'
@@ -13,7 +12,6 @@ import { templates } from './templates'
 
 interface Delegation { principal: string; delegate: string; role: string; expires: string }
 
-const lab = location.pathname === '/borrow-lab.html' || location.search === '?lab=borrow'
 const session = ref<{ setup: boolean; user: User | null }>()
 const user = computed(() => session.value?.user)
 const busy = ref(false)
@@ -100,7 +98,7 @@ async function changeDelegation(remove = false, value?: Delegation) {
   })
 }
 onMounted(() => {
-  if (!lab) perform(async () => {
+  perform(async () => {
     session.value = await api('session')
     await reload()
   })
@@ -186,8 +184,7 @@ function home() {
 </script>
 
 <template>
-  <BorrowLab v-if="lab" />
-  <div v-else class="platform">
+  <div class="platform">
     <header><div class="wrap bar">
       <div class="brand"><span class="logo"><i></i><i></i><i></i></span>NewForm</div>
       <span class="breadcrumb">零代码应用平台</span>
@@ -266,7 +263,6 @@ function home() {
               </button>
             </div>
           </section>
-          <footer><a href="?lab=borrow">旧版借还规则实验室</a></footer>
         </template>
       </template>
     </main>

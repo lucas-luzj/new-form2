@@ -129,13 +129,8 @@ try { .\start.ps1 } finally { Remove-Item Env:DEEPSEEK_API_KEY }
 
 | 后端环境变量 | 用途 |
 | --- | --- |
-| `DEEPSEEK_API_KEY` | 平台专用密钥，仅用于 `https://api.deepseek.com/chat/completions`；不提供给旧版借还实验室 |
+| `DEEPSEEK_API_KEY` | 平台专用密钥，仅用于 `https://api.deepseek.com/chat/completions` |
 | `DEEPSEEK_MODEL` | 可选，默认 `deepseek-flash` |
-| `STUDIO_MODEL_URL` | 完整接口地址，例如 `http://127.0.0.1:11434/v1/chat/completions`；非本机必须 HTTPS |
-| `STUDIO_MODEL_NAME` | 服务提供的模型名 |
-| `STUDIO_MODEL_KEY` | 可选的 Bearer 凭据 |
-
-设置 `STUDIO_MODEL_URL` 时启动配置优先使用整组 `STUDIO_MODEL_*`，不会向自定义地址发送 `DEEPSEEK_API_KEY`。旧版[借还参数实验室](http://127.0.0.1:8080/?lab=borrow)仍使用 `STUDIO_MODEL_*`，旧实验接口不具备生产鉴权。仅给平台配置 DeepSeek 时请使用专用变量或“模型设置”。
 
 模型仅能起草受限定义，不能代答问题、授权或发布。请人工核对规则和未决事项。未配置模型时仍可直接设计，不会以示例冒充模型结果。连接成功不代表真实业务生成质量已经验证。
 
@@ -150,8 +145,6 @@ pwsh -NoProfile -File .\tools\test-workspace.ps1
 ```
 
 首次分开构建需先执行 `npm --prefix frontend ci`，确认 `JAVA_HOME` 指向有效的 JDK。未设置 `SPRING_DATASOURCE_URL` 时跳过真实数据库集成场景。浏览器验收依赖本机 Edge 和刚打包的 JAR，使用端口 18081，在独立临时 schema 中运行并清理。分开开发用 `mvn -f .\backend\pom.xml spring-boot:run` 和 `npm --prefix frontend run dev`，访问 <http://127.0.0.1:5173>。
-
-服务启动后 `node .\tools\evaluate.mjs` 只验证旧借还实验的离线定义；加 `--live` 会向配置的模型发送虚构评测材料并可能产生费用，不属于整个平台验收。
 
 [平台搭建评测候选集](tools/platform-evaluation.tsv)列出 20 条虚构任务，不会自动调用模型。独立评审人先复核并固定预期，获得模型和费用授权后，只将“虚构需求”列逐条送入指定入口。记录模型、提示版本、首次结构和语义判定、漏问、误问、未经确认的默认值及修复轮数。区分模型原始提问和平台补问；连接失败或格式错误不能算作正确拒绝。
 

@@ -55,8 +55,8 @@
 | 办理与事务 | `Records` → `DetailLines`、`LedgerBook`、`AllocationBook`、`Claims`、`Approvals`、`WorkCalendar`、`Notifications`、`Attachments`。先追一条同类命令，不另造写入接口。 |
 | 版本与质量 | `ReleaseReview`、`Conversion`、`Rehearsals`、`Scenarios`、`AppPackages`、`AccessAudit`、`Report`。平台迁移在 `backend/src/main/resources/db/migration/`，V23～V26 依次为访问审计、应用包标记、组织审计与有效委托、审批候选；彩排使用相同迁移加 `db/rehearsal.sql`。 |
 | 前端 | `frontend/src/` 下 `PlatformApp.vue` 为应用中心，`platform.ts` 为共享类型和中文说明，`Designer.vue`、`PatternLibrary.vue` 搭建，`Runtime.vue` 办理。其余按 `Trial`、`Rehearsal`、`Scenarios`、`Reports`、`Assistant`、`ReleaseSignoffs` 等组件查找。`templates.ts` 只放示例定义。 |
-| 模型 | `backend/src/main/java/com/newform/studio/ModelDrafts.java`、业务包 `PatternSuggestion` 和 `WorkspaceController` 的 `propose`、`suggest`，前端 `ModelSettings.vue`。`App.vue`、`BorrowStudio`、`/api/studio`、`tools/evaluate.mjs` 属旧借还实验，不能拿来代替平台验收。 |
-| 验收 | `backend/src/test/java/com/newform/studio/platform/PlatformTest.java`、同级上层 `StudioTest.java`、`frontend/tests/workspace.spec.ts`。大量 `verify…` 是同一个集成测试调用的辅助方法，不是可单独选择的 JUnit 用例。 |
+| 模型 | `backend/src/main/java/com/newform/studio/ModelDrafts.java`、业务包 `PatternSuggestion` 和 `WorkspaceController` 的 `propose`、`suggest`，前端 `ModelSettings.vue`。 |
+| 验收 | `backend/src/test/java/com/newform/studio/platform/PlatformTest.java`、同级上层 `ModelDraftsTest.java`、`frontend/tests/workspace.spec.ts`。大量 `verify…` 是同一个集成测试调用的辅助方法，不是可单独选择的 JUnit 用例。 |
 
 **不可破坏的约束**：
 
