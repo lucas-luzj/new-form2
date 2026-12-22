@@ -18,6 +18,7 @@ import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
@@ -52,6 +53,8 @@ class WorkspaceController {
     private final AppPackages packages;
     private final ReleaseReview reviews;
     private final ModelDrafts model;
+    private final JsonMapper draftMapper = JsonMapper.builder()
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
 
     WorkspaceController(DataSource dataSource, JsonMapper mapper, ModelDrafts model) {
         this.platform = new Platform(dataSource, mapper);
@@ -375,21 +378,23 @@ class WorkspaceController {
                 未确定的口径不得猜测。在顶层 decisions 数组返回待确认项，例如 [{"question":"免批天数按何种日历？","answer":""}]。
                 不得填写答复、source 或自行增加权限。只有明确的规则才放入动作。
                 权限交给管理员，所有 role、readRole、writeRole 用空字符串，scope 为 OWN。
+                只输出示例中出现的属性，不要添加 description、notes、version 等额外属性；
+                没有选项的字段 options 填 []，没有关联的 target 填 null；没有动作时 actions 填 [] 且 states 只有一个。
                 超出能力的逻辑不要臆造，无法表达时返回 {"unsupported":true}。
                 """, prompt.text);
         try {
-            var definition = platform.mapper.treeToValue(draft, Definition.class);
+            var definition = draftMapper.treeToValue(draft, Definition.class);
             require(definition != null, "缺少定义");
             definition.validate();
-            require(definition.source().isEmpty() && definition.releaseReviewer().isEmpty() && definition.visitBinding() == null
+            require(definition.releaseReviewer().isEmpty() && definition.visitBinding() == null
                             && definition.decisions().stream().allMatch(d -> d.answer().isEmpty()),
-                    "模型不能代替用户确认制度或提供原文");
+                    "模型不能代替用户确认制度、指定复核人或绑定拜访助手");
             require(definition.modules().stream().allMatch(m -> m.readRole().isEmpty() && m.writeRole().isEmpty()
                             && m.scope() == Definition.Scope.OWN && m.ledger() == null && m.claim() == null && m.allocation() == null
                             && m.layouts().isEmpty() && m.pattern() == null
                             && m.actions().stream().allMatch(a -> a.role().isEmpty() && !a.aiExposed() && a.approval() == null && a.move() == null)
                             && m.fields().stream().allMatch(f -> f.visibleRole().isEmpty() && f.snapshot() == null)),
-                    "模型不能授予权限");
+                    "模型不能授予权限或配置分账、领取、分配、布局和审批");
             var decisions = new ArrayList<>(definition.decisions());
             var question = PatternSuggestion.deadlineQuestion(prompt.text);
             if (question != null && decisions.stream().noneMatch(d -> d.question().equals(question.question()))) {
@@ -399,8 +404,12 @@ class WorkspaceController {
             var result = new Definition(definition.bdl(), definition.name(), definition.modules(), prompt.text, decisions, definition.reports());
             result.validate();
             return result;
-        } catch (JacksonException | IllegalArgumentException e) {
-            throw new ResponseStatusException(BAD_GATEWAY, "模型生成的定义未通过业务校验，请调整描述或使用可视化设计。");
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(BAD_GATEWAY, "模型生成的定义未通过业务校验：" + e.getMessage()
+                    + "。请调整描述后重试，或关闭此窗口用可视化设计手动补充。");
+        } catch (JacksonException e) {
+            throw new ResponseStatusException(BAD_GATEWAY, "模型返回的定义格式不符合要求：" + e.getOriginalMessage()
+                    + "。请调整描述后重试，或关闭此窗口用可视化设计手动补充。");
         }
     }
 

@@ -80,6 +80,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     public Definition {
+        if (modules == null) modules = List.of();
         if (source == null) source = "";
         if (decisions == null) decisions = List.of();
         if (reports == null) reports = List.of();
@@ -196,6 +197,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
         public Field {
             if (visibleRole == null) visibleRole = "";
+            if (options == null) options = List.of();
             if (columns == null) columns = List.of();
         }
 
@@ -397,6 +399,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                          List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
                          Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern) {
         public Module {
+            if (fields == null) fields = List.of();
+            if (states == null) states = List.of();
+            if (actions == null) actions = List.of();
             if (layouts == null) layouts = List.of();
         }
         public Module(String id, String name, List<Field> fields, List<String> states,

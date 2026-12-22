@@ -389,6 +389,24 @@ class PlatformTest {
         assertThat(calls.getFirst().detail()).contains("失败", "502");
         assertThat(calls.get(2).detail()).contains("尚未人工确认");
         assertThat(calls.getFirst().trace()).isEqualTo(calls.get(1).trace()).isNotEqualTo(calls.get(2).trace());
+        var simple = "仓库管理，先增加一个物品资料记录";
+        var warehouse = mapper.readValue("""
+                {"bdl":1,"name":"仓库管理","version":"1.0","modules":[{"id":"item","name":"物品资料",
+                 "fields":[{"id":"name","label":"物品名称","type":"TEXT","required":true,"description":"物品名称"}],
+                 "states":["正常"],"actions":[],"readRole":"","writeRole":"","scope":"OWN","notes":"自动生成"}]}
+                """, ObjectNode.class);
+        when(model.propose(anyString(), eq(simple))).thenReturn(warehouse);
+        var warehouseDraft = controller.propose(session, new WorkspaceController.Prompt(simple));
+        assertThat(warehouseDraft.name()).isEqualTo("仓库管理");
+        assertThat(warehouseDraft.modules()).hasSize(1);
+        var invalid = mapper.readValue("""
+                {"bdl":1,"name":"仓库管理","modules":[{"id":"item","name":"物品资料","fields":[],
+                 "states":["正常"],"actions":[],"readRole":"","writeRole":"","scope":"OWN"}]}
+                """, ObjectNode.class);
+        when(model.propose(anyString(), eq("仓库管理"))).thenReturn(invalid);
+        assertThatThrownBy(() -> controller.propose(session, new WorkspaceController.Prompt("仓库管理")))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getReason()).contains("未通过业务校验", "物品资料字段标识数量必须在 1 至 60 之间"));
     }
 
     private void verifyVisitNotes(Platform store, Platform.User admin) {
