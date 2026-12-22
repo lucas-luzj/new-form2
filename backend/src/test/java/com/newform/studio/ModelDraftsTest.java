@@ -99,6 +99,43 @@ class ModelDraftsTest {
     }
 
     @Test
+    void conversationStreamsReasoningAndContent() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var payload = new AtomicReference<String>();
+        var events = List.of(
+                Map.of("choices", List.of(Map.of("delta", Map.of("reasoning_content", "先看需求")))),
+                Map.of("choices", List.of(Map.of("delta", Map.of("content", "{\"reply\":")))),
+                Map.of("choices", List.of(Map.of("delta", Map.of("content", "\"好\"}"), "finish_reason", "stop"))));
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                payload.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                exchange.sendResponseHeaders(200, 0);
+                for (var event : events) {
+                    exchange.getResponseBody().write(("data: " + mapper.writeValueAsString(event) + "\n\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                }
+                exchange.getResponseBody().write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        server.start();
+        try (var client = HttpClient.newHttpClient()) {
+            var endpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1/chat/completions";
+            var store = new MemorySettingsStore();
+            store.put(ModelDrafts.ENDPOINT_KEY, endpoint, null);
+            var model = new ModelDrafts(mapper, "", "", client, store);
+            var deltas = new java.util.ArrayList<ModelDrafts.Delta>();
+            var completion = model.converse(List.of(new ModelDrafts.Turn("user", "你好")), true, deltas::add);
+            assertThat(completion.truncated()).isFalse();
+            assertThat(ModelDrafts.object(mapper, completion.content()).path("reply").asString()).isEqualTo("好");
+            assertThat(deltas).contains(new ModelDrafts.Delta(true, "先看需求"));
+            assertThat(mapper.readTree(payload.get()).path("stream").asBoolean()).isTrue();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void unconfiguredModelRejectsProposal() {
         var model = new ModelDrafts(mapper, "", "", mock(HttpClient.class));
         assertThatThrownBy(() -> model.propose("JSON", "设备登记"))

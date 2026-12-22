@@ -164,10 +164,28 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     public record Snapshot(String action, String source) {}
+    /** 明细列从同一行关联列指向的记录带入字段值；editable 表示带入后允许改写。 */
+    public record Carry(String column, String field, Boolean editable) {
+        public Carry {
+            if (editable == null) editable = false;
+        }
+    }
+    public record Numbering(String prefix) {
+        public Numbering {
+            if (prefix == null) prefix = "";
+        }
+    }
 
     public record Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                         String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
-                        DecisionTable decision, Snapshot snapshot, DateSpan dateSpan) {
+                        DecisionTable decision, Snapshot snapshot, DateSpan dateSpan, Carry lookup,
+                        Numbering numbering) {
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                     String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
+                     DecisionTable decision, Snapshot snapshot, DateSpan dateSpan) {
+            this(id, label, type, required, options, target, visibleRole, columns, total, formula, file,
+                    decision, snapshot, dateSpan, null, null);
+        }
         public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                      String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
                      DecisionTable decision, Snapshot snapshot) {
@@ -205,23 +223,61 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             return visibleRole.isEmpty() || user.allows(visibleRole);
         }
 
-        void validateDetail() {
+        Field column(String key) {
+            return columns.stream().filter(c -> c.id.equals(key)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException(label + "：明细列不存在或已删除"));
+        }
+
+        boolean numeric() {
+            return type == Kind.NUMBER || type == Kind.FORMULA;
+        }
+
+        void validateDetail(Definition app) {
             if (type != Kind.DETAIL) {
                 require(columns.isEmpty() && total == null, "只有明细字段能定义子列和合计");
                 return;
             }
             unique(columns, Field::id, 1, 20, "明细列标识");
             unique(columns, Field::label, 1, 20, "明细列名");
+            var operands = new HashSet<String>();
+            columns.stream().filter(c -> c.type == Kind.NUMBER).forEach(c -> operands.add(c.id));
             for (Field column : columns) {
                 checkId(column.id);
-                require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE)
-                        && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.target == null
-                        && column.total == null && column.formula == null && column.file == null && column.decision == null
-                        && column.snapshot == null && column.dateSpan == null
+                String at = label + "的「" + column.label + "」列：";
+                require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE
+                        || column.type == Kind.REFERENCE || column.type == Kind.FORMULA)
+                        && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.total == null
+                        && column.file == null && column.decision == null && column.snapshot == null
+                        && column.dateSpan == null && column.numbering == null
                         && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
+                if (column.type == Kind.REFERENCE) app.module(column.target);
+                else require(column.target == null, at + "只有关联列能指定关联模块");
+                if (column.type == Kind.FORMULA) {
+                    var rule = column.formula;
+                    require(!column.required && rule != null && rule.op != null && operands.contains(rule.left)
+                            && operands.contains(rule.right), at + "计算列不能必填，公式只能引用本明细的数字列或排在前面的计算列");
+                    operands.add(column.id);
+                } else require(column.formula == null, at + "只有计算列能配置公式");
+                if (column.lookup != null) validateCarry(app, column, at);
             }
-            require(total == null || columns.stream().anyMatch(c -> c.id.equals(total) && c.type == Kind.NUMBER),
-                    label + "：合计必须引用数字列");
+            require(total == null || columns.stream().anyMatch(c -> c.id.equals(total) && c.numeric()),
+                    label + "：合计必须引用数字列或计算列");
+        }
+
+        private void validateCarry(Definition app, Field column, String at) {
+            var carry = column.lookup;
+            var reference = column(carry.column);
+            require(reference.type == Kind.REFERENCE && (column.type == Kind.TEXT || column.type == Kind.NUMBER
+                    || column.type == Kind.DATE), at + "只有文本、数字、日期列能从同一行的关联列带入");
+            var source = app.module(reference.target).field(carry.field);
+            boolean compatible = switch (column.type) {
+                case TEXT -> source.type == Kind.TEXT || source.type == Kind.CHOICE;
+                case NUMBER -> source.numeric();
+                case DATE -> source.type == Kind.DATE;
+                default -> false;
+            };
+            require(compatible && source.snapshot == null && (source.visibleRole.isEmpty() || source.visibleRole.equals("*")),
+                    at + "带入来源须为关联模块中类型一致的公开字段");
         }
 
         Object parse(String value) {
@@ -358,11 +414,18 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     public record Transition(String field, String from, String to) {}
+    public enum Direction { IN, OUT, REVERSE }
+    /** 动作按明细逐行增减关联记录上的数量字段；REVERSE 撤销本单尚未撤销的过账。 */
+    public record StockEffect(String detail, String item, String quantity, String target, Direction direction) {}
     public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
-                         List<Transition> transitions, Boolean aiExposed) {
+                         List<Transition> transitions, Boolean aiExposed, StockEffect stock) {
         public Action {
             if (transitions == null) transitions = List.of();
             if (aiExposed == null) aiExposed = false;
+        }
+        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
+                      List<Transition> transitions, Boolean aiExposed) {
+            this(name, from, to, role, when, move, approval, transitions, aiExposed, null);
         }
         public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
                       List<Transition> transitions) {
@@ -647,9 +710,34 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             }
         }
 
-        private void validateEffect(Action a) {
+        private void validateStock(Definition app, Action a) {
+            var effect = a.stock;
+            require(ledger == null && allocation == null && a.move == null && a.approval == null && !a.aiExposed,
+                    a.name + "：库存过账仅支持普通动作，不能同时分账、分配、审批或开放办理助手");
+            require(effect.direction != null, a.name + "：请选择入库、出库或撤销");
+            if (effect.direction == Direction.REVERSE) return;
+            var detail = field(effect.detail);
+            require(detail.type == Kind.DETAIL, a.name + "：请选择过账明细");
+            var item = detail.column(effect.item);
+            var quantity = detail.column(effect.quantity);
+            require(item.type == Kind.REFERENCE && quantity.numeric(), a.name + "：请选择明细中的物品关联列和数量列");
+            var stocked = app.module(item.target);
+            require(!stocked.id.equals(id) && stocked.ledger == null && stocked.allocation == null,
+                    a.name + "：库存须记在另一个未启用分账和分配的模块上");
+            var target = stocked.field(effect.target);
+            require(target.type == Kind.NUMBER && target.snapshot == null && target.visibleRole.isEmpty(),
+                    a.name + "：库存字段须为「" + stocked.name + "」中公开的数字字段");
+            require(app.modules.stream().noneMatch(m -> m.ledger != null
+                            && stocked.id.equals(m.field(m.ledger.resource).target)
+                            && (target.id.equals(m.ledger.opening)
+                            || m.ledger.reservation != null && target.id.equals(m.ledger.reservation.year()))),
+                    a.name + "：分账台账的期初量不能同时做库存过账");
+        }
+
+        private void validateEffect(Definition app, Action a) {
             require(!a.aiExposed || a.move == null && allocation == null && ledger == null,
                     "办理助手仅支持普通流转或不涉及分账的发起审批");
+            if (a.stock != null) validateStock(app, a);
             if (!a.transitions.isEmpty()) {
                 require(a.approval == null && ledger == null && allocation == null, "受控状态只能由非分账、非分配的普通动作修改");
                 unique(a.transitions, Transition::field, 1, 60, a.name + "的受控状态");
@@ -709,7 +797,13 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 checkId(field.id);
                 require(field.type != null, "请选择字段类型");
                 require(validRole(field.visibleRole), "字段岗位格式不正确");
-                field.validateDetail();
+                field.validateDetail(app);
+                require(field.lookup == null, field.label + "：只有明细列能从关联记录带入");
+                if (field.numbering != null) {
+                    require(field.type == Kind.TEXT && field.snapshot == null
+                                    && field.numbering.prefix.matches("[\\p{L}\\p{N}_-]{0,10}"),
+                            field.label + "：自动编号仅支持单行文本，前缀最多 10 位字母、数字、汉字、下划线或短横线");
+                }
                 if (field.snapshot != null) validateSnapshot(field);
                 require((field.type == Kind.DECISION) == (field.decision != null), field.label + "：判断字段须配置判断表");
                 if (field.decision != null) validateDecision(field);
@@ -727,7 +821,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         require(source.snapshot == null && (source.type == Kind.NUMBER || source.type == Kind.DURATION
                                         || source.type == Kind.DETAIL && source.total != null)
                                 && (source.visibleRole.isEmpty() || source.visibleRole.equals("*")
-                                || source.visibleRole.equals(field.visibleRole)), "公式只能引用有权读取的数字和明细合计");
+                                || source.visibleRole.equals(field.visibleRole)),
+                                field.label + "：公式只能引用有权读取的数字和明细合计，「" + source.label + "」不符合（计算字段不能再引用计算字段）");
                     }
                 }
                 require((field.type == Kind.DURATION) == (field.dateSpan != null), field.label + "：日期区间须配置起止日期");
@@ -803,7 +898,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         a.name + "：请选择有效状态，至少改变一个状态维度");
                 require(validRole(a.role), a.name + "：请检查岗位");
                 validateRule(a.when);
-                validateEffect(a);
+                validateEffect(app, a);
             }
             var dimensions = fields.stream().filter(f -> f.type == Kind.STATE).toList();
             Set<String> reachable = new HashSet<>(List.of(states.getFirst()));
@@ -825,6 +920,13 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 require(reached.get(f.id).contains(option), f.label + "：没有动作能到达「" + option + "」");
             }
         }
+    }
+
+    /** 该字段是否由某个出入库动作维护，维护中的字段不能在编辑记录时手工改写。 */
+    boolean stockTarget(String module, String field) {
+        return modules.stream().anyMatch(source -> source.actions.stream().anyMatch(a -> a.stock != null
+                && a.stock.direction != Direction.REVERSE && field.equals(a.stock.target)
+                && module.equals(source.field(a.stock.detail).column(a.stock.item).target)));
     }
 
     Module module(String id) {
@@ -875,74 +977,6 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         return new Definition(bdl, name, visible, "", List.of(), reports.stream()
                 .map(r -> r.project(visible)).filter(java.util.Objects::nonNull).toList(), "",
                 visitBinding != null && visitBinding.allowed(this, user) ? visitBinding : null);
-    }
-
-    void checkUpgrade(Definition old) {
-        checkUpgrade(old, null);
-    }
-
-    void checkUpgrade(Definition old, Conversion.Target conversion) {
-        for (var voucher : modules) {
-            if (voucher.allocation == null) continue;
-            var demand = voucher.allocation.demand;
-            var target = module(voucher.field(demand.reference).target);
-            if (target.field(demand.total).snapshot == null) continue;
-            if (voucher.allocation.creditLimit != null && old.modules.stream().noneMatch(m -> m.id.equals(voucher.id))) {
-                String account = target.field(demand.match).target;
-                require(old.modules.stream().noneMatch(m -> m.id.equals(target.id) || m.id.equals(account)),
-                        "共享额度须使用新建的额度和需求台账，存量余额需要单独迁移");
-            }
-            var before = old.modules.stream().filter(m -> m.id.equals(target.id)).findFirst().orElse(null);
-            if (before == null) continue;
-            var approved = target.actions.stream().filter(a -> a.approval != null).map(a -> a.approval.approved).toList();
-            var previous = before.actions.stream().filter(a -> a.approval != null).map(a -> a.approval.approved).toList();
-            require(approved.equals(previous) && (approved.isEmpty()
-                            || old.modules.stream().anyMatch(m -> m.id.equals(voucher.id))),
-                    target.name + "：已有台账不能直接改变快照核销的审批绑定");
-        }
-        for (Module before : old.modules) {
-            Module next = module(before.id);
-            require(java.util.Objects.equals(before.pattern, next.pattern),
-                    before.name + "：已发布模块不能增加、移除或替换业务模式及其固定参数");
-            if (before.pattern != null && before.pattern.kind() == BusinessPattern.Kind.CUSTODY
-                    || before.ledger != null && before.ledger.refund != null) {
-                require(before.states.equals(next.states), before.name + "：不能调换已发布的借还或退货状态含义");
-            }
-            require(before.ledger == null ? next.ledger == null : next.ledger != null
-                            && before.ledger.withStocktake(next.ledger.stocktakeRole).equals(next.ledger),
-                    "已发布模块不能直接改动分账绑定、账户或单位");
-            require(before.ledger == null || before.ledger.stocktakeRole == null || next.ledger.stocktakeRole != null,
-                    "已启用的盘点不可移除，可将盘点岗位留空以仅允许管理员办理");
-            require(before.ledger == null || before.scope == next.scope, "已有分账不能直接改变记录可见范围");
-            require(java.util.Objects.equals(before.allocation, next.allocation), "已发布模块不能直接改动分配双方、口径或单位");
-            require(before.claim == null || next.claim != null, "已发布的领取规则不能直接移除");
-            require(next.states.containsAll(before.states) && next.states.getFirst().equals(before.states.getFirst()),
-                    "不能移除已发布状态或更换初始状态");
-            for (Field field : before.fields) {
-                Field updated = next.field(field.id);
-                require(java.util.Objects.equals(field.snapshot, updated.snapshot),
-                        field.label + "：已发布字段不能改变快照绑定");
-                require(field.type != Kind.STATE || updated.type == Kind.STATE && field.options.getFirst().equals(updated.options.getFirst()),
-                        field.label + "：不能更换已发布维度的初始状态");
-                boolean converting = conversion != null && conversion.module().equals(before.id) && conversion.field().equals(field.id);
-                require((field.type == updated.type || converting) && java.util.Objects.equals(field.target, updated.target)
-                        && updated.options.containsAll(field.options) && field.required == updated.required,
-                        field.label + "：不支持改类型、改关联、删除选项或修改必填约束");
-                require(field.columns.equals(updated.columns) && java.util.Objects.equals(field.total, updated.total)
-                                && java.util.Objects.equals(field.formula, updated.formula) && java.util.Objects.equals(field.file, updated.file)
-                                && java.util.Objects.equals(field.dateSpan, updated.dateSpan),
-                        field.label + "：修改已发布明细结构、合计、公式、日期区间或附件限制需要专门迁移");
-            }
-            for (Field field : next.fields) {
-                if (field.snapshot != null && before.fields.stream().noneMatch(f -> f.id.equals(field.id))) {
-                    require(before.fields.stream().noneMatch(f -> f.snapshot != null && f.snapshot.action.equals(field.snapshot.action)),
-                            "已发布的同一动作快照不能追加字段，以免混用不同办理时间的数据");
-                }
-                require(!field.required && field.type != Kind.FORMULA && field.type != Kind.DURATION && field.type != Kind.DECISION
-                                || before.fields.stream().anyMatch(f -> f.id.equals(field.id)),
-                        "已发布模块新增字段必须可选且不能为公式或判断表");
-            }
-        }
     }
 
     static <T> void unique(List<T> list, Function<T, String> key, int min, int max, String label) {

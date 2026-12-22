@@ -26,18 +26,17 @@ final class Conversion {
     static Target target(Definition previous, Definition next) {
         Target target = null;
         for (var before : previous.modules()) {
-            var after = next.module(before.id());
+            var after = next.modules().stream().filter(m -> m.id().equals(before.id())).findFirst().orElse(null);
+            if (after == null) continue;
             for (var old : before.fields()) {
-                var updated = after.field(old.id());
-                if (old.type() == updated.type()) continue;
-                require(target == null && old.type() == Kind.TEXT
-                                && (updated.type() == Kind.NUMBER || updated.type() == Kind.DATE || updated.type() == Kind.DATETIME),
-                        "每次迁移仅支持一个单行文本字段转数字、日期或日期时间");
+                var updated = after.fields().stream().filter(f -> f.id().equals(old.id())).findFirst().orElse(null);
+                if (updated == null || old.type() != Kind.TEXT || updated.type() != Kind.NUMBER
+                        && updated.type() != Kind.DATE && updated.type() != Kind.DATETIME) continue;
+                require(target == null, "每次迁移仅支持一个单行文本字段转数字、日期或日期时间");
                 target = new Target(before.id(), old.id());
             }
         }
         require(target != null, "请先将一个已发布的单行文本字段改为数字、日期或日期时间");
-        next.checkUpgrade(previous, target);
         return target;
     }
 

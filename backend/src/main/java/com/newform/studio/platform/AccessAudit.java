@@ -14,7 +14,7 @@ import static org.jooq.impl.DSL.field;
 final class AccessAudit {
     enum SessionEvent { LOGIN, LOGOUT, SWITCH }
     enum Change { MEMBER, GRANT, REVOKE, DELEGATE, UNDELEGATE }
-    enum Design { DRAFT, INSTALL, REVIEW, REQUEST, SIGNOFF, CANCEL, RELEASE, MODEL }
+    enum Design { DRAFT, INSTALL, REVIEW, REQUEST, SIGNOFF, CANCEL, RELEASE, MODEL, DELETE }
 
     record Event(long seq, OffsetDateTime time, String login, String department, String role,
                  String event, String resource, Integer release, String selection, Integer count,

@@ -7,7 +7,7 @@ import Assistant from './Assistant.vue'
 import ListPreferences from './ListPreferences.vue'
 import ScanDesk from './ScanDesk.vue'
 import type { Handoff, Metric, ReportGroup } from './platform'
-import { api, can, condition, creditAccount, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Module, type Row, type Todo, type User } from './platform'
+import { api, can, condition, creditAccount, decimal, defaultColumns, explain, formats, lineValues, scaled, type Application, type Details, type Field, type HistoryItem, type Module, type Row, type Todo, type User } from './platform'
 
 interface RowPage { rows: Row[]; total: number; page: number; size: number }
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
@@ -88,14 +88,7 @@ const listFilter = computed(() => ({
 const timeline = ref<HTMLDialogElement>()
 const history = ref<HistoryItem[]>([])
 function decimalSum(left: string, right: string) {
-  const scaled = (value: string) => {
-    const [whole, fraction = ''] = value.split('.')
-    return BigInt(whole + fraction.padEnd(6, '0').slice(0, 6))
-  }
-  const total = scaled(left) + scaled(right)
-  const sign = total < 0n ? '-' : ''
-  const digits = (total < 0n ? -total : total).toString().padStart(7, '0')
-  return sign + `${digits.slice(0,-6)}.${digits.slice(-6)}`.replace(/\.?0+$/,'')
+  return decimal((scaled(left) ?? 0n) + (scaled(right) ?? 0n))
 }
 const historyView = computed(() => {
   const grouped: HistoryItem[] = []
@@ -116,6 +109,41 @@ const details = ref<Details>({})
 const uploads = ref<Record<string, File[]>>({})
 const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
+const lineReferences = computed(() => lines.value.flatMap(detail => detail.columns
+  .filter(c => c.type === 'REFERENCE').map(column => ({ detail: detail.id, column }))))
+const stockFields = computed(() => new Set(modules.flatMap(source => source.actions.flatMap(action => {
+  const stock = action.stock
+  const item = source.fields.find(f => f.id === stock?.detail)?.columns.find(c => c.id === stock?.item)
+  return item?.target === mod.value.id && stock?.target ? [stock.target] : []
+}))))
+function referenced(target: string, record?: Record<string, string>, rows?: Details) {
+  return [...mod.value.fields.filter(f => f.target === target).map(f => record?.[f.id]),
+    ...lineReferences.value.filter(r => r.column.target === target)
+      .flatMap(r => rows?.[r.detail]?.map(line => line[r.column.id]) ?? [])]
+    .filter((id): id is string => !!id)
+}
+function referenceTargets() {
+  return new Set([...mod.value.fields, ...lineReferences.value.map(r => r.column)].map(f => f.target).filter((id): id is string => !!id))
+}
+function lineText(c: Field, line: Record<string, string>) {
+  const raw = line[c.id]
+  if (c.type !== 'REFERENCE' || !raw || !c.target) return raw || '—'
+  const linked = related.value[c.target]?.find(r => r.id === raw) ?? choices.value[c.target]?.rows.find(r => r.id === raw)
+  return linked ? caption(c.target, linked) : '关联记录不可见'
+}
+function pickReference(detail: Field, line: Record<string, string>, column: Field) {
+  const source = choices.value[column.target!]?.rows.find(r => r.id === line[column.id])
+  for (const c of detail.columns) {
+    if (c.lookup?.column !== column.id) continue
+    const value = source?.values[c.lookup.field]
+    if (value) line[c.id] = value
+    else delete line[c.id]
+  }
+}
+function lineTotal(detail: Field) {
+  return decimal((details.value[detail.id] ?? []).reduce((sum, line) =>
+    sum + (scaled(lineValues(detail, line)[detail.total!] ?? '') ?? 0n), 0n))
+}
 const regular = computed(() => mod.value.fields.filter(f => !f.snapshot && !['DETAIL','FORMULA','DURATION','FILE','DECISION','STATE'].includes(f.type)))
 const decisions = computed(() => mod.value.fields.filter(f => f.decision))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
@@ -167,11 +195,9 @@ function display(f: Field, row: Row) {
   return linked ? caption(f.target, linked) : '关联记录不可见'
 }
 async function resolveLinks(records: Row[]) {
-  const targets = new Set(mod.value.fields.map(f => f.target).filter((id): id is string => !!id))
-  for (const id of targets) {
-    const references = mod.value.fields.filter(f => f.target===id)
+  for (const id of referenceTargets()) {
     const known = new Map((related.value[id] ?? []).map(row => [row.id, row]))
-    const ids = [...new Set(records.flatMap(row => references.map(f => row.values[f.id])).filter(key=>key && !known.has(key)))]
+    const ids = [...new Set(records.flatMap(row => referenced(id, row.values, row.details)).filter(key=>!known.has(key)))]
     for (let offset = 0; offset < ids.length; offset += 100) {
       for (const row of await selectRows(id, ids.slice(offset, offset + 100))) known.set(row.id,row)
     }
@@ -228,10 +254,9 @@ async function refresh() {
 onMounted(refresh)
 
 const choices = ref<Record<string, RowPage & { search: string; applied: string }>>({})
-async function loadChoices(id: string, number: number, term = '') {
+async function loadChoices(id: string, number: number, term = '', selected = referenced(id, values.value, details.value)) {
   const query = new URLSearchParams({ release: String(props.app.active), page: String(number), size: '50', search: term })
   const result = await api<RowPage>(`${path(id)}/page?${query}`)
-  const selected = mod.value.fields.filter(f=>f.target===id).map(f=>values.value[f.id])
   const retained = [...(choices.value[id]?.rows ?? []), ...(related.value[id] ?? [])]
     .filter(row => selected.includes(row.id))
   const options = new Map([...retained, ...result.rows].map(row=>[row.id,row]))
@@ -249,7 +274,7 @@ async function edit(row?: Row) {
   choices.value = {}
   values.value = { ...row?.values }
   try {
-    for (const id of Object.keys(related.value)) await loadChoices(id, 1)
+    for (const id of Object.keys(related.value)) await loadChoices(id, 1, '', referenced(id, row?.values, row?.details))
   } catch (e) {
     error.value = (e as Error).message
     return
@@ -257,7 +282,7 @@ async function edit(row?: Row) {
   form.value?.querySelectorAll<HTMLInputElement>('input[type=file]').forEach(input => input.value = '')
   uploads.value = {}
   editing.value = row
-  for (const f of mod.value.fields) if (f.formula || f.dateSpan || f.decision || f.snapshot || f.type==='STATE') delete values.value[f.id]
+  for (const f of mod.value.fields) if (f.formula || f.dateSpan || f.decision || f.snapshot || f.numbering || f.type==='STATE') delete values.value[f.id]
   details.value = {}
   for (const f of lines.value) {
     delete values.value[f.id]
@@ -423,7 +448,7 @@ async function showHistory(row: Row) {
           <td v-for="f in shown" :key="f.id" :data-label="f.label">
             <details v-if="f.type==='DETAIL' && row.details[f.id].length">
               <summary>{{ display(f,row) }}</summary>
-              <p v-for="(line,n) in row.details[f.id]" :key="n">{{ f.columns.map(c=>`${c.label}：${line[c.id] || '—'}`).join(' · ') }}</p>
+              <p v-for="(line,n) in row.details[f.id]" :key="n">{{ f.columns.map(c=>`${c.label}：${lineText(c,line)}`).join(' · ') }}</p>
             </details>
             <template v-else-if="f.file && row.files[f.id]?.length">
               <div v-for="file in row.files[f.id]" :key="file.id">
@@ -513,7 +538,10 @@ async function showHistory(row: Row) {
             <option value="">请选择</option>
             <option v-for="r in choices[f.target]?.rows" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
           </select>
-          <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':f.type==='DATETIME'?'datetime-local':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
+          <input v-else-if="f.numbering" :value="editing?.values[f.id] ?? ''" placeholder="保存时自动编号" readonly>
+          <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':f.type==='DATETIME'?'datetime-local':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'"
+            :required="f.required" maxlength="300" :readonly="!!editing && stockFields.has(f.id)"
+            :title="editing && stockFields.has(f.id) ? '由出入库过账维护' : undefined">
         </label>
         <section v-for="f in fileFields" :key="f.id" class="full">
           <label>{{ f.label }}{{ f.required ? ' *' : '' }}
@@ -529,13 +557,30 @@ async function showHistory(row: Row) {
         </section>
         <section class="full" v-for="f in lines" :key="f.id">
           <h3>{{ f.label }}{{ f.required ? ' *' : '' }}</h3>
-          <div class="row-line" v-for="(line,n) in details[f.id]" :key="n">
-            <label v-for="c in f.columns" :key="c.id">{{ c.label }}{{ c.required ? ' *' : '' }}
-              <input v-model="line[c.id]" :required="c.required" :type="c.type==='DATE' ? 'date' : 'text'" :inputmode="c.type==='NUMBER'?'decimal':'text'">
-            </label>
-            <button type="button" class="link" @click="details[f.id].splice(n,1)">移除</button>
+          <div v-if="details[f.id]?.length" class="table-wrap">
+            <table class="line-table">
+              <thead><tr><th>#</th><th v-for="c in f.columns" :key="c.id">{{ c.label }}{{ c.required ? ' *' : '' }}</th><th></th></tr></thead>
+              <tbody><tr v-for="(line,n) in details[f.id]" :key="n">
+                <td>{{ n+1 }}</td>
+                <td v-for="c in f.columns" :key="c.id">
+                  <select v-if="c.type==='REFERENCE' && c.target" v-model="line[c.id]" :required="c.required"
+                    :aria-label="`第 ${n+1} 行${c.label}`" @change="pickReference(f,line,c)">
+                    <option :value="undefined">请选择</option>
+                    <option v-for="r in choices[c.target]?.rows" :key="r.id" :value="r.id">{{ caption(c.target,r) }} · {{ r.id.slice(0,6) }}</option>
+                  </select>
+                  <output v-else-if="c.type==='FORMULA'" :aria-label="`第 ${n+1} 行${c.label}`">{{ lineValues(f,line)[c.id] ?? '—' }}</output>
+                  <input v-else-if="c.lookup && !c.lookup.editable" :value="line[c.id] ?? ''" readonly :aria-label="`第 ${n+1} 行${c.label}`" title="随关联记录带出">
+                  <input v-else v-model="line[c.id]" :required="c.required && !c.lookup" :type="c.type==='DATE' ? 'date' : 'text'"
+                    :inputmode="c.type==='NUMBER'?'decimal':'text'" :aria-label="`第 ${n+1} 行${c.label}`">
+                </td>
+                <td><button type="button" class="link" @click="details[f.id].splice(n,1)">移除</button></td>
+              </tr></tbody>
+            </table>
           </div>
-          <button class="link" type="button" :disabled="details[f.id]?.length>=100" @click="(details[f.id] ??= []).push({})"><Plus />添加一行</button>
+          <div class="row-line">
+            <button class="link" type="button" :disabled="details[f.id]?.length>=100" @click="(details[f.id] ??= []).push({})"><Plus />添加一行</button>
+            <b v-if="f.total">合计：{{ lineTotal(f) }}</b>
+          </div>
         </section>
       </fieldset>
       <p v-if="error" role="alert" class="error">{{ error }}</p>

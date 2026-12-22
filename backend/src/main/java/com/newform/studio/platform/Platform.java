@@ -46,6 +46,7 @@ class Platform {
     record Trial(UUID app, int active, Definition definition, String module, String state, String role,
                  Map<String, String> values) {}
     record Comparison(List<String> draft, List<String> published) {}
+    record Removal(UUID id, String name, int revision, List<SchemaChange.Impact> impacts) {}
 
     final DSLContext db;
     final JsonMapper mapper;
@@ -229,7 +230,7 @@ class Platform {
 
     List<App> apps(User user, boolean design) {
         if (design) user.requireAdmin();
-        var rows = design ? db.fetch("select id, revision, active, draft from nf_app order by draft->>'name'")
+        var rows = design ? db.fetch("select id, revision, active, draft from nf_app where deleted_at is null order by draft->>'name'")
                 : db.fetch("""
                 select a.id, a.active, a.active, r.definition from nf_app a
                 join nf_release r on a.id=r.app_id and a.active=r.version order by r.definition->>'name'
@@ -257,6 +258,42 @@ class Platform {
                 """, app).map(r -> new Version(r.get(0, int.class), r.get(1, String.class), r.get(2, String.class),
                 r.get(3, int.class), mapper.readValue(r.get(4).toString(), Definition.class), r.get(5, String.class),
                 r.get(6) == null ? null : mapper.readValue(r.get(6).toString(), ReleaseReview.Report.class)));
+    }
+
+    Removal removal(User user, UUID id) {
+        user.requireAdmin();
+        var row = db.fetchOne("select revision, active, draft from nf_app where id=? and deleted_at is null", id);
+        require(row != null, "应用不存在或已删除");
+        var draft = mapper.readValue(row.get(2).toString(), Definition.class);
+        int active = row.get(1, int.class);
+        List<SchemaChange.Impact> impacts = active == 0 ? List.of()
+                : SchemaChange.removal(db, id, release(db, id, active));
+        return new Removal(id, draft.name(), row.get(0, int.class), impacts);
+    }
+
+    void delete(User user, UUID id, Removal request) {
+        user.requireAdmin();
+        db.transaction(c -> {
+            var tx = c.dsl();
+            var row = tx.fetchOne("select revision, active, draft from nf_app where id=? and deleted_at is null for update", id);
+            if (row == null || row.get(0, int.class) != request.revision) {
+                throw new ResponseStatusException(CONFLICT, "应用已变化，请刷新后重新确认删除");
+            }
+            var draft = mapper.readValue(row.get(2).toString(), Definition.class);
+            require(draft.name().equals(request.name), "请输入应用名称以确认删除");
+            int active = row.get(1, int.class);
+            if (active > 0) {
+                var release = release(tx, id, active);
+                release.modules().forEach(module -> SchemaChange.purgeModule(tx, id, module));
+            }
+            for (var table : List.of("nf_scenario", "nf_conversion", "nf_visit_proposal")) {
+                tx.execute("delete from " + table + " where app_id=?", id);
+            }
+            tx.execute("delete from nf_release_review where candidate->>'id'=?", id.toString());
+            // 修订号递增使打开中的设计器和审阅全部失效；清空应用包标识允许重新安装。
+            tx.execute("update nf_app set deleted_at=current_timestamp, active=0, package_id=null, revision=revision+1 where id=?", id);
+            AccessAudit.design(tx, user, AccessAudit.Design.DELETE, id, draft.name() + " · 删除应用及其全部数据");
+        });
     }
 
     Comparison compare(User admin, Trial trial) {
@@ -359,26 +396,30 @@ class Platform {
                 require(input.revision == 0, "新建应用不能指定旧版本");
                 tx.execute("insert into nf_app(id, draft, revision) values (?, ?::jsonb, 0)", id, json);
             }
-            var current = tx.fetchOne("select revision, active from nf_app where id=? for update", id);
+            var current = tx.fetchOne("select revision, active from nf_app where id=? and deleted_at is null for update", id);
             if (current == null || current.get(0, int.class) != input.revision) {
                 throw new ResponseStatusException(CONFLICT, "草稿已变更，请刷新后重新打开");
             }
             int active = current.get(1, int.class);
             if (publish) {
                 Definition previous = active == 0 ? null : release(tx, id, active);
+                SchemaChange change = null;
                 if (input.conversion != null) {
                     require(previous != null, "没有可迁移的版本");
+                    change = SchemaChange.plan(tx, id, previous, input.definition,
+                            Conversion.target(previous, input.definition));
                     Conversion.apply(tx, user, input, active, previous, mapper);
-                } else if (previous != null) input.definition.checkUpgrade(previous);
-                if (previous != null) Claims.checkBindings(tx, id, input.definition);
-                for (Module module : input.definition.modules()) {
-                    Module before = previous == null ? null : previous.modules().stream()
-                            .filter(m -> m.id().equals(module.id())).findFirst().orElse(null);
-                    Records.migrate(tx, id, module, before);
+                } else if (previous != null) {
+                    change = SchemaChange.plan(tx, id, previous, input.definition, null);
                 }
+                if (change != null) change.prepare();
                 for (Module module : input.definition.modules()) {
-                    if (module.allocation() != null && previous != null
-                            && previous.modules().stream().noneMatch(m -> m.id().equals(module.id()))) {
+                    Records.migrate(tx, id, module, change == null ? null : change.retained(module.id()));
+                }
+                if (change != null) change.finish();
+                for (Module module : input.definition.modules()) {
+                    if (module.allocation() != null && previous != null && previous.modules().stream()
+                            .noneMatch(m -> m.id().equals(module.id()) && module.allocation().equals(m.allocation()))) {
                         AllocationBook.checkExisting(tx, id, input.definition, module);
                     }
                 }

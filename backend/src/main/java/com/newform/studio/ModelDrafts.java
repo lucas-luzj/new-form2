@@ -11,22 +11,28 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 @Service
 public class ModelDrafts {
     private static final URI DEEPSEEK = URI.create("https://api.deepseek.com/chat/completions");
     private static final String FLASH = "deepseek-flash";
     private static final List<String> LOCAL_HOSTS = List.of("127.0.0.1", "localhost", "[::1]");
+    private static final Duration STREAM_LIMIT = Duration.ofMinutes(6);
     public static final String ENDPOINT_KEY = "model.endpoint";
     public static final String MODEL_KEY = "model.name";
     public static final String API_KEY = "model.api_key";
@@ -188,20 +194,145 @@ public class ModelDrafts {
     }
 
     public JsonNode propose(String instruction, String text) {
-        Connection connection;
+        return request(active(), instruction, text, 8192);
+    }
+
+    private Connection active() {
         try {
-            connection = current();
+            return current();
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage());
         }
-        return request(connection, instruction, text, 8192);
     }
 
-    private JsonNode request(Connection connection, String instruction, String text, int maxTokens) {
+    public record Turn(String role, String content) {}
+    public record Delta(boolean thinking, String text) {}
+    public record Completion(String content, boolean truncated) {}
+
+    /** 多轮对话，边接收边回调思考与正文片段；回调抛出的异常会中止请求。 */
+    public Completion converse(List<Turn> turns, boolean thinking, Consumer<Delta> delta) {
+        var connection = active();
+        var builder = builder(connection, Duration.ofSeconds(120));
+        var body = new LinkedHashMap<String, Object>();
+        body.put("model", connection.name);
+        body.put("response_format", Map.of("type", "json_object"));
+        body.put("messages", turns);
+        body.put("stream", true);
+        if (deepSeek(connection)) {
+            body.put("thinking", Map.of("type", thinking ? "enabled" : "disabled"));
+            body.put("max_tokens", thinking ? 32768 : 16384);
+        }
+        builder.POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)));
+        try {
+            var response = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+            try (var stream = response.body()) {
+                if (response.statusCode() != 200) throw failure(response.statusCode());
+                var watchdog = Thread.startVirtualThread(() -> {
+                    try {
+                        Thread.sleep(STREAM_LIMIT);
+                        stream.close();
+                    } catch (InterruptedException | IOException ignored) {
+                        // 正常结束时被中断
+                    }
+                });
+                try {
+                    boolean events = response.headers().firstValue("content-type").orElse("").contains("event-stream");
+                    return events ? readEvents(stream, delta) : readMessage(stream, delta);
+                } finally {
+                    watchdog.interrupt();
+                }
+            }
+        } catch (JacksonException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型接口返回了无法识别的数据。");
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型连接失败或超时，请检查模型配置。");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "模型请求已中断。");
+        }
+    }
+
+    private Completion readEvents(InputStream stream, Consumer<Delta> delta) throws IOException {
+        var reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+        var content = new StringBuilder();
+        String finish = "";
+        boolean done = false;
+        for (String line = reader.readLine(); line != null; line = reader.readLine()) {
+            if (!line.startsWith("data:")) continue;
+            var data = line.substring(5).strip();
+            if (data.equals("[DONE]")) {
+                done = true;
+                break;
+            }
+            var chunk = mapper.readTree(data);
+            if (chunk.hasNonNull("error")) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型生成中断，请稍后重试。");
+            }
+            var choice = chunk.path("choices").path(0);
+            var part = choice.path("delta");
+            var reasoning = reasoning(part);
+            if (!reasoning.isEmpty()) delta.accept(new Delta(true, reasoning));
+            var text = part.path("content").asString("");
+            if (!text.isEmpty()) {
+                content.append(text);
+                if (content.length() > 1_000_000) {
+                    throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型输出超出长度限制，请拆分需求后再试。");
+                }
+                delta.accept(new Delta(false, text));
+            }
+            if (choice.path("finish_reason").isString()) finish = choice.path("finish_reason").asString();
+        }
+        if (!done && finish.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型连接提前中断，请重试。");
+        }
+        return completion(content.toString(), finish, delta);
+    }
+
+    private Completion readMessage(InputStream stream, Consumer<Delta> delta) throws IOException {
+        var choice = mapper.readTree(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).path("choices").path(0);
+        var message = choice.path("message");
+        var reasoning = reasoning(message);
+        if (!reasoning.isEmpty()) delta.accept(new Delta(true, reasoning));
+        var content = message.path("content").asString("");
+        if (!content.isEmpty()) delta.accept(new Delta(false, content));
+        return completion(content, choice.path("finish_reason").asString(""), delta);
+    }
+
+    private static String reasoning(JsonNode node) {
+        var text = node.path("reasoning_content").asString("");
+        return text.isEmpty() ? node.path("reasoning").asString("") : text;
+    }
+
+    private static Completion completion(String content, String finish, Consumer<Delta> delta) {
+        int end = content.indexOf("</think>");
+        if (content.stripLeading().startsWith("<think>") && end >= 0) {
+            delta.accept(new Delta(true, content.substring(content.indexOf("<think>") + 7, end)));
+            content = content.substring(end + 8);
+        }
+        return new Completion(content, "length".equals(finish));
+    }
+
+    /** 从模型正文中取出 JSON 对象。 */
+    public static JsonNode object(JsonMapper mapper, String content) {
+        JsonNode node;
+        try {
+            node = parseJson(mapper, content);
+        } catch (JacksonException e) {
+            throw new IllegalArgumentException("输出不是有效的 JSON：" + e.getOriginalMessage());
+        }
+        if (node == null || !node.isObject()) throw new IllegalArgumentException("输出必须是一个 JSON 对象");
+        return node;
+    }
+
+    private static boolean deepSeek(Connection connection) {
+        return connection.endpoint.getHost() != null && connection.endpoint.getHost().endsWith("deepseek.com");
+    }
+
+    private static HttpRequest.Builder builder(Connection connection, Duration timeout) {
         if (!connection.ready()) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "尚未配置模型，请先在“模型设置”中填写 API Key 并测试保存。");
         }
-        var builder = HttpRequest.newBuilder(connection.endpoint).timeout(Duration.ofSeconds(60))
+        var builder = HttpRequest.newBuilder(connection.endpoint).timeout(timeout)
                 .header("Content-Type", "application/json");
         if (!connection.key.isBlank()) {
             if (!connection.key.matches("[!-~]+")) {
@@ -209,12 +340,28 @@ public class ModelDrafts {
             }
             builder.header("Authorization", "Bearer " + connection.key);
         }
+        return builder;
+    }
+
+    private static ResponseStatusException failure(int status) {
+        String reason = switch (status) {
+            case 400, 422 -> "请检查模型名称、接口和请求参数";
+            case 401, 403 -> "请检查 API Key 和模型访问权限";
+            case 402 -> "请检查模型账户余额";
+            case 429 -> "请求过于频繁，请稍后再试";
+            default -> "请检查模型服务是否可用";
+        };
+        return new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型请求失败（" + status + "）：" + reason);
+    }
+
+    private JsonNode request(Connection connection, String instruction, String text, int maxTokens) {
+        var builder = builder(connection, Duration.ofSeconds(60));
         var body = new LinkedHashMap<String, Object>();
         body.put("model", connection.name);
         body.put("response_format", Map.of("type", "json_object"));
         body.put("messages", List.of(Map.of("role", "system", "content", instruction),
                 Map.of("role", "user", "content", text)));
-        if (connection.endpoint.getHost() != null && connection.endpoint.getHost().endsWith("deepseek.com")) {
+        if (deepSeek(connection)) {
             body.put("thinking", Map.of("type", "disabled"));
             body.put("max_tokens", maxTokens);
             body.put("stream", false);
@@ -222,16 +369,7 @@ public class ModelDrafts {
         builder.POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)));
         try {
             var response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-                String reason = switch (response.statusCode()) {
-                    case 400, 422 -> "请检查模型名称、接口和请求参数";
-                    case 401, 403 -> "请检查 API Key 和模型访问权限";
-                    case 402 -> "请检查模型账户余额";
-                    case 429 -> "请求过于频繁，请稍后再试";
-                    default -> "请检查模型服务是否可用";
-                };
-                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型请求失败（" + response.statusCode() + "）：" + reason);
-            }
+            if (response.statusCode() != 200) throw failure(response.statusCode());
             var root = mapper.readTree(response.body());
             var choice = root.path("choices").path(0);
             if ("length".equals(choice.path("finish_reason").asString(""))) {
@@ -241,7 +379,7 @@ public class ModelDrafts {
             if (!message.isString() || message.asString().isBlank()) {
                 throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型返回空内容，请调整描述或检查模型设置。");
             }
-            JsonNode draft = parseJson(message.asString());
+            JsonNode draft = parseJson(mapper, message.asString());
             if (draft == null || !draft.isObject()) throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "模型未返回 JSON 对象。");
             if (draft.path("unsupported").isBoolean() && draft.path("unsupported").booleanValue()) {
                 throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "当前定义无法表达这段需求，请调整规则范围。");
@@ -257,7 +395,7 @@ public class ModelDrafts {
         }
     }
 
-    private JsonNode parseJson(String content) {
+    private static JsonNode parseJson(JsonMapper mapper, String content) {
         var text = content.trim();
         if (text.startsWith("```")) {
             int line = text.indexOf('\n');

@@ -26,7 +26,7 @@ final class AppPackages {
         admin.requireAdmin();
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
-            var row = tx.fetchOne("select draft from nf_app where id=? and revision=? for share", app, revision);
+            var row = tx.fetchOne("select draft from nf_app where id=? and revision=? and deleted_at is null for share", app, revision);
             require(row != null, "草稿已变化，请重新打开应用");
             var cases = tx.fetch("select title,scenario from nf_scenario where app_id=? order by recorded_at,id limit 21", app)
                     .map(r -> new Example(r.get(0, String.class),

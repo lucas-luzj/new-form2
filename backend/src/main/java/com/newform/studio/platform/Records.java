@@ -112,13 +112,19 @@ class Records {
         }
         for (Field f : module.fields()) {
             if (f.type() == FILE) continue;
-            if (f.type() == DETAIL && before != null && before.fields().stream().anyMatch(old -> old.id().equals(f.id()))) {
-                DetailLines.ensure(tx, app, module, f);
+            if (f.type() == DETAIL && before != null) {
+                var old = before.fields().stream().filter(o -> o.id().equals(f.id())).findFirst().orElse(null);
+                if (old != null) {
+                    DetailLines.ensure(tx, app, module, f);
+                    DetailLines.append(tx, app, module, f, f.columns().stream()
+                            .filter(c -> old.columns().stream().noneMatch(o -> o.id().equals(c.id()))).toList());
+                }
             }
             if (before == null || before.fields().stream().noneMatch(old -> old.id().equals(f.id()))) {
                 if (f.type() == DETAIL) DetailLines.create(tx, app, module, f, table);
                 if (f.type() == DETAIL && f.total() == null) continue;
-                var dataType = type(f).nullable(!f.required() && f.type() != Definition.Kind.STATE);
+                // 已有数据的表不能直接补非空列，必填由录入校验保证。
+                var dataType = type(f).nullable(f.type() != Definition.Kind.STATE && (before != null || !f.required()));
                 tx.alterTable(table).addColumn(name("f_" + f.id()), dataType).execute();
             }
         }
@@ -168,7 +174,7 @@ class Records {
         return values;
     }
 
-    private static Row projected(Module module, Record row) {
+    static Row projected(Module module, Record row) {
         var values = values(module.fields(), row);
         var actions = module.available(row.get(STATE), values).stream().map(Definition.Action::name).toList();
         return new Row(row.get(ID), row.get(REV), row.get(STATE), values, actions, new LinkedHashMap<>(),
@@ -191,6 +197,19 @@ class Records {
             if (detail.type() != DETAIL) continue;
             var byParent = DetailLines.load(tx, app, module, detail, rows.stream().map(Row::id).toList());
             for (Row row : rows) row.details.put(detail.id(), byParent.getOrDefault(row.id(), List.of()));
+            for (Field column : detail.columns()) {
+                if (column.type() != Definition.Kind.REFERENCE) continue;
+                var target = definition.module(column.target());
+                var lines = byParent.values().stream().flatMap(List::stream).toList();
+                var ids = lines.stream().map(line -> line.get(column.id())).filter(java.util.Objects::nonNull)
+                        .map(UUID::fromString).distinct().toList();
+                var allowed = ids.isEmpty() || !target.readable(user) ? java.util.Set.<UUID>of()
+                        : tx.select(ID).from(tableFor(app, target)).where(scope(user, target).and(ID.in(ids))).fetchSet(ID);
+                for (var line : lines) {
+                    var ref = line.get(column.id());
+                    if (ref != null && !allowed.contains(UUID.fromString(ref))) line.remove(column.id());
+                }
+            }
         }
         Map<UUID, LedgerBook.Position> balances = module.ledger() == null ? Map.of()
                 : new LedgerBook(app, definition, module).load(tx, rows, user.admin());
@@ -688,7 +707,7 @@ class Records {
                             && module.reminder().date().equals(previous.reminder().date())) reminders.put(version, previous.reminder());
                 }
             }
-            return tx.fetch("""
+            var events = new ArrayList<>(tx.fetch("""
                     select u.login, h.operation, h.revision, h.release, coalesce(s.occurred_at,h.occurred_at)::text,
                            coalesce(p.source,case when a.reverses is null then a.supply_id else a.demand_id end::text) as source,
                            coalesce(p.destination,case when a.reverses is null then a.demand_id else a.supply_id end::text) as destination,
@@ -715,7 +734,10 @@ class Records {
                 return new Event(r.get(0, String.class), r.get(1, String.class), r.get(2, int.class), version,
                         r.get(4, String.class), LedgerBook.entry(r), due, r.get("channel", String.class),
                         r.get("handoff") == null ? null : platform.mapper.readValue(r.get("handoff").toString(), Approvals.Handoff.class));
-            });
+            }));
+            events.addAll(StockMoves.history(tx, app, definition, user, key, id));
+            events.sort(java.util.Comparator.comparingInt(Event::revision));
+            return events;
         });
     }
 
@@ -771,6 +793,45 @@ class Records {
             resolved.put(reference.id(), matches.getFirst().toString());
         }
         return resolved;
+    }
+
+    static void recompute(DSLContext tx, UUID app, Module module, UUID id) {
+        if (module.fields().stream().noneMatch(f -> f.formula() != null || f.dateSpan() != null || f.decision() != null)) {
+            return;
+        }
+        var table = tableFor(app, module);
+        var input = values(module.fields(), tx.select().from(table).where(ID.eq(id)).fetchSingle());
+        module.compute(input);
+        var calculated = new LinkedHashMap<org.jooq.Field<?>, Object>();
+        for (var f : module.fields()) {
+            if (f.formula() != null || f.dateSpan() != null) {
+                calculated.put(field(name("f_" + f.id()), BigDecimal.class),
+                        input.containsKey(f.id()) ? new BigDecimal(input.get(f.id())) : null);
+            } else if (f.decision() != null) {
+                calculated.put(field(name("f_" + f.id()), String.class), input.get(f.id()));
+            }
+        }
+        tx.update(table).set(calculated).where(ID.eq(id)).execute();
+    }
+
+    private static String nextNumber(DSLContext tx, UUID app, String module, Field field) {
+        var next = tx.fetchSingle("""
+                insert into nf_serial(app_id, module_id, field_id, day, value) values(?, ?, ?, current_date, 1)
+                on conflict (app_id, module_id, field_id, day) do update set value=nf_serial.value+1
+                returning to_char(day, 'YYYYMMDD'), value
+                """, app, module, field.id());
+        return field.numbering().prefix() + next.get(0, String.class) + "-"
+                + String.format("%04d", next.get(1, Long.class));
+    }
+
+    /** 过账流水中标识来源单据：模块名加单号或首个公开文本字段。 */
+    private static String documentLabel(Module module, Record row) {
+        var open = module.fields().stream().filter(f -> f.visibleRole().isEmpty()
+                && f.type() == Definition.Kind.TEXT).toList();
+        var caption = open.stream().filter(f -> f.numbering() != null).findFirst()
+                .or(() -> open.stream().findFirst())
+                .map(f -> row.get("f_" + f.id(), String.class)).orElse(null);
+        return caption == null ? module.name() : module.name() + " " + caption;
     }
 
     private TransactionalCallable<Row> command(User user, UUID app, String key, Command cmd,
@@ -874,6 +935,10 @@ class Records {
                         Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
                     }
                     operation = cmd.action;
+                    if (action.stock() != null) {
+                        StockMoves.apply(tx, app, definition, module, action, id, cmd.revision + 1, cmd.release, user,
+                                documentLabel(module, existing));
+                    }
                 } else if (cmd.operation == Operation.HANDOFF) {
                     Approvals.handoff(platform, tx, app, definition, module, id, existing.get(DEPT), cmd.handoff);
                     state = current.state;
@@ -888,6 +953,7 @@ class Records {
                     operation = "冲销";
                 } else if (cmd.operation == Operation.UPDATE) {
                     require(state.equals(current.state), "仅初始状态允许修改数据");
+                    require(!StockMoves.posted(tx, app, key, id), "本单已过账，请先撤销过账后再修改");
                     operation = "修改";
                 } else {
                     state = Approvals.decide(tx, app, module, current, user, cmd.operation, cmd.amount);
@@ -919,6 +985,16 @@ class Records {
                     require(f.visible(user) && f.type() == DETAIL, "明细字段无效或未授权");
                 }
                 for (Field f : module.fields()) {
+                    if (f.numbering() != null) {
+                        var input = inputs.get(f.id());
+                        if (input != null && input.isBlank()) input = null;
+                        if (cmd.operation == Operation.CREATE) {
+                            require(input == null, f.label() + "由系统自动编号，无需填写");
+                            changes.put(field(name("f_" + f.id()), String.class), nextNumber(tx, app, key, f));
+                        } else require(!inputs.containsKey(f.id()) || java.util.Objects.equals(input, before.get(f.id())),
+                                f.label() + "由系统自动编号，不能修改");
+                        continue;
+                    }
                     if (!projected.fields().contains(f)) {
                         require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
                         continue;
@@ -927,6 +1003,12 @@ class Records {
                             || f.formula() != null || f.dateSpan() != null || f.decision() != null || f.snapshot() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !inputs.containsKey(f.id())) continue;
                     Object value = f.parse(inputs.get(f.id()));
+                    if (cmd.operation == Operation.UPDATE && definition.stockTarget(key, f.id())) {
+                        var old = before.get(f.id());
+                        require(value == null ? old == null
+                                        : old != null && ((BigDecimal) value).compareTo(new BigDecimal(old)) == 0,
+                                f.label() + "由出入库过账维护，不能直接修改");
+                    }
                     if (value instanceof UUID target) {
                         var linked = definition.module(f.target());
                         require(tx.fetchExists(tableFor(app, linked), scope(user, linked).and(ID.eq(target))),
@@ -952,25 +1034,12 @@ class Records {
                     if (f.type() != DETAIL) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.details.containsKey(f.id())) continue;
                     var lines = cmd.details.getOrDefault(f.id(), List.of());
-                    var total = DetailLines.replace(tx, app, module, f, id, lines);
+                    var total = DetailLines.replace(tx, app, definition, module, f, id, lines, user);
                     if (f.total() != null) {
                         tx.update(table).set(field(name("f_" + f.id()), BigDecimal.class), total).where(ID.eq(id)).execute();
                     }
                 }
-                if (module.fields().stream().anyMatch(f -> f.formula() != null || f.dateSpan() != null || f.decision() != null)) {
-                    var input = values(module.fields(), tx.select().from(table).where(ID.eq(id)).fetchSingle());
-                    module.compute(input);
-                    var calculated = new LinkedHashMap<org.jooq.Field<?>, Object>();
-                    for (var f : module.fields()) {
-                        if (f.formula() != null || f.dateSpan() != null) {
-                            calculated.put(field(name("f_" + f.id()), BigDecimal.class),
-                                    input.containsKey(f.id()) ? new BigDecimal(input.get(f.id())) : null);
-                        } else if (f.decision() != null) {
-                            calculated.put(field(name("f_" + f.id()), String.class), input.get(f.id()));
-                        }
-                    }
-                    tx.update(table).set(calculated).where(ID.eq(id)).execute();
-                }
+                recompute(tx, app, module, id);
             }
             var stored = tx.select().from(table).where(ID.eq(id)).fetchSingle();
             var reminder = module.reminder();

@@ -75,7 +75,7 @@ final class Scenarios {
     Summary save(User owner, UUID sandbox, Save input) {
         owner.requireAdmin();
         Definition.checkLabel(input.title);
-        require(platform.db.fetchOne("select id from nf_app where id=?", input.app) != null, "请先保存应用草稿");
+        require(platform.db.fetchOne("select id from nf_app where id=? and deleted_at is null", input.app) != null, "请先保存应用草稿");
         var scenario = rehearsals.run(owner, sandbox, Scenarios::capture);
         UUID id = UUID.randomUUID();
         require(platform.db.execute("""
@@ -139,7 +139,7 @@ final class Scenarios {
                             var cmd = step.command;
                             var request = new Command(UUID.randomUUID(), 1, cmd.operation(), ids.get(cmd.id()), cmd.revision(),
                                     remap(module, cmd.values(), ids), cmd.action(),
-                                    remapDetails(module, cmd.details(), lineIds), cmd.amount(), cmd.reverses(), cmd.channel(), cmd.handoff());
+                                    remapDetails(module, cmd.details(), lineIds, ids), cmd.amount(), cmd.reverses(), cmd.channel(), cmd.handoff());
                             var actual = runtime.execute(users.get(step.login), session.app().id(), step.module, request);
                             if (step.error != null) {
                                 differences.add(label + "原预期拒绝，但现在成功");
@@ -149,8 +149,9 @@ final class Scenarios {
                             ids.put(expected.id(), actual.id());
                             mapDetailIds(module, expected, actual, lineIds);
                             if (!expected.state().equals(actual.state())) differences.add(label + expected.state() + " → " + actual.state());
-                            if (!remap(module, expected.values(), ids).equals(actual.values())
-                                    || !remapDetails(module, expected.details(), lineIds).equals(actual.details()))
+                            if (!remap(module, withoutNumbers(module, expected.values()), ids)
+                                    .equals(withoutNumbers(module, actual.values()))
+                                    || !remapDetails(module, expected.details(), lineIds, ids).equals(actual.details()))
                                 differences.add(label + "字段值或明细变化");
                             if (!expected.actions().equals(actual.actions())) differences.add(label + "可用动作 " + expected.actions() + " → " + actual.actions());
                             if (!Objects.equals(expected.position(), actual.position()) || !Objects.equals(expected.allocation(), actual.allocation())
@@ -179,6 +180,13 @@ final class Scenarios {
         }
     }
 
+    // 自动编号按实际日期和序号生成，不参与回放比较。
+    private static Map<String, String> withoutNumbers(Definition.Module module, Map<String, String> values) {
+        var copy = new LinkedHashMap<>(values);
+        module.fields().stream().filter(f -> f.numbering() != null).forEach(f -> copy.remove(f.id()));
+        return copy;
+    }
+
     private static Map<String, String> remap(Definition.Module module, Map<String, String> values, Map<UUID, UUID> ids) {
         var mapped = new LinkedHashMap<>(values);
         for (var f : module.fields()) {
@@ -192,13 +200,21 @@ final class Scenarios {
     }
 
     private static Map<String, List<Map<String, String>>> remapDetails(
-            Definition.Module module, Map<String, List<Map<String, String>>> details, Map<UUID, UUID> ids) {
+            Definition.Module module, Map<String, List<Map<String, String>>> details, Map<UUID, UUID> ids,
+            Map<UUID, UUID> records) {
         var mapped = new LinkedHashMap<String, List<Map<String, String>>>(details);
         for (var field : module.fields()) {
             if (field.type() != Definition.Kind.DETAIL || !details.containsKey(field.id())) continue;
             var rows = new ArrayList<Map<String, String>>();
             for (var row : details.get(field.id())) {
                 var values = new LinkedHashMap<>(row);
+                for (var column : field.columns()) {
+                    String ref = values.get(column.id());
+                    if (column.type() != Definition.Kind.REFERENCE || ref == null || ref.isBlank()) continue;
+                    var replacement = records.get(UUID.fromString(ref));
+                    require(replacement != null, column.label() + "：找不到对应的彩排记录");
+                    values.put(column.id(), replacement.toString());
+                }
                 String raw = values.get(DetailLines.ID);
                 if (raw != null) {
                     UUID id = UUID.fromString(raw);

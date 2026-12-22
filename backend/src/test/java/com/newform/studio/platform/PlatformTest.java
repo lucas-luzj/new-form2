@@ -120,19 +120,13 @@ class PlatformTest {
     }
 
     @Test
-    void publishedPatternsCannotBeUnboundOrBypassedByOrdinaryActions() {
+    void patternsCannotBeBypassedByOrdinaryActions() {
         var source = approval("5000").modules().getFirst();
         var pattern = new BusinessPattern(BusinessPattern.Kind.APPROVAL, 1, false, false);
         java.util.function.Function<List<Action>, Definition> bind = actions -> new Definition(1, "审批",
                 List.of(new Module(source.id(), source.name(), source.fields(), source.states(), actions,
                         "*", "*", Scope.ALL, null, null, null, null, List.of(), pattern)));
-        var published = bind.apply(source.actions());
-        published.validate();
-        var revised = bind.apply(approval("10000").modules().getFirst().actions());
-        revised.validate();
-        revised.checkUpgrade(published);
-        assertThatThrownBy(() -> approval("10000").checkUpgrade(published)).hasMessageContaining("业务模式");
-        assertThatThrownBy(() -> published.checkUpgrade(approval("5000"))).hasMessageContaining("业务模式");
+        bind.apply(source.actions()).validate();
         var direct = new Action("绕过", "草稿", "已批准", "*", null);
         assertThatThrownBy(() -> bind.apply(List.of(source.actions().getFirst(), direct)).validate())
                 .hasMessageContaining("审批模式");
@@ -270,8 +264,6 @@ class PlatformTest {
                 assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(stale.id(), "改名", false)))
                         .hasMessageContaining("草稿已变化");
                 assertThat(store.apps(admin, false).getFirst().definition().module("equipment").field("title").label()).isEqualTo("名称");
-                assertThatThrownBy(() -> store.save(admin, new Save(id, 2, repair("新名称", Kind.NUMBER)), true))
-                        .isInstanceOf(IllegalArgumentException.class);
                 store.save(admin, new Save(id, 2, repair("新名称", Kind.TEXT)), true);
                 assertThatThrownBy(() -> runtime.list(worker, id, "job", 1)).isInstanceOf(ResponseStatusException.class);
                 var reopened = TestDatabase.open(scoped);
@@ -294,9 +286,11 @@ class PlatformTest {
                 verifyNotifications(store, admin, worker, other);
                 verifyRehearsal(store, admin, worker, id);
                 verifyRehearsalDetails(store, admin);
+                verifyInventory(store, runtime, admin);
                 verifyCalculationsAndBatch(store, runtime, admin, worker);
                 verifyDecisions(store, runtime, admin, worker);
                 verifyConversion(store, runtime, admin, worker);
+                verifySchemaChanges(reviews, store, runtime, admin, worker);
                 verifyDimensionsAndDeadlines(store, runtime, admin, worker, other);
                 verifyLinkedReminders(store, runtime, admin, worker);
                 verifyVisitNotes(store, admin);
@@ -365,22 +359,32 @@ class PlatformTest {
         var model = mock(ModelDrafts.class);
         var mapper = new JsonMapper();
         var draft = mapper.readValue("""
-                {"bdl":1,"name":"延期","modules":[{"id":"request","name":"申请",
+                {"reply":"已起草","name":"延期","modules":[{"id":"request","name":"申请",
                  "fields":[{"id":"reason","label":"原因","type":"TEXT","required":true,"options":[]}],
-                 "states":["草稿"],"actions":[],"readRole":"","writeRole":"","scope":"OWN"}]}
+                 "states":["草稿"],"actions":[],"readRole":"主管","scope":"ALL"}],
+                 "decisions":[{"question":"按什么日历？","answer":"工作日"}]}
                 """, ObjectNode.class);
-        when(model.propose(anyString(), eq(source))).thenReturn(draft);
+        when(model.converse(anyList(), anyBoolean(), any()))
+                .thenReturn(new ModelDrafts.Completion(draft.toString(), false));
         var session = new MockHttpSession();
         session.setAttribute("user", admin.id());
         var controller = new WorkspaceController(TestDatabase.dataSource(url), mapper, model);
-        var prompt = new WorkspaceController.Prompt(source);
-        var result = controller.propose(session, prompt);
+        var released = new WorkspaceController.Released(null, 0);
+        var events = new java.util.ArrayList<Map<String, Object>>();
+        var empty = new Definition(1, "新应用", List.of());
+        controller.assist(admin, ask(empty, source), released, events::add);
+        var result = (Definition) events.getLast().get("definition");
         assertThat(result.source()).isEqualTo(source);
-        assertThat(result.decisions()).containsExactly(new Decision("按自然日还是工作日？是否包含申请当天？",
-                "", null, "延期超过 3 天"));
+        assertThat(result.decisions()).containsExactly(new Decision("按什么日历？", ""),
+                new Decision("按自然日还是工作日？是否包含申请当天？", "", null, "延期超过 3 天"));
+        assertThat(result.modules().getFirst().readRole()).isEmpty();
+        assertThat(result.modules().getFirst().scope()).isEqualTo(Scope.OWN);
         assertThatThrownBy(result::requireResolved).hasMessageContaining("E050");
-        draft.putArray("decisions").addObject().put("question", "按什么日历？").put("answer", "工作日");
-        assertThatThrownBy(() -> controller.propose(session, prompt)).isInstanceOf(ResponseStatusException.class);
+
+        when(model.converse(anyList(), anyBoolean(), any()))
+                .thenThrow(new ResponseStatusException(org.springframework.http.HttpStatus.BAD_GATEWAY, "模型请求失败"));
+        controller.assist(admin, ask(empty, source), released, events::add);
+        assertThat(events.getLast()).containsEntry("type", "error").containsEntry("message", "模型请求失败");
         var calls = controller.accessAudit(session, new AccessAudit.Query(null, admin.login(), null, null, null, null));
         assertThat(calls).hasSize(4).allSatisfy(event -> {
             assertThat(event.event()).isEqualTo("MODEL");
@@ -389,24 +393,28 @@ class PlatformTest {
         assertThat(calls.getFirst().detail()).contains("失败", "502");
         assertThat(calls.get(2).detail()).contains("尚未人工确认");
         assertThat(calls.getFirst().trace()).isEqualTo(calls.get(1).trace()).isNotEqualTo(calls.get(2).trace());
-        var simple = "仓库管理，先增加一个物品资料记录";
-        var warehouse = mapper.readValue("""
-                {"bdl":1,"name":"仓库管理","version":"1.0","modules":[{"id":"item","name":"物品资料",
+
+        var warehouse = """
+                {"reply":"好的","modules":[{"id":"item","name":"物品资料","version":"1.0",
                  "fields":[{"id":"name","label":"物品名称","type":"TEXT","required":true,"description":"物品名称"}],
-                 "states":["正常"],"actions":[],"readRole":"","writeRole":"","scope":"OWN","notes":"自动生成"}]}
-                """, ObjectNode.class);
-        when(model.propose(anyString(), eq(simple))).thenReturn(warehouse);
-        var warehouseDraft = controller.propose(session, new WorkspaceController.Prompt(simple));
-        assertThat(warehouseDraft.name()).isEqualTo("仓库管理");
-        assertThat(warehouseDraft.modules()).hasSize(1);
-        var invalid = mapper.readValue("""
-                {"bdl":1,"name":"仓库管理","modules":[{"id":"item","name":"物品资料","fields":[],
-                 "states":["正常"],"actions":[],"readRole":"","writeRole":"","scope":"OWN"}]}
-                """, ObjectNode.class);
-        when(model.propose(anyString(), eq("仓库管理"))).thenReturn(invalid);
-        assertThatThrownBy(() -> controller.propose(session, new WorkspaceController.Prompt("仓库管理")))
-                .isInstanceOfSatisfying(ResponseStatusException.class,
-                        e -> assertThat(e.getReason()).contains("未通过业务校验", "物品资料字段标识数量必须在 1 至 60 之间"));
+                 "states":["正常"],"actions":[],"notes":"自动生成"}]}
+                """;
+        var invalid = """
+                {"modules":[{"id":"item","name":"物品资料","fields":[],"states":["正常"],"actions":[]}]}
+                """;
+        reset(model);
+        when(model.converse(anyList(), anyBoolean(), any())).thenReturn(new ModelDrafts.Completion(warehouse, false));
+        controller.assist(admin, ask(empty, "仓库管理，先增加一个物品资料记录"), released, events::add);
+        assertThat(((Definition) events.getLast().get("definition")).modules()).hasSize(1);
+        when(model.converse(anyList(), anyBoolean(), any())).thenReturn(new ModelDrafts.Completion(invalid, false));
+        controller.assist(admin, ask(empty, "仓库管理"), released, events::add);
+        assertThat(events.getLast()).containsEntry("type", "failed");
+        assertThat(events.getLast().get("issues").toString()).contains("物品资料字段标识数量必须在 1 至 60 之间");
+        verify(model, times(1 + DesignChat.ATTEMPTS)).converse(anyList(), anyBoolean(), any());
+    }
+
+    private static DesignChat.Request ask(Definition definition, String text) {
+        return new DesignChat.Request(null, definition, List.of(new DesignChat.Message("user", text)), false);
     }
 
     private void verifyVisitNotes(Platform store, Platform.User admin) {
@@ -1220,7 +1228,8 @@ class PlatformTest {
             assertThatThrownBy(() -> runtime.execute(admin,app,"ticket",new Command(UUID.randomUUID(),1,Operation.REVERSE,
                     row.id(),returned.revision(),Map.of(),null,Map.of(),null,returned.revision()))).hasMessageContaining("原票");
             var other = method == RefundPolicy.Method.PRORATE ? RefundPolicy.Method.REPRICE : RefundPolicy.Method.PRORATE;
-            assertThatThrownBy(() -> store.save(admin,new Save(app,1,rules.apply(other)),true)).hasMessageContaining("分账绑定");
+            assertThat(SchemaChange.plan(store.db, app, rules.apply(method), rules.apply(other), null).impacts())
+                    .extracting(SchemaChange.Impact::item).contains("分账规则");
             var done = runtime.execute(worker,app,"ticket",act(returned,"退货","2"));
             assertThat(done.position().refundDue()).isEqualTo("540");
             assertThat(done.position().balances()).isEqualTo(Map.of("可售","7","已售","0","待检","3"));
@@ -2002,7 +2011,6 @@ class PlatformTest {
         var removed = new Module("service", "维护", service.fields(), service.states(),
                 List.of(service.actions().getLast()), "*", "*", Scope.ALL);
         var invalid = new Definition(1, "资产巡检", List.of(disabled, removed));
-        assertThatThrownBy(() -> store.save(admin, new Save(id, 1, invalid), true)).hasMessageContaining("不能删除");
         var report = reviews.prepare(admin, new Save(id, 1, new Definition(1, "资产巡检", List.of(disabled, service))));
         assertThat(report.cases().getFirst().differences()).isEqualTo(comparison.draft());
         assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(report.id(), "关闭回收", false)))
@@ -2311,10 +2319,147 @@ class PlatformTest {
                 List.of(new AppPackages.Example("缺少原单", orphan))))).hasMessageContaining("案例格式不完整：缺少原单");
     }
 
+    private Module stockDocument(String key, String title, String prefix, Direction direction) {
+        var columns = List.of(
+                new Field("item", "物品", Kind.REFERENCE, true, List.of(), "goods"),
+                new Field("spec", "规格", Kind.TEXT, false, List.of(), null, "", List.of(), null, null, null, null,
+                        null, null, new Carry("item", "spec", false), null),
+                new Field("price", "单价", Kind.NUMBER, false, List.of(), null, "", List.of(), null, null, null,
+                        null, null, null, new Carry("item", "price", true), null),
+                new Field("qty", "数量", Kind.NUMBER, true, List.of(), null),
+                new Field("amount", "金额", Kind.FORMULA, false, List.of(), null, "", List.of(), null,
+                        new Formula("qty", Arithmetic.MULTIPLY, "price")));
+        return new Module(key, title, List.of(
+                new Field("code", "单号", Kind.TEXT, false, List.of(), null, "", List.of(), null, null, null, null,
+                        null, null, null, new Numbering(prefix)),
+                new Field("lines", "明细", Kind.DETAIL, true, List.of(), null, "", columns, "amount")),
+                List.of("草稿", "已过账"), List.of(
+                new Action("过账", "草稿", "已过账", "*", null, null, null, List.of(), false,
+                        new StockEffect("lines", "item", "qty", "stock", direction)),
+                new Action("撤销", "已过账", "草稿", "*", null, null, null, List.of(), false,
+                        new StockEffect(null, null, null, null, Direction.REVERSE))),
+                "*", "*", Scope.ALL);
+    }
+
+    private void verifyInventory(Platform store, Records runtime, Platform.User admin) {
+        var goods = new Module("goods", "物品资料", List.of(
+                new Field("title", "名称", Kind.TEXT, true, List.of(), null),
+                new Field("spec", "规格", Kind.TEXT, false, List.of(), null),
+                new Field("price", "参考价", Kind.NUMBER, false, List.of(), null),
+                new Field("stock", "库存", Kind.NUMBER, false, List.of(), null)),
+                List.of("在用"), List.of(), "*", "*", Scope.ALL);
+        var definition = new Definition(1, "经销存", List.of(goods,
+                stockDocument("receipt", "入库单", "RK", Direction.IN),
+                stockDocument("issue", "出库单", "CK", Direction.OUT)));
+        var app = store.save(admin, new Save(null, 0, definition), true).id();
+        var bolt = runtime.execute(admin, app, "goods", create(Map.of("title", "螺栓", "spec", "M8", "price", "2", "stock", "5")));
+        var item = bolt.id().toString();
+
+        assertThatThrownBy(() -> runtime.execute(admin, app, "receipt", new Command(UUID.randomUUID(), 1,
+                Operation.CREATE, null, 0, Map.of("code", "X"), null,
+                Map.of("lines", List.of(Map.of("item", item, "qty", "1")))))).hasMessageContaining("自动编号");
+        var receipt = runtime.execute(admin, app, "receipt", new Command(UUID.randomUUID(), 1, Operation.CREATE, null,
+                0, Map.of(), null, Map.of("lines", List.of(
+                Map.of("item", item, "qty", "3"),
+                Map.of("item", item, "qty", "2", "price", "2.5", "spec", "伪造", "amount", "999")))));
+        assertThat(receipt.values().get("code")).matches("RK\\d{8}-0001");
+        assertThat(receipt.values().get("lines")).isEqualTo("11");
+        assertThat(receipt.details().get("lines")).extracting(l -> l.get("spec"), l -> l.get("price"), l -> l.get("amount"))
+                .containsExactly(tuple("M8", "2", "6"), tuple("M8", "2.5", "5"));
+
+        var posted = runtime.execute(admin, app, "receipt", act(receipt, "过账", null));
+        assertThat(runtime.list(admin, app, "goods", 1).getFirst().values()).containsEntry("stock", "10");
+        assertThat(runtime.history(admin, app, "goods", 1, bolt.id())).extracting(Records.Event::operation)
+                .anyMatch(o -> o.startsWith("库存 +3（入库单 RK"));
+        var current = runtime.list(admin, app, "goods", 1).getFirst();
+        assertThatThrownBy(() -> runtime.execute(admin, app, "goods", new Command(UUID.randomUUID(), 1,
+                Operation.UPDATE, current.id(), current.revision(), Map.of("stock", "100"), null)))
+                .hasMessageContaining("过账维护");
+
+        var issue = runtime.execute(admin, app, "issue", new Command(UUID.randomUUID(), 1, Operation.CREATE, null, 0,
+                Map.of(), null, Map.of("lines", List.of(Map.of("item", item, "qty", "11")))));
+        assertThatThrownBy(() -> runtime.execute(admin, app, "issue", act(issue, "过账", null)))
+                .hasMessageContaining("第 1 行「螺栓」库存不足");
+        var fewer = runtime.execute(admin, app, "issue", new Command(UUID.randomUUID(), 1, Operation.UPDATE, issue.id(),
+                issue.revision(), Map.of(), null, Map.of("lines", List.of(Map.of("item", item, "qty", "4")))));
+        var shipped = runtime.execute(admin, app, "issue", act(fewer, "过账", null));
+        assertThat(runtime.list(admin, app, "goods", 1).getFirst().values()).containsEntry("stock", "6");
+
+        var reopened = runtime.execute(admin, app, "receipt", act(posted, "撤销", null));
+        assertThat(runtime.list(admin, app, "goods", 1).getFirst().values()).containsEntry("stock", "1");
+        runtime.execute(admin, app, "issue", act(shipped, "撤销", null));
+        assertThat(runtime.list(admin, app, "goods", 1).getFirst().values()).containsEntry("stock", "5");
+
+        var renamed = runtime.list(admin, app, "goods", 1).getFirst();
+        runtime.execute(admin, app, "goods", new Command(UUID.randomUUID(), 1, Operation.UPDATE, renamed.id(),
+                renamed.revision(), Map.of("spec", "M10"), null));
+        var line = reopened.details().get("lines").getFirst();
+        var edited = runtime.execute(admin, app, "receipt", new Command(UUID.randomUUID(), 1, Operation.UPDATE,
+                reopened.id(), reopened.revision(), Map.of(), null, Map.of("lines", List.of(
+                Map.of(DetailLines.ID, line.get(DetailLines.ID), "item", item, "qty", "4", "price", "2")))));
+        assertThat(edited.details().get("lines").getFirst()).containsEntry("spec", "M8").containsEntry("amount", "8");
+
+        var receiptModule = definition.module("receipt");
+        var detail = receiptModule.field("lines");
+        var columns = new java.util.ArrayList<>(detail.columns());
+        columns.add(new Field("note", "备注", Kind.TEXT, false, List.of(), null));
+        var extended = new Module("receipt", "入库单", List.of(receiptModule.field("code"),
+                new Field("lines", "明细", Kind.DETAIL, true, List.of(), null, "", columns, "amount")),
+                receiptModule.states(), receiptModule.actions(), "*", "*", Scope.ALL);
+        var upgraded = new Definition(1, "经销存", List.of(goods, extended, definition.module("issue")));
+        store.save(admin, new Save(app, 1, upgraded), true);
+        assertThat(runtime.list(admin, app, "receipt", 2).getFirst().details().get("lines").getFirst())
+                .containsEntry("spec", "M8");
+    }
+
     private Definition quotes(Kind type) {
         return new Definition(1, "商机", List.of(new Module("offer", "报价",
                 List.of(new Field("value", "预计金额", type, false, List.of(), null)), List.of("登记"),
                 List.of(), "*", "*", Scope.ALL)));
+    }
+
+    private void verifySchemaChanges(ReleaseReview reviews, Platform store, Records runtime, Platform.User admin,
+                                     Platform.User worker) {
+        var price = new Field("price", "单价", Kind.NUMBER, false, List.of(), null);
+        var count = new Field("qty", "数量", Kind.NUMBER, false, List.of(), null);
+        var memo = new Field("memo", "备注", Kind.TEXT, false, List.of(), null);
+        var order = new Module("order", "订单", List.of(price, count, memo), List.of("登记"), List.of(),
+                "*", "*", Scope.ALL);
+        var scrap = new Module("scrap", "废弃模块", List.of(memo), List.of("登记"), List.of(), "*", "*", Scope.ALL);
+        var app = store.save(admin, new Save(null, 0, new Definition(1, "改版验证", List.of(order, scrap))), true);
+        runtime.execute(worker, app.id(), "order", create(Map.of("price", "3", "qty", "4", "memo", "旧备注")));
+        runtime.execute(worker, app.id(), "scrap", create(Map.of("memo", "垃圾")));
+
+        var total = new Field("total", "金额", Kind.FORMULA, false, List.of(), null, "", List.of(), null,
+                new Formula("price", Arithmetic.MULTIPLY, "qty"));
+        var next = new Definition(1, "改版验证", List.of(new Module("order", "订单", List.of(price, count, total),
+                List.of("登记"), List.of(), "*", "*", Scope.ALL)));
+        var review = reviews.prepare(admin, new Save(app.id(), app.revision(), next));
+        assertThat(review.impacts()).extracting(SchemaChange.Impact::item, SchemaChange.Impact::records)
+                .containsExactlyInAnyOrder(org.assertj.core.groups.Tuple.tuple("备注", 1),
+                        org.assertj.core.groups.Tuple.tuple("计算字段", 1),
+                        org.assertj.core.groups.Tuple.tuple("删除模块", 1));
+        assertThatThrownBy(() -> reviews.approve(admin, new ReleaseReview.Approval(review.id(), "调整结构", true)))
+                .hasMessageContaining("影响范围");
+        var published = reviews.approve(admin, new ReleaseReview.Approval(review.id(), "调整结构", true, true));
+        assertThat(runtime.list(worker, app.id(), "order", published.active())).singleElement()
+                .satisfies(row -> assertThat(row.values()).containsEntry("total", "12").doesNotContainKey("memo"));
+        assertThatThrownBy(() -> store.db.fetchCount(Records.tableFor(app.id(), scrap)))
+                .isInstanceOf(org.jooq.exception.DataAccessException.class);
+
+        var removal = store.removal(admin, app.id());
+        assertThat(removal.impacts()).extracting(SchemaChange.Impact::module, SchemaChange.Impact::records)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("订单", 1));
+        assertThatThrownBy(() -> store.removal(worker, app.id())).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> store.delete(admin, app.id(),
+                new Platform.Removal(app.id(), "改版", removal.revision(), List.of()))).hasMessageContaining("应用名称");
+        store.delete(admin, app.id(), removal);
+        assertThat(store.apps(admin, true)).noneMatch(item -> item.id().equals(app.id()));
+        assertThat(store.apps(worker, false)).noneMatch(item -> item.id().equals(app.id()));
+        assertThatThrownBy(() -> store.db.fetchCount(Records.tableFor(app.id(), order)))
+                .isInstanceOf(org.jooq.exception.DataAccessException.class);
+        assertThatThrownBy(() -> store.save(admin, new Save(app.id(), removal.revision() + 1, next), false))
+                .isInstanceOf(ResponseStatusException.class);
     }
 
     private void verifyConversion(Platform store, Records runtime, Platform.User admin, Platform.User worker) {
@@ -2327,7 +2472,10 @@ class PlatformTest {
                 from generate_series(1,1000) n
                 """, Records.tableFor(id, original.module("offer")), org.jooq.impl.DSL.val(worker.id())).execute();
         var candidate = new Save(id, 1, quotes(Kind.NUMBER));
-        assertThatThrownBy(() -> store.save(admin, candidate, true)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(SchemaChange.plan(store.db, id, original, candidate.definition(), null).impacts())
+                .extracting(SchemaChange.Impact::item, SchemaChange.Impact::effect, SchemaChange.Impact::records)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("预计金额",
+                        "类型由单行文本改为数字，已有值转换，其中 2 条无法转换将清空", 999));
         assertThatThrownBy(() -> store.review(worker, candidate)).isInstanceOf(ResponseStatusException.class);
         var preview = store.review(admin, candidate);
         assertThat(preview.converted()).isEqualTo(997);

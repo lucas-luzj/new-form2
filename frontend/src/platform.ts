@@ -14,6 +14,44 @@ export interface Field {
   file?: { accept: (keyof typeof formats)[]; maxSizeKB: number; multiple: boolean } | null
   decision?: DecisionTable | null
   snapshot?: { action: string; source: string } | null
+  lookup?: { column: string; field: string; editable?: boolean } | null
+  numbering?: { prefix: string } | null
+}
+export const directions = { IN: '入库（增加）', OUT: '出库（扣减，不允许为负）', REVERSE: '撤销本单过账' }
+export interface StockEffect {
+  detail: string | null; item: string | null; quantity: string | null; target: string | null; direction: keyof typeof directions
+}
+/** 按 6 位小数定点解析，非法输入返回 null。 */
+export function scaled(value: string) {
+  const match = /^\s*(-?)(\d*)(?:\.(\d*))?\s*$/.exec(value)
+  if (!match || !(match[2] || match[3])) return null
+  const units = BigInt((match[2] || '0') + (match[3] ?? '').padEnd(6, '0').slice(0, 6))
+  return match[1] ? -units : units
+}
+export function decimal(units: bigint) {
+  const digits = (units < 0n ? -units : units).toString().padStart(7, '0')
+  return (units < 0n ? '-' : '') + `${digits.slice(0, -6)}.${digits.slice(-6)}`.replace(/\.?0+$/, '')
+}
+function roundDivide(n: bigint, d: bigint) {
+  const abs = (x: bigint) => x < 0n ? -x : x
+  const quotient = n / d
+  return abs(n % d) * 2n >= abs(d) ? quotient + ((n < 0n) === (d < 0n) ? 1n : -1n) : quotient
+}
+/** 预览明细行的计算列，规则与服务端一致（四舍五入到 6 位）。 */
+export function lineValues(detail: Field, line: Record<string, string>) {
+  const result: Record<string, string> = { ...line }
+  for (const column of detail.columns) {
+    if (column.type !== 'FORMULA' || !column.formula) continue
+    const a = scaled(result[column.formula.left] ?? '')
+    const b = scaled(result[column.formula.right] ?? '')
+    const op = column.formula.op
+    const value = a === null || b === null || (op === 'DIVIDE' && b === 0n) ? null
+      : op === 'ADD' ? a + b : op === 'SUBTRACT' ? a - b
+        : op === 'MULTIPLY' ? roundDivide(a * b, 1000000n) : roundDivide(a * 1000000n, b)
+    if (value === null) delete result[column.id]
+    else result[column.id] = decimal(value)
+  }
+  return result
 }
 export interface Rule { field: string; op: keyof typeof operators; value: string }
 export interface DecisionTable { hit: 'FIRST' | 'UNIQUE'; rows: { conditions: Rule[]; result: string }[]; fallback: string }
@@ -47,6 +85,7 @@ export interface Action {
   transitions?: { field: string; from: string; to: string }[]
   aiExposed?: boolean
   approval?: { approved: string; steps: Step[]; partial?: boolean } | null
+  stock?: StockEffect | null
 }
 export interface Columns { order: string[]; hidden: string[] }
 export interface Layout extends Columns { view: 'DESKTOP' | 'CARD'; role: string }
@@ -102,10 +141,13 @@ export interface Report {
 }
 export interface ReportGroup { key: string | null; month: string | null }
 export interface Application { id: string | null; revision: number; active: number; definition: Definition; blockedCreates?: string[] }
+export interface Impact { module: string; item: string; effect: string; records: number }
+export interface Removal { id: string; name: string; revision: number; impacts: Impact[] }
 export interface ReleaseReview {
   id: string; active: number; waiting: number; changes: string[]
   cases: { title: string; steps: number; differences: string[] }[]
   signer?: string | null; signoff?: Signoff | null
+  impacts?: Impact[]
 }
 export interface Signoff { reason: string; approved: boolean | null; note: string | null; decidedAt: string | null }
 export interface Version {
@@ -177,7 +219,14 @@ export function explain(module: Module, action: Action) {
   }
   const changes = action.transitions?.map(t => `${module.fields.find(f=>f.id===t.field)?.label || '未选择维度'}：${t.from} → ${t.to}`)
   const captures = module.fields.filter(f => f.snapshot?.action===action.name).map(f => f.label)
-  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}。`
+  const posting = action.stock ? stockText(module, action.stock) : ''
+  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}${posting}。`
+}
+function stockText(module: Module, stock: StockEffect) {
+  if (stock.direction === 'REVERSE') return '，并撤销本单已过账的库存变动'
+  const detail = module.fields.find(f => f.id === stock.detail)
+  const label = (id: string | null) => detail?.columns.find(c => c.id === id)?.label || '未选择列'
+  return `，并按「${detail?.label || '未选择明细'}」每行的「${label(stock.quantity)}」${stock.direction === 'IN' ? '增加' : '扣减'}所选「${label(stock.item)}」的库存`
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
@@ -191,6 +240,37 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   const data = await response.json()
   if (!response.ok) throw new Error(data.message || `操作失败 (${response.status})`)
   return data
+}
+
+export interface ChatMessage { role: 'user' | 'assistant'; content: string }
+export type AssistEvent =
+  | { type: 'attempt'; n: number; max: number }
+  | { type: 'thinking'; text: string }
+  | { type: 'progress'; chars: number }
+  | { type: 'issues'; n: number; list: string[] }
+  | { type: 'result'; reply: string; definition?: Definition; changes: string[]; notes: string[] }
+  | { type: 'failed'; message: string; issues: string[]; reply: string }
+  | { type: 'error'; message: string }
+
+export async function assist(body: { app: string | null; definition: Definition; messages: ChatMessage[]; thinking: boolean },
+  signal: AbortSignal, receive: (event: AssistEvent) => void) {
+  const response = await fetch('/api/platform/assist', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
+  })
+  const type = response.headers.get('content-type') ?? ''
+  if (!response.ok || !response.body || !type.includes('ndjson')) {
+    const data = type.includes('application/json') ? await response.json() : null
+    throw new Error(data?.message || '无法连接平台服务')
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    const lines = (buffer + (value ?? '') + (done ? '\n' : '')).split('\n')
+    buffer = lines.pop()!
+    for (const line of lines) if (line.trim()) receive(JSON.parse(line))
+    if (done) return
+  }
 }
 
 export function downloadDefinition(definition: Definition) {

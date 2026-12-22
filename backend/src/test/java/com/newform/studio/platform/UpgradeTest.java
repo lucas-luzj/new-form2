@@ -52,7 +52,10 @@ class UpgradeTest {
                         List.of("草稿", "待审", "通过"), List.of(new Action("提交", "草稿", "待审", "*", null, null, flow)),
                         "*", "*", Scope.ALL, new Ledger("ref", "amount", "items", "元", List.of("可用", "冻结", "已用"),
                         new Reservation(null, null)));
+                // 造数据使用当前代码，临时补上它读取的新列，升级迁移前移除。
+                db.execute("alter table nf_app add column deleted_at timestamptz");
                 UUID app = old.save(admin, new Platform.Save(null, 0, new Definition(1, "升级测试", List.of(budget, bill))), true).id();
+                db.execute("alter table nf_app drop column deleted_at");
                 UUID resource = UUID.randomUUID(), record = UUID.randomUUID(), process = UUID.randomUUID(), attachment = UUID.randomUUID();
                 var lines = DSL.table(DSL.name(db.fetchSingle("select tablename from pg_tables where schemaname=current_schema() and tablename like 'lines_%'")
                         .get(0, String.class)));

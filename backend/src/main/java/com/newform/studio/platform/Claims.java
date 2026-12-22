@@ -85,13 +85,6 @@ final class Claims {
         }
     }
 
-    static void checkBindings(DSLContext tx, UUID app, Definition next) {
-        for (var r : tx.fetch("select distinct source_module,source_action from nf_claim where app_id=? and idle_days is not null", app)) {
-            require(next.module(r.get(0, String.class)).actions().stream().anyMatch(a -> a.name().equals(r.get(1))),
-                    "仍有领取记录按此动作计算空闲时间，不能删除或改名");
-        }
-    }
-
     private static final String DUE = """
             idle_days is not null
             and ?::timestamptz >= claimed_at + hold_days * interval '24 hours'

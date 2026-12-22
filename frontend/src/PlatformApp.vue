@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Box, Check, Collection, Connection, EditPen, Grid, MagicStick, Plus, Right, SwitchButton, Tickets, Upload, User as UserIcon, VideoPlay } from '@element-plus/icons-vue'
+import { Box, Check, Collection, Connection, Delete, EditPen, Grid, MagicStick, Plus, Right, SwitchButton, Tickets, Upload, User as UserIcon, VideoPlay } from '@element-plus/icons-vue'
 import Designer from './Designer.vue'
 import Runtime from './Runtime.vue'
 import Notifications from './Notifications.vue'
@@ -8,7 +8,7 @@ import AccessAudit from './AccessAudit.vue'
 import ReleaseSignoffs from './ReleaseSignoffs.vue'
 import ModelSettings from './ModelSettings.vue'
 import Settings from './Settings.vue'
-import { api, fresh, type Application, type Definition, type Identity, type Todo, type User } from './platform'
+import { api, fresh, type Application, type Definition, type Identity, type Removal, type Todo, type User } from './platform'
 import { templates } from './templates'
 
 interface Delegation { principal: string; delegate: string; role: string; expires: string }
@@ -22,7 +22,8 @@ const drafts = ref<Application[]>([])
 const design = ref<Application>()
 const running = ref<Application>()
 const panel = ref<HTMLDialogElement>()
-const mode = ref<'login' | 'users' | 'ai'>('login')
+const mode = ref<'login' | 'users'>('login')
+const assisting = ref(false)
 const members = ref<User[]>([])
 const identities = ref<Identity[]>([])
 const member = ref<User>()
@@ -33,9 +34,11 @@ const todos = ref<Todo[]>([])
 const focus = ref<Todo>()
 const identityIndex = computed(() => identities.value.findIndex(i => i.role===user.value?.role && i.department===user.value.department))
 const credentials = ref({ login: '', password: '', department: '', role: '' })
-const prompt = ref('')
 const importing = ref<HTMLInputElement>()
 const installing = ref(false)
+const removal = ref<Removal>()
+const removalDialog = ref<HTMLDialogElement>()
+const confirmName = ref('')
 const cards = [
   { icon: Connection, text: '关联客户资料和每次跟进，记录下次联系日期。' },
   { icon: Tickets, text: '按明细合计提交，同部门主管审批，超过 5000 还需总经理。请先添加相应成员。' },
@@ -125,15 +128,11 @@ function submit() {
       credentials.value = { login: '', password: '', department: '', role: '' }
       return
     }
-    if (mode.value === 'login') {
-      const account = session.value?.setup ? await api<User>('setup', credentials.value) : await api<User>('login', { login, password })
-      session.value = { setup: false, user: account }
-      credentials.value.password = ''
-      if (!account.admin) design.value = undefined
-      await reload()
-    } else {
-      design.value = fresh(await api<Definition>('propose', { text: prompt.value }))
-    }
+    const account = session.value?.setup ? await api<User>('setup', credentials.value) : await api<User>('login', { login, password })
+    session.value = { setup: false, user: account }
+    credentials.value.password = ''
+    if (!account.admin) design.value = undefined
+    await reload()
     panel.value?.close()
   })
 }
@@ -144,13 +143,34 @@ function logout() {
     members.value = []
     assigned.value = []
     member.value = focus.value = undefined
-    prompt.value = ''
+    for (const key of Object.keys(sessionStorage)) if (key.startsWith('newform.ai.')) sessionStorage.removeItem(key)
     await reload()
   })
 }
-function start(definition?: Definition) {
+function start(definition?: Definition, assistant = false) {
   error.value = ''
+  assisting.value = assistant
   design.value = fresh(definition)
+}
+function edit(app: Application) {
+  assisting.value = false
+  design.value = app
+}
+function askRemoval(app: Application) {
+  perform(async () => {
+    removal.value = await api<Removal>(`apps/${app.id}/removal`)
+    confirmName.value = ''
+    removalDialog.value?.showModal()
+  })
+}
+function removeApp() {
+  const target = removal.value
+  if (!target || confirmName.value !== target.name) return
+  perform(async () => {
+    await api(`apps/${target.id}/delete`, target)
+    removalDialog.value?.close()
+    await reload()
+  })
 }
 function chooseFile(install: boolean) {
   installing.value = install
@@ -167,7 +187,7 @@ function importFile(file: File) {
     })
     const data = await result.json()
     if (!result.ok) throw new Error(data.message || '无法读取应用定义')
-    if (install) design.value = data
+    if (install) edit(data)
     else start(data)
   })
 }
@@ -205,8 +225,8 @@ function home() {
       </div>
     </div></header>
     <main class="wrap" :inert="busy">
-      <p v-if="error && !panel?.open" role="alert" class="notice">{{ error }}</p>
-      <Designer v-if="design" :initial="design" :signed-in="!!user?.admin" @login="open('login')" @close="home" @saved="saved" />
+      <p v-if="error && !panel?.open && !removalDialog?.open" role="alert" class="notice">{{ error }}</p>
+      <Designer v-if="design" :initial="design" :signed-in="!!user?.admin" :assistant="assisting" @login="open('login')" @close="home" @saved="saved" />
       <Runtime v-else-if="running && user" :app="running" :user="user" :focus="focus" @close="home" />
       <template v-else>
         <div class="heading">
@@ -216,7 +236,7 @@ function home() {
             <input ref="importing" type="file" accept=".json" hidden @change="importing?.files?.[0] && importFile(importing.files[0])">
             <button v-if="user" :disabled="busy" @click="chooseFile(false)"><Upload />导入定义</button>
             <button v-if="user" :disabled="busy" @click="chooseFile(true)">安装应用包</button>
-            <button class="ai" @click="open(user ? 'ai' : 'login')"><MagicStick />AI 起草</button>
+            <button class="ai" @click="user ? start(undefined, true) : open('login')"><MagicStick />AI 起草</button>
             <button class="primary" @click="start()"><Plus />新建应用</button>
           </div>
         </div>
@@ -240,8 +260,9 @@ function home() {
               <h2>{{ app.definition.name }} <span class="badge">{{ app.active ? `v${app.active}` : '草稿' }}</span></h2>
               <p>{{ app.definition.modules.map(m=>m.name).join(' · ') }}</p>
               <div class="tabs">
-                <button v-if="user.admin" @click="design=app"><EditPen />设计</button>
+                <button v-if="user.admin" @click="edit(app)"><EditPen />设计</button>
                 <button v-if="app.active" class="primary" @click="running=published.find(a=>a.id===app.id)"><VideoPlay />运行</button>
+                <button v-if="user.admin" class="link" :disabled="busy" :aria-label="'删除应用 '+app.definition.name" @click="askRemoval(app)"><Delete />删除</button>
               </div>
             </article>
           </div>
@@ -268,14 +289,25 @@ function home() {
         </template>
       </template>
     </main>
+    <dialog ref="removalDialog" @cancel="busy && $event.preventDefault()" @close="error=''; removal=undefined">
+      <form v-if="removal" @submit.prevent="removeApp">
+        <h2>删除应用「{{ removal.name }}」</h2>
+        <p class="notice">应用及其全部设计、数据、附件和审批记录将被永久删除，无法恢复。</p>
+        <ul v-if="removal.impacts.length">
+          <li v-for="(impact, i) in removal.impacts" :key="i">「{{ impact.module }}」{{ impact.records }} 条记录</li>
+        </ul>
+        <p v-else>当前没有业务数据。</p>
+        <label>输入应用名称以确认<input v-model="confirmName" autocomplete="off" :placeholder="removal.name"></label>
+        <p v-if="error" role="alert" class="error">{{ error }}</p>
+        <div class="actions">
+          <button type="button" :disabled="busy" @click="removalDialog?.close()">取消</button>
+          <button class="primary" :disabled="busy || confirmName !== removal.name"><Delete />{{ busy ? '删除中…' : '永久删除' }}</button>
+        </div>
+      </form>
+    </dialog>
     <dialog ref="panel" @cancel="busy && $event.preventDefault()" @close="error=''; credentials.password=''">
       <form @submit.prevent="submit">
-        <h2>{{ mode==='users' ? '成员管理' : mode==='ai' ? '用业务描述起草应用' : session?.setup ? '创建首位管理员' : '登录' }}</h2>
-        <template v-if="mode==='ai'">
-          <p>仅将虚构需求发送给已配置的模型。返回内容需核对后单独发布。可在顶部“模型设置”中接入或测试 DeepSeek。</p>
-          <textarea v-model="prompt" required maxlength="4000" placeholder="例如：记录设备资料和维修工单。费用大于零才允许接单……"></textarea>
-        </template>
-        <template v-else>
+        <h2>{{ mode==='users' ? '成员管理' : session?.setup ? '创建首位管理员' : '登录' }}</h2>
           <div v-if="mode==='users' && !member" class="member-list">
             <div v-for="m in members" :key="m.id" class="row-line">
               <span>{{ m.login }} · {{ m.department }} · {{ m.role }}</span>
@@ -319,11 +351,10 @@ function home() {
               <label>岗位<input v-model.trim="credentials.role" required maxlength="40" placeholder="例如：主管"></label>
             </template>
           </fieldset>
-        </template>
         <p v-if="error" role="alert" class="error">{{ error }}</p>
         <div class="actions">
           <button type="button" :disabled="busy" @click="panel?.close()">关闭</button>
-          <button class="primary" :disabled="busy"><Check />{{ busy ? '处理中…' : member ? '添加身份' : mode==='users' ? '添加成员' : mode==='ai' ? '生成草稿' : '确认' }}</button>
+          <button class="primary" :disabled="busy"><Check />{{ busy ? '处理中…' : member ? '添加身份' : mode==='users' ? '添加成员' : '确认' }}</button>
         </div>
       </form>
     </dialog>

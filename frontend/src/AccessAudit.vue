@@ -6,7 +6,7 @@ const labels = {
   LOGIN: '登录', LOGOUT: '退出登录', SWITCH: '切换身份', CSV: '发起导出', PRINT: '发起打印',
   MEMBER: '新建成员', GRANT: '添加身份', REVOKE: '撤销身份', DELEGATE: '保存委托', UNDELEGATE: '撤销委托',
   DRAFT: '保存草稿', INSTALL: '安装应用包', REVIEW: '审阅发布', REQUEST: '发送复核', SIGNOFF: '发布复核',
-  CANCEL: '取消审阅', RELEASE: '激活版本', MODEL: '模型提议',
+  CANCEL: '取消审阅', RELEASE: '激活版本', MODEL: '模型提议', DELETE: '删除应用',
 }
 interface Event {
   seq: number; time: string; login: string; department: string; role: string

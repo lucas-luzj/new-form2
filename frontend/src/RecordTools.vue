@@ -15,10 +15,10 @@ const text = ref('')
 const error = ref('')
 const busy = ref(false)
 const numeric = computed(() => props.module.fields.filter(f => f.type==='NUMBER' || f.type==='FORMULA' || f.type==='DURATION' || f.total))
-const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !['FORMULA', 'DURATION', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
-const canImport = computed(() => props.canCreate && writable.value.length && !props.module.fields.some(f => f.required && !writable.value.includes(f)))
+const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !f.numbering && !['FORMULA', 'DURATION', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
+const canImport = computed(() => props.canCreate && writable.value.length && !props.module.fields.some(f => f.required && !f.numbering && !writable.value.includes(f)))
 const headers = computed(() => writable.value.flatMap(f => f.type === 'DETAIL'
-  ? f.columns.map(c => `${f.label}.1.${c.label}`) : [f.label]))
+  ? f.columns.filter(c => c.type !== 'FORMULA' && !(c.lookup && !c.lookup.editable)).map(c => `${f.label}.1.${c.label}`) : [f.label]))
 const references = computed(() => writable.value.filter(f => f.type === 'REFERENCE').map(field => ({
   field, options: props.modules.find(m => m.id === field.target)?.fields.filter(f => f.type === 'TEXT') ?? [],
 })).filter(item => item.options.length))

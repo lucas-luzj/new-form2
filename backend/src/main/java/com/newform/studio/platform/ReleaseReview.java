@@ -3,6 +3,7 @@ package com.newform.studio.platform;
 import com.newform.studio.platform.Definition.Action;
 import com.newform.studio.platform.Definition.Module;
 import com.newform.studio.platform.Platform.User;
+import org.jooq.DSLContext;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -13,8 +14,17 @@ import static com.newform.studio.platform.Definition.require;
 
 final class ReleaseReview {
     record Case(String title, int steps, List<String> differences) {}
-    record Report(UUID id, int active, int waiting, List<String> changes, List<Case> cases, String signer, Signoff signoff) {}
-    record Approval(UUID id, String reason, boolean acceptDifferences) {}
+    record Report(UUID id, int active, int waiting, List<String> changes, List<Case> cases, String signer, Signoff signoff,
+                  List<SchemaChange.Impact> impacts) {
+        Report {
+            if (impacts == null) impacts = List.of();
+        }
+    }
+    record Approval(UUID id, String reason, boolean acceptDifferences, boolean acceptImpact) {
+        Approval(UUID id, String reason, boolean acceptDifferences) {
+            this(id, reason, acceptDifferences, false);
+        }
+    }
     record Request(String reason) {}
     record Signoff(String reason, Boolean approved, String note, String decidedAt) {}
     record Assignment(String application, String author, String reason, String expires, Report report) {}
@@ -38,12 +48,13 @@ final class ReleaseReview {
         int waiting = 0;
         Definition previous = null;
         var cases = new ArrayList<Case>();
+        List<SchemaChange.Impact> impacts = List.of();
         if (candidate.id() == null) {
             require(candidate.revision() == 0 && candidate.conversion() == null, "新应用不能指定旧版本或迁移");
         } else {
             var current = platform.db.fetchOne("""
                     select active, (select count(*) from nf_approval where app_id=a.id and outcome is null),package_id
-                    from nf_app a where id=? and revision=?
+                    from nf_app a where id=? and revision=? and deleted_at is null
                     """, candidate.id(), candidate.revision());
             require(current != null, "草稿已变化，请重新打开应用");
             if (current.get(2) != null) AppPackages.checkDependencies(platform.db, user, definition);
@@ -51,9 +62,7 @@ final class ReleaseReview {
             waiting = current.get(1, int.class);
             if (active > 0) {
                 previous = platform.release(platform.db, candidate.id(), active);
-                if (candidate.conversion() == null) definition.checkUpgrade(previous);
-                else Conversion.target(previous, definition);
-                Claims.checkBindings(platform.db, candidate.id(), definition);
+                impacts = impacts(platform.db, candidate, previous);
             } else require(candidate.conversion() == null, "未发布的应用不能迁移");
             for (var row : platform.db.fetch("select title,scenario from nf_scenario where app_id=? order by recorded_at", candidate.id())) {
                 var scenario = platform.mapper.readValue(row.get(1).toString(), Scenarios.Scenario.class);
@@ -67,7 +76,8 @@ final class ReleaseReview {
                     "select id from nf_user where login=? and id<>?", login, user.id()) != null,
                     "发布复核人须为其他已存在的成员，请核对账号：" + login);
         }
-        var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases, signer, null);
+        var report = new Report(UUID.randomUUID(), active, waiting, changes(previous, definition), cases, signer, null,
+                impacts);
         platform.db.transaction(c -> {
             var tx = c.dsl();
             tx.execute("insert into nf_release_review(id,reviewer,candidate,report) values(?,?,?::jsonb,?::jsonb)",
@@ -159,10 +169,12 @@ final class ReleaseReview {
                 require(Boolean.TRUE.equals(row.get(3, Boolean.class)), "未取得指定成员的复核同意");
                 require(reason.equals(row.get(2, String.class)), "发布原因与复核时不一致，请重新审阅");
                 var signature = new Signoff(reason, true, row.get(4, String.class), row.get(5, String.class));
-                report = new Report(report.id, report.active, report.waiting, report.changes, report.cases, report.signer, signature);
+                report = new Report(report.id, report.active, report.waiting, report.changes, report.cases, report.signer,
+                        signature, report.impacts);
             }
             require(approval.acceptDifferences || report.cases.stream().allMatch(test -> test.differences.isEmpty()),
                     "存在回放差异，请确认后再发布");
+            require(approval.acceptImpact || report.impacts.isEmpty(), "本次修改会影响已有数据，请确认影响范围后再发布");
             if (input.id() != null) {
                 var current = tx.fetchOne("select package_id from nf_app where id=? and active=? and revision=? for update",
                         input.id(), report.active, input.revision());
@@ -177,12 +189,21 @@ final class ReleaseReview {
                         """, input.id(), input.id());
                 require(counts.get(0, int.class) == report.cases.size() && counts.get(1, int.class) == report.waiting,
                         "审阅后案例或在途数量已变化，请重新审阅");
+                if (report.active > 0) {
+                    require(report.impacts.equals(impacts(tx, input, platform.release(tx, input.id(), report.active))),
+                            "审阅后数据已变化，请重新审阅");
+                }
             }
             var published = new Platform(tx, platform.mapper).save(user, input, true, reason, report);
             AccessAudit.design(tx, user, AccessAudit.Design.RELEASE, report.id,
                     input.definition().name() + " · " + published.id() + " · 已激活 v" + published.active());
             return published;
         });
+    }
+
+    private static List<SchemaChange.Impact> impacts(DSLContext tx, Platform.Save candidate, Definition previous) {
+        var target = candidate.conversion() == null ? null : Conversion.target(previous, candidate.definition());
+        return SchemaChange.plan(tx, candidate.id(), previous, candidate.definition(), target).impacts();
     }
 
     private static String role(String role) {
@@ -277,11 +298,14 @@ final class ReleaseReview {
                 if (before == null && old != null) changes.add(item + "新增字段");
                 if (before != null && !f.equals(before)) {
                     if (!before.label().equals(f.label())) changes.add(item + "原名称为“" + before.label() + "”");
-                    if (before.type() != f.type()) changes.add(item + "文本转" + switch (f.type()) {
-                        case DATE -> "日期";
-                        case DATETIME -> "日期时间";
-                        default -> "数字";
-                    } + "，需要迁移和对账");
+                    if (before.type() != f.type()) changes.add(item + "类型由" + SchemaChange.label(before.type())
+                            + "改为" + SchemaChange.label(f.type()));
+                    if (before.required() != f.required()) changes.add(item + (f.required() ? "改为必填" : "改为选填"));
+                    if (!Objects.equals(before.formula(), f.formula()) || !Objects.equals(before.dateSpan(), f.dateSpan())) {
+                        changes.add(item + "计算规则有变化");
+                    }
+                    if (!before.columns().equals(f.columns())) changes.add(item + "明细列有变化");
+                    if (!Objects.equals(before.target(), f.target())) changes.add(item + "关联模块有变化");
                     if (!Objects.equals(before.decision(), f.decision())) changes.add(item + "判断表规则有变化");
                     if (!before.options().equals(f.options())) changes.add(item + "选项或维度状态有变化");
                 }
@@ -291,6 +315,12 @@ final class ReleaseReview {
                 if (before == null && f.snapshot() != null) changes.add(item + "首次“" + f.snapshot().action() + "”时锁定");
             }
             if (old != null) {
+                for (var f : old.fields()) {
+                    if (m.fields().stream().noneMatch(x -> x.id().equals(f.id()))) changes.add(prefix + "删除字段：" + f.label());
+                }
+                if (!old.states().equals(m.states())) {
+                    changes.add(prefix + "状态：" + String.join("、", old.states()) + " → " + String.join("、", m.states()));
+                }
                 for (var a : old.actions()) {
                     if (m.actions().stream().noneMatch(x -> x.name().equals(a.name()))) changes.add(prefix + "移除动作：" + a.name());
                 }
@@ -315,6 +345,11 @@ final class ReleaseReview {
             }
             if (!m.layouts().equals(old == null ? List.of() : old.layouts())) {
                 changes.add(prefix + "列表布局变化，现有 " + m.layouts().size() + " 份，不改变字段授权");
+            }
+        }
+        if (previous != null) {
+            for (var m : previous.modules()) {
+                if (next.modules().stream().noneMatch(x -> x.id().equals(m.id()))) changes.add(m.name() + " · 删除模块");
             }
         }
         return changes;

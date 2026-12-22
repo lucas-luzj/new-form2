@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Back, Plus, Delete, Download, VideoPlay, Check, View } from '@element-plus/icons-vue'
-import { api, arithmetic, creditAccount, defaultColumns, downloadDefinition, downloadJson, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Application, type Definition, type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Signoff, type Version } from './platform'
+import { Back, Plus, Delete, Download, VideoPlay, Check, View, MagicStick } from '@element-plus/icons-vue'
+import AiStudio from './AiStudio.vue'
+import { api, arithmetic, creditAccount, defaultColumns, directions, downloadDefinition, downloadJson, explain, field, formats, kinds, moduleOf, orderedFields, patterns, type Action, type Application, type Decision, type Definition,  type Field, type Layout, type Module, type PatternSuggestion, type ReleaseReview, type Sandbox, type Signoff, type StockEffect, type Version } from './platform'
 import RuleEditor from './RuleEditor.vue'
 import DecisionEditor from './DecisionEditor.vue'
 import CalendarEditor from './CalendarEditor.vue'
@@ -12,8 +13,10 @@ import Trial from './Trial.vue'
 import ReleaseReport from './ReleaseReport.vue'
 import ColumnPicker from './ColumnPicker.vue'
 import PatternLibrary from './PatternLibrary.vue'
+import { pruneColumn, pruneField, pruneModule } from './prune'
 
-const props = defineProps<{ initial: Application; signedIn: boolean }>()
+const props = defineProps<{ initial: Application; signedIn: boolean; assistant?: boolean }>()
+const studio = ref(!!props.assistant)
 const emit = defineEmits<{ close: []; saved: [app: Application, publish: boolean]; login: [] }>()
 const app = ref<Application>(JSON.parse(JSON.stringify(props.initial)))
 const index = ref(0)
@@ -71,6 +74,7 @@ const candidate = ref<ReleaseReview>()
 const signoff = ref<Signoff>()
 const reason = ref('')
 const acceptDifferences = ref(false)
+const acceptImpact = ref(false)
 const hasDifferences = computed(() => candidate.value?.cases.some(item => item.differences.length))
 const releaseError = ref('')
 const migration = ref<HTMLDialogElement>()
@@ -184,6 +188,20 @@ const emptyStart = computed(() => {
     && JSON.stringify(mod.value) === JSON.stringify(first) && !app.value.definition.reports?.length
     && !app.value.definition.decisions?.some(d => d.module === first.id)
 })
+function applyDesign(definition: Definition) {
+  const previous = app.value.definition.modules
+  const selected = mod.value.id
+  app.value.definition = JSON.parse(JSON.stringify(definition))
+  const modules = app.value.definition.modules
+  const added = modules.findIndex(m => !previous.some(p => p.id === m.id))
+  index.value = added >= 0 ? added : Math.max(modules.findIndex(m => m.id === selected), 0)
+}
+function answerQuestions(answers: Decision[]) {
+  for (const { question, answer } of answers) {
+    const decision = app.value.definition.decisions?.find(d => d.question === question)
+    if (decision) decision.answer = answer
+  }
+}
 function insertPattern(modules: Module[], proposal?: PatternSuggestion) {
   const existing = emptyStart.value ? [] : app.value.definition.modules
   app.value.definition.modules = [...existing, ...modules]
@@ -198,13 +216,13 @@ function insertPattern(modules: Module[], proposal?: PatternSuggestion) {
   message.value = `已添加${modules.map(m => `「${m.name}」`).join('、')}。请核对字段、办理规则和岗位后再发布。`
 }
 function removeModule() {
-  if (app.value.definition.decisions?.some(d => d.module === mod.value.id)) {
-    message.value = '此模块仍有关联问题，请先在“需求与确认”中调整适用模块。'
-    return
-  }
-  if (!confirm('从草稿移除此模块？已发布的模块不能在新版本中删除。')) return
-  app.value.definition.modules.splice(index.value, 1)
+  const next: Definition = JSON.parse(JSON.stringify(app.value.definition))
+  const notes = pruneModule(next, mod.value.id)
+  const impact = app.value.active ? '发布后，该模块的全部记录、附件和流水会被永久删除，发布时会列出影响范围供确认。' : ''
+  if (!confirm([`删除模块「${mod.value.name || '未命名模块'}」？${impact}`, ...notes].join('\n'))) return
+  app.value.definition = next
   index.value = 0
+  message.value = '模块已从草稿删除，保存或发布后生效。'
 }
 function addLayout() {
   const layouts = mod.value.layouts ??= []
@@ -212,12 +230,15 @@ function addLayout() {
   const role = layouts.some(l => l.view===view && l.role==='*') ? '' : '*'
   layouts.push({ view, role, order: mod.value.fields.map(f => f.id), hidden: [] })
 }
-function removeField(index: number) {
-  const [removed] = mod.value.fields.splice(index, 1)
-  for (const layout of mod.value.layouts ?? []) {
-    layout.order = orderedFields(mod.value.fields, layout.order).map(f => f.id)
-    layout.hidden = layout.hidden.filter(id => id !== removed.id)
-  }
+function applyRemoval(prune: (definition: Definition) => string[]) {
+  const next: Definition = JSON.parse(JSON.stringify(app.value.definition))
+  const notes = prune(next)
+  if (notes.length && !confirm(['删除后将同时调整：', ...notes].join('\n'))) return
+  app.value.definition = next
+}
+function removeField(field: Field) {
+  const module = mod.value.id
+  applyRemoval(definition => pruneField(definition, module, field.id))
 }
 function setRequired(f: Field, required: boolean) {
   f.required = required
@@ -232,12 +253,67 @@ function changeType(f: Field) {
   f.columns = f.type === 'DETAIL' ? [field('项目', 'TEXT', true), field('金额', 'NUMBER', true)] : []
   f.total = f.columns[1]?.id ?? null
   f.formula = f.type === 'FORMULA' ? { left: '', op: 'MULTIPLY', right: '' } : null
+  f.numbering = null
+  f.lookup = null
   f.dateSpan = f.type === 'DURATION'
     ? { from: '', to: '', unit: 'CALENDAR', includeStart: false, calendar: null } : null
   f.file = f.type === 'FILE' ? { accept: ['PDF', 'PNG', 'JPEG', 'TXT'], maxSizeKB: 2048, multiple: false } : null
   f.decision = f.type === 'DECISION'
     ? { hit: 'FIRST', fallback: '', rows: [{ conditions: [{field:'',op:'EQ',value:''}], result:'' }] } : null
   if (f.formula || f.dateSpan || f.decision || f.type==='STATE') f.required = false
+}
+const columnKinds = { TEXT: '文本', NUMBER: '数字', DATE: '日期', REFERENCE: '关联记录', FORMULA: '计算结果' }
+const moduleById = (id: string | null | undefined) => app.value.definition.modules.find(m => m.id === id)
+const numericColumn = (c: Field) => c.type === 'NUMBER' || c.type === 'FORMULA'
+function columnType(detail: Field, column: Field) {
+  column.target = null
+  column.lookup = null
+  column.formula = column.type === 'FORMULA' ? { left: '', op: 'MULTIPLY', right: '' } : null
+  if (column.type === 'FORMULA') column.required = false
+  clearLookups(detail, column.id)
+  if (detail.total === column.id && !numericColumn(column)) detail.total = null
+}
+function clearLookups(detail: Field, reference: string) {
+  for (const c of detail.columns) if (c.lookup?.column === reference) c.lookup = null
+}
+function removeColumn(detail: Field, column: Field) {
+  const module = mod.value.id
+  applyRemoval(definition => pruneColumn(definition, module, detail.id, column.id))
+}
+function columnOperands(detail: Field, column: Field) {
+  const position = detail.columns.indexOf(column)
+  return detail.columns.filter((c, n) => c.type === 'NUMBER' || c.type === 'FORMULA' && n < position)
+}
+function lookupSources(detail: Field, column: Field) {
+  const target = detail.columns.find(c => c.id === column.lookup?.column)?.target
+  return moduleById(target)?.fields.filter(f => !f.snapshot && (!f.visibleRole || f.visibleRole === '*')
+    && (column.type === 'TEXT' ? f.type === 'TEXT' || f.type === 'CHOICE'
+      : column.type === 'NUMBER' ? ['NUMBER', 'FORMULA', 'DURATION'].includes(f.type) : f.type === column.type)) ?? []
+}
+function setLookup(column: Field, reference: string) {
+  column.lookup = reference ? { column: reference, field: '', editable: column.type === 'NUMBER' } : null
+}
+function stockDetails() {
+  return mod.value.fields.filter(f => f.type === 'DETAIL' && f.columns.some(c => c.type === 'REFERENCE'))
+}
+function stockColumns(detail: string | null) {
+  return mod.value.fields.find(f => f.id === detail)?.columns ?? []
+}
+function stockTargets(detail: string | null, item: string | null) {
+  const target = stockColumns(detail).find(c => c.id === item)?.target
+  return moduleById(target)?.fields.filter(f => f.type === 'NUMBER' && !f.snapshot && !f.visibleRole) ?? []
+}
+function stockDefaults(direction: StockEffect['direction']): StockEffect {
+  const detail = stockDetails()[0]
+  const item = detail?.columns.find(c => c.type === 'REFERENCE')?.id ?? null
+  const quantity = detail?.columns.find(c => c.type === 'NUMBER' && !c.lookup)?.id ?? null
+  return { detail: detail?.id ?? null, item, quantity, target: stockTargets(detail?.id ?? null, item).find(f => /库存|结存/.test(f.label))?.id ?? null, direction }
+}
+function toggleStock(action: Action) {
+  action.stock = action.stock ? null : stockDefaults(stockDetails().length ? 'IN' : 'REVERSE')
+}
+function setDirection(action: Action, direction: StockEffect['direction']) {
+  action.stock = direction !== 'REVERSE' && !action.stock?.detail ? stockDefaults(direction) : { ...action.stock!, direction }
 }
 function renameState(i: number, value: string) {
   const old = mod.value.states[i]
@@ -296,7 +372,7 @@ async function save(publish: boolean, migrate = false) {
       candidate.value = await api<ReleaseReview>('release-reviews', { id, revision, definition, conversion })
       signoff.value = undefined
       reason.value = releaseError.value = message.value = ''
-      acceptDifferences.value = false
+      acceptDifferences.value = acceptImpact.value = false
       releaseDialog.value?.showModal()
       return
     }
@@ -341,6 +417,7 @@ async function publishCandidate() {
   try {
     const published = await api<Application>('releases', {
       id: candidate.value.id, reason: reason.value, acceptDifferences: acceptDifferences.value,
+      acceptImpact: acceptImpact.value,
     })
     emit('saved', published, true)
   } catch (e) {
@@ -350,11 +427,14 @@ async function publishCandidate() {
 </script>
 
 <template>
+  <AiStudio :open="studio && !sandbox" :definition="app.definition" :app-id="app.id" :blank="emptyStart"
+    :locked="busy" :signed-in="signedIn" @close="studio=false" @login="emit('login')" @apply="applyDesign" @answer="answerQuestions" />
   <Rehearsal v-if="sandbox" :initial="sandbox" :app-id="app.id" @close="sandbox=undefined" />
   <template v-else>
   <div class="heading">
     <div><button class="link" @click="close"><Back />应用中心</button><h1>设计应用 <span class="badge">{{ dirty ? '未保存' : app.revision ? `修订 ${app.revision}` : '新建' }}</span></h1></div>
     <div class="actions">
+      <button class="ai" :aria-pressed="studio" @click="studio=!studio"><MagicStick />AI 助手</button>
       <button v-if="app.active" :disabled="busy" @click="showVersions">发布历史</button>
       <Trial v-if="signedIn && !busy" :key="mod.id" :app="app" :module="mod" />
       <Scenarios v-if="signedIn && !busy && app.id" :app="app" />
@@ -382,7 +462,7 @@ async function publishCandidate() {
       <div class="row-line">
         <label>模块名称<input v-model="mod.name" maxlength="40" placeholder="例如：维修工单"></label>
         <span v-if="mod.pattern" class="badge">{{ patterns[mod.pattern.kind] }} · v{{ mod.pattern.version }}</span>
-        <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />移除模块</button>
+        <button v-if="app.definition.modules.length > 1" @click="removeModule"><Delete />删除模块</button>
       </div>
       <div class="examples">
         <button v-for="v in ['字段','状态与动作','岗位权限','列表布局','待办与领取','分账','跨单分配','报表','需求与确认']" :key="v" :aria-pressed="tab === v" @click="tab=v">{{ v }}</button>
@@ -396,7 +476,7 @@ async function publishCandidate() {
           </select></label>
           <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.dateSpan || f.decision || f.snapshot || f.type==='STATE')"
             :checked="f.required" @change="setRequired(f,($event.target as HTMLInputElement).checked)">必填</label>
-          <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="removeField(i)"><Delete /></button>
+          <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="removeField(f)"><Delete /></button>
           <label v-if="f.type === 'CHOICE' || f.type === 'STATE'" class="full">{{ f.type==='STATE' ? '维度状态，用逗号隔开，首项为初始值。请在「状态与动作」中配置流转。' : '选项，用逗号隔开' }}
             <input :value="f.options.join('，')" @change="f.options=($event.target as HTMLInputElement).value.split(/[,，]/).map(s=>s.trim())">
           </label>
@@ -458,18 +538,47 @@ async function publishCandidate() {
             <p>结束日期早于起始日期会阻止保存；计算结果为只读数字，可直接用于判断表和审批条件。</p>
           </div>
           <div v-if="f.type==='DETAIL'" class="full rule">
-            <div class="row-line" v-for="(col,n) in f.columns" :key="col.id">
-              <label>明细列名<input v-model="col.label" maxlength="40"></label>
-              <label>类型<select v-model="col.type"><option value="TEXT">文本</option><option value="NUMBER">数字</option><option value="DATE">日期</option></select></label>
-              <label class="check"><input type="checkbox" v-model="col.required">必填</label>
-              <button :disabled="f.columns.length===1" @click="f.columns.splice(n,1)" :aria-label="'删除明细列 '+col.label"><Delete /></button>
+            <div v-for="col in f.columns" :key="col.id" class="detail-column">
+              <div class="row-line">
+                <label>明细列名<input v-model="col.label" maxlength="40"></label>
+                <label>类型<select v-model="col.type" @change="columnType(f,col)">
+                  <option v-for="(label,k) in columnKinds" :key="k" :value="k">{{ label }}</option>
+                </select></label>
+                <label class="check"><input type="checkbox" v-model="col.required" :disabled="col.type==='FORMULA'">必填</label>
+                <button :disabled="f.columns.length===1" @click="removeColumn(f,col)" :aria-label="'删除明细列 '+col.label"><Delete /></button>
+              </div>
+              <div v-if="col.type==='REFERENCE'" class="row-line">
+                <label>{{ col.label }}关联到<select v-model="col.target" @change="clearLookups(f,col.id)"><option :value="null">请选择模块</option>
+                  <option v-for="m in app.definition.modules" :key="m.id" :value="m.id">{{ m.name }}</option>
+                </select></label>
+              </div>
+              <div v-else-if="col.type==='FORMULA' && col.formula" class="row-line">
+                <label>左侧数值<select v-model="col.formula.left"><option v-for="o in columnOperands(f,col)" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
+                <label>运算<select v-model="col.formula.op"><option v-for="(label,k) in arithmetic" :key="k" :value="k">{{ label }}</option></select></label>
+                <label>右侧数值<select v-model="col.formula.right"><option v-for="o in columnOperands(f,col)" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
+              </div>
+              <div v-else-if="col.lookup || f.columns.some(c=>c.type==='REFERENCE')" class="row-line">
+                <label>{{ col.label }}带出自<select :value="col.lookup?.column ?? ''" @change="setLookup(col,($event.target as HTMLSelectElement).value)">
+                  <option value="">手工填写</option>
+                  <option v-for="r in f.columns.filter(c=>c.type==='REFERENCE')" :key="r.id" :value="r.id">{{ r.label }}</option>
+                </select></label>
+                <template v-if="col.lookup">
+                  <label>带出字段<select v-model="col.lookup.field"><option v-for="s in lookupSources(f,col)" :key="s.id" :value="s.id">{{ s.label }}</option></select></label>
+                  <label class="check"><input type="checkbox" v-model="col.lookup.editable">允许修改</label>
+                </template>
+              </div>
             </div>
             <div class="row-line">
               <button class="link" @click="f.columns.push(field())"><Plus />添加明细列</button>
               <label>汇总列<select v-model="f.total"><option :value="null">不汇总</option>
-                <option v-for="col in f.columns.filter(c=>c.type==='NUMBER')" :key="col.id" :value="col.id">{{ col.label }}</option>
+                <option v-for="col in f.columns.filter(numericColumn)" :key="col.id" :value="col.id">{{ col.label }}</option>
               </select></label>
             </div>
+          </div>
+          <div v-if="f.type==='TEXT' && !f.snapshot" class="full row-line">
+            <label class="check"><input type="checkbox" :checked="!!f.numbering"
+              @change="f.numbering=($event.target as HTMLInputElement).checked ? {prefix:''} : null; if(f.numbering) f.required=false">自动编号</label>
+            <label v-if="f.numbering">编号前缀<input v-model.trim="f.numbering.prefix" maxlength="10" placeholder="例如 CG，生成 CG20260101-0001"></label>
           </div>
         </div>
         <button class="link" @click="mod.fields.push(field())"><Plus />添加字段</button>
@@ -492,7 +601,7 @@ async function publishCandidate() {
             <label>转为<select v-model="a.to"><option v-for="s in mod.states" :key="s">{{ s }}</option></select></label>
           </div>
           <RuleEditor v-model="a.when" :fields="mod.fields" />
-          <label v-if="a.aiExposed || (!mod.ledger && !mod.allocation)" class="check">
+          <label v-if="a.aiExposed || (!mod.ledger && !mod.allocation && !a.stock)" class="check">
             <input type="checkbox" v-model="a.aiExposed">向执行岗位开放办理助手（需手动确认）
           </label>
           <div v-for="(t,n) in a.transitions" :key="n" class="row-line">
@@ -525,8 +634,29 @@ async function publishCandidate() {
             </div>
             <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null,timeoutHours:null})">+ 添加审批节点</button>
           </div>
+          <div v-if="a.stock" class="row-line">
+            <label>库存过账<select :value="a.stock.direction" @change="setDirection(a,($event.target as HTMLSelectElement).value as StockEffect['direction'])">
+              <option v-for="(label,k) in directions" :key="k" :value="k" :disabled="k!=='REVERSE' && !stockDetails().length">{{ label }}</option>
+            </select></label>
+            <template v-if="a.stock.direction!=='REVERSE'">
+              <label>过账明细<select v-model="a.stock.detail" @change="a.stock.item=a.stock.quantity=a.stock.target=null">
+                <option v-for="f in stockDetails()" :key="f.id" :value="f.id">{{ f.label }}</option>
+              </select></label>
+              <label>物品列<select v-model="a.stock.item" @change="a.stock.target=null">
+                <option v-for="c in stockColumns(a.stock.detail).filter(c=>c.type==='REFERENCE')" :key="c.id" :value="c.id">{{ c.label }}</option>
+              </select></label>
+              <label>数量列<select v-model="a.stock.quantity">
+                <option v-for="c in stockColumns(a.stock.detail).filter(numericColumn)" :key="c.id" :value="c.id">{{ c.label }}</option>
+              </select></label>
+              <label>库存字段<select v-model="a.stock.target">
+                <option :value="null" disabled>请选择</option>
+                <option v-for="f in stockTargets(a.stock.detail,a.stock.item)" :key="f.id" :value="f.id">{{ f.label }}</option>
+              </select></label>
+            </template>
+          </div>
           <div class="row-line">
-            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null,timeoutHours:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length && !a.stock" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null,timeoutHours:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="a.stock || (!mod.ledger && !mod.allocation && !a.approval && !a.aiExposed)" class="link" @click="toggleStock(a)">{{ a.stock ? '取消库存过账' : '+ 库存过账' }}</button>
             <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
           <p>{{ explain(mod,a) }}</p>
         </div>
@@ -687,15 +817,15 @@ async function publishCandidate() {
             </select></label>
           </template>
           <template v-else>
-            <p class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。已发布后不可更换账户或单位。</p>
+            <p class="full">在“状态与动作”中绑定转移方向。首次从共享账户全额转出；后续可分批，来源清零后才切换状态。发布后更换账户或单位会清除原流水并重置相关记录，发布时需确认。</p>
             <label class="check"><input type="checkbox" :checked="mod.ledger.stocktakeRole!=null"
               @change="mod.ledger.stocktakeRole=mod.ledger.stocktakeRole==null?'':null">启用共享账户盘点</label>
             <label v-if="mod.ledger.stocktakeRole!=null">盘点岗位<input v-model.trim="mod.ledger.stocktakeRole" placeholder="留空仅管理员，* 表示全部" maxlength="40"></label>
-            <p v-if="mod.ledger.stocktakeRole!=null" class="full">从资源台账开始盘点，锁定截止时的共享余额。登记实盘量后只追加差异，不覆盖期间的业务。发布后可调整岗位，不能移除盘点。</p>
+            <p v-if="mod.ledger.stocktakeRole!=null" class="full">从资源台账开始盘点，锁定截止时的共享余额。登记实盘量后只追加差异，不覆盖期间的业务。发布后取消盘点会删除盘点记录，发布时需确认。</p>
             <label v-if="!mod.pattern" class="check full"><input type="checkbox" :checked="!!mod.ledger.refund"
               @change="mod.ledger.refund=mod.ledger.refund ? null : {price:'',paid:'',threshold:'',discount:'',method:'PRORATE'}">启用同价商品满减退货</label>
             <template v-if="mod.ledger.refund">
-              <p class="full">三个账户依次为可售、已售、待检。按三个状态的顺序配置两个动作：全额售出、分批退货。仅登记应退金额，不执行支付或退款。发布后不可更换制度。</p>
+              <p class="full">三个账户依次为可售、已售、待检。按三个状态的顺序配置两个动作：全额售出、分批退货。仅登记应退金额，不执行支付或退款。发布后更换账户或单位会重置流水，发布时需确认。</p>
               <label>单价字段<select v-model="mod.ledger.refund.price"><option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
               <label>实付字段<select v-model="mod.ledger.refund.paid"><option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
               <label>满减门槛（元）<input v-model="mod.ledger.refund.threshold" inputmode="decimal"></label>
@@ -733,7 +863,7 @@ async function publishCandidate() {
             <label>分配量<select v-model="mod.allocation.quantity"><option v-for="f in numeric" :key="f.id" :value="f.id">{{ f.label }}</option></select></label>
             <label>分配单位<input v-model="mod.allocation.unit" maxlength="40" placeholder="元、件、小时…"></label>
           </div>
-          <p>如需限定同一客户或物品，请成对选择匹配字段。“状态与动作”中唯一的动作负责扣减双方剩余量，可设置执行岗位与条件。管理员冲销后恢复双方余额。发布后不可更换绑定或单位。</p>
+          <p>如需限定同一客户或物品，请成对选择匹配字段。“状态与动作”中唯一的动作负责扣减双方剩余量，可设置执行岗位与条件。管理员冲销后恢复双方余额。发布后更换绑定或单位会清除原分配并重置相关记录，发布时需确认。</p>
           <template v-if="!mod.allocation.fulfillment">
             <label>共享额度字段<select v-model="mod.allocation.creditLimit">
               <option :value="null">不限制</option>
@@ -811,6 +941,7 @@ async function publishCandidate() {
       <p v-if="migration?.open" class="notice">确认后将按上一步的处理结论转换历史数据并发布。</p>
       <fieldset :disabled="busy">
         <label v-if="hasDifferences" class="row-line"><input type="checkbox" v-model="acceptDifferences">我已核对并接受以上回放差异</label>
+        <label v-if="candidate.impacts?.length" class="check"><input type="checkbox" v-model="acceptImpact">我已了解上述对已有数据的影响（不可撤销），确认继续</label>
         <label>发布原因<input v-model="reason" :readonly="!!signoff" maxlength="500" placeholder="说明业务变化及接受差异的原因"></label>
         <section v-if="candidate.signer" class="notice">
           <b>本次复核人：{{ candidate.signer }}</b>
@@ -825,7 +956,7 @@ async function publishCandidate() {
         <p v-if="releaseError" role="alert" class="error">{{ releaseError }}</p>
         <div class="actions">
           <button @click="cancelReview">{{ signoff ? '取消本次审阅并返回' : '返回修改' }}</button>
-          <button class="primary" :disabled="!reason.trim() || (!!candidate.signer && !signoff?.approved) || (hasDifferences && !acceptDifferences)" @click="publishCandidate">确认发布并运行</button>
+          <button class="primary" :disabled="!reason.trim() || (!!candidate.signer && !signoff?.approved) || (hasDifferences && !acceptDifferences) || (!!candidate.impacts?.length && !acceptImpact)" @click="publishCandidate">确认发布并运行</button>
         </div>
       </fieldset>
     </template>
