@@ -72,10 +72,13 @@ final class Approvals {
         tx.execute("""
                 insert into nf_outbox(app_id,module_id,record_id,recipient,role_name,subject) values(?,?,?,?,?,?)
                 """, app, module.id(), record, updated.get(0, UUID.class), seats.role, "收到转交的审批任务 · 第 " + seats.step + " 步");
+        tx.execute("update nf_task set expires_at=null where process_id=? and step=?",
+                seats.process, seats.step);
+        tx.execute("update nf_approval set suspended=false where id=?", seats.process);
     }
 
     record Pending(int release, int step, String role, boolean unanimous, boolean assigned, boolean withdrawable,
-                   Boolean partial, String agreed) {
+                   Boolean partial, String agreed, boolean suspended) {
         Pending {
             if (partial == null) partial = false;
         }
@@ -91,14 +94,21 @@ final class Approvals {
         int number = 0;
         for (var step : approval.steps()) {
             if (step.when() != null && !step.when().matches(module, row.values())) continue;
+            int stepNumber = ++number;
             int count = tx.execute("""
-                    insert into nf_task(process_id,step,assignee,role_name,unanimous)
-                    select distinct ?,?,id,role_name,? from nf_identity
+                    insert into nf_task(process_id,step,assignee,role_name,unanimous,timeout_hours)
+                    select distinct ?,?,id,role_name,?,?
+                    from nf_identity
                     where role_name=? and id<>? and (? or department=?)
-                    """, process, ++number, step.all(), step.role(), user.id(), module.scope() == Definition.Scope.ALL, department);
+                    """, process, stepNumber, step.all(), step.timeoutHours(),
+                    step.role(), user.id(), module.scope() == Definition.Scope.ALL, department);
             require(count > 0, "没有可办理的「" + step.role() + "」，请检查成员、部门和岗位；发起人不能审批自己的申请");
         }
         require(number > 0, "未命中任何审批节点，不能自动通过");
+        tx.execute("""
+                update nf_task set expires_at=current_timestamp + timeout_hours * interval '1 hour'
+                where process_id=? and step=1 and timeout_hours is not null
+                """, process);
         Notifications.assigned(tx, process);
     }
 
@@ -107,19 +117,23 @@ final class Approvals {
         if (rows.isEmpty()) return result;
         var pending = tx.fetch("""
                 select p.record_id,p.release,p.current_step,t.role_name,t.unanimous,
-                  bool_or(t.assignee=? and t.role_name=? and t.decision is null) as assigned,
+                  not p.suspended and bool_or(t.decision is null and t.role_name=? and
+                    (t.assignee=? or exists(select 1 from nf_delegation d
+                      where d.principal=t.assignee and d.delegate=? and d.role_name=t.role_name
+                        and d.expires_at>current_timestamp))) as assigned,
                   p.initiator=? and p.current_step=1 and bool_and(t.decision is null) as withdrawable,
                   p.partial_allowed and not exists(select 1 from nf_task n where n.process_id=p.id and n.step>p.current_step),
-                  p.approved_quantity
+                  p.approved_quantity,p.suspended
                 from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
                 where p.app_id=? and p.module_id=? and p.outcome is null and p.record_id=any(?::uuid[])
                 group by p.id,t.role_name,t.unanimous
-                """, user.id(), user.role(), user.id(), app, module.id(), rows.stream().map(Records.Row::id).toArray(UUID[]::new));
+                """, user.role(), user.id(), user.id(), user.id(), app, module.id(),
+                rows.stream().map(Records.Row::id).toArray(UUID[]::new));
         for (var r : pending) {
             var agreed = r.get(8, BigDecimal.class);
             result.put(r.get(0, UUID.class), new Pending(r.get(1, int.class), r.get(2, int.class), r.get(3, String.class),
                     r.get(4, boolean.class), r.get(5, boolean.class), r.get(6, boolean.class), r.get(7, boolean.class),
-                    agreed == null ? null : agreed.stripTrailingZeros().toPlainString()));
+                    agreed == null ? null : agreed.stripTrailingZeros().toPlainString(), r.get(9, boolean.class)));
         }
         return result;
     }
@@ -129,6 +143,7 @@ final class Approvals {
                 select * from nf_approval where app_id=? and module_id=? and record_id=? and outcome is null for update
                 """, app, module.id(), row.id());
         require(p != null, "没有等待中的审批");
+        require(!p.get("suspended", boolean.class), "审批已超时挂起，请联系管理员转交");
         var id = p.get("id", UUID.class);
         int step = p.get("current_step", int.class);
         if (operation == Operation.WITHDRAW) {
@@ -137,9 +152,17 @@ final class Approvals {
                     """, id) != null) throw new ResponseStatusException(FORBIDDEN, "只有发起人可在首次处理前撤回");
         } else {
             var task = tx.fetchOne("""
-                    update nf_task set decision=?,decided_at=current_timestamp
-                    where process_id=? and step=? and assignee=? and role_name=? and decision is null returning unanimous
-                    """, operation.name(), id, step, user.id(), user.role());
+                    update nf_task set decision=?,decided_at=current_timestamp,decided_by=?
+                    where process_id=? and step=? and role_name=? and decision is null
+                      and assignee=(select candidate.assignee from nf_task candidate
+                        where candidate.process_id=? and candidate.step=? and candidate.role_name=? and candidate.decision is null
+                          and (candidate.assignee=? or exists(select 1 from nf_delegation d
+                            where d.principal=candidate.assignee and d.delegate=? and d.role_name=candidate.role_name
+                              and d.expires_at>current_timestamp))
+                        order by case when candidate.assignee=? then 0 else 1 end,candidate.assignee limit 1)
+                    returning unanimous
+                    """, operation.name(), user.id(), id, step, user.role(), id, step, user.role(),
+                    user.id(), user.id(), user.id());
             if (task == null) throw new ResponseStatusException(FORBIDDEN, "不是当前审批人或已处理");
             if (operation == Operation.APPROVE) {
                 boolean more = tx.fetchOne("select 1 from nf_task where process_id=? and step=? limit 1", id, step + 1) != null;
@@ -157,6 +180,10 @@ final class Approvals {
                         """, id, step) != null) return row.state();
                 if (more) {
                     tx.execute("update nf_approval set current_step=current_step+1 where id=?", id);
+                    tx.execute("""
+                            update nf_task set expires_at=current_timestamp + timeout_hours * interval '1 hour'
+                            where process_id=? and step=? and timeout_hours is not null
+                            """, id, step + 1);
                     Notifications.assigned(tx, id);
                     return row.state();
                 }
@@ -168,5 +195,30 @@ final class Approvals {
                     operation == Operation.APPROVE ? "申请已通过" : "申请已退回");
         }
         return p.get(operation == Operation.APPROVE ? "approved_state" : "returned_state", String.class);
+    }
+
+    static int expire(Platform platform) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var processes = tx.fetch("""
+                    select distinct p.id,p.app_id,p.module_id,p.record_id,p.initiator
+                    from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
+                    where p.outcome is null and not p.suspended and t.decision is null
+                      and t.expires_at is not null and t.expires_at<=current_timestamp
+                    limit 50
+                    """);
+            int count = 0;
+            for (var process : processes) {
+                if (tx.execute("""
+                        update nf_approval set suspended=true
+                        where id=? and outcome is null and not suspended
+                        """, process.get(0, UUID.class)) == 1) {
+                    Notifications.send(tx, process.get(1, UUID.class), process.get(2, String.class),
+                            process.get(3, UUID.class), process.get(4, UUID.class), "审批超时，已挂起待转交");
+                    count++;
+                }
+            }
+            return count;
+        });
     }
 }

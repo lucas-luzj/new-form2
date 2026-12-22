@@ -12,6 +12,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -33,7 +34,8 @@ public record Report(String id, String name, String dimension, boolean monthly, 
             require(measure != null && (measure == Measure.COUNT) == (value == null), name + "：请选择统计口径和对应字段");
             if (value != null) {
                 var f = source.field(value);
-                boolean numeric = f.type() == Kind.NUMBER || f.type() == Kind.FORMULA || f.total() != null;
+                boolean numeric = f.type() == Kind.NUMBER || f.type() == Kind.FORMULA
+                        || f.type() == Kind.DURATION || f.total() != null;
                 require(numeric || measure == Measure.DISTINCT && f.type() != Kind.REFERENCE && f.type() != Kind.DETAIL
                         && f.type() != Kind.FILE, name + "：请选择可统计的字段");
             }
@@ -81,7 +83,8 @@ public record Report(String id, String name, String dimension, boolean monthly, 
     record Group(String month, String key) {}
     record Row(Group group, List<String> cells) {}
 
-    static List<Row> run(DSLContext tx, Definition projected, Platform.User user, UUID app, String id) {
+    static List<Row> run(DSLContext tx, Definition projected, Platform.User user, UUID app, String id,
+                         OffsetDateTime asOf) {
         var report = projected.reports().stream().filter(r -> r.id.equals(id)).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "报表不存在或不可见"));
         // One statement gives every independently grouped source the same database snapshot.
@@ -91,6 +94,19 @@ public record Report(String id, String name, String dimension, boolean monthly, 
             if (m.module == null) continue;
             var source = projected.module(m.module);
             var where = Records.scope(user, source);
+            if (asOf != null) {
+                var captures = Stream.of(m.value, m.group, m.date).filter(java.util.Objects::nonNull)
+                        .map(source::field).map(Field::snapshot).filter(java.util.Objects::nonNull).toList();
+                require(!captures.isEmpty(), report.name + "：时点统计仅支持动作快照指标");
+                var action = captures.getFirst().action();
+                where = where.and(exists(selectOne().from(table(DSL.name("nf_history")).as("snapshot_history"))
+                        .where(field(DSL.name("snapshot_history", "app_id"), UUID.class).eq(app))
+                        .and(field(DSL.name("snapshot_history", "module_id"), String.class).eq(source.id()))
+                        .and(field(DSL.name("snapshot_history", "record_id"), UUID.class)
+                                .eq(field(DSL.name("id"), UUID.class)))
+                        .and(field(DSL.name("snapshot_history", "operation"), String.class).eq(action))
+                        .and(field(DSL.name("snapshot_history", "occurred_at"), OffsetDateTime.class).le(asOf))));
+            }
             if (m.state != null) where = where.and(field(DSL.name("state"), String.class).eq(m.state));
             for (var key : new String[]{m.value, m.group, m.date}) {
                 if (key != null && source.field(key).snapshot() != null) {

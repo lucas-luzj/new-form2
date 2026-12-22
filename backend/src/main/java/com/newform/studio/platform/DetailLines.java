@@ -21,6 +21,8 @@ import static org.jooq.impl.DSL.*;
 final class DetailLines {
     private static final org.jooq.Field<UUID> PARENT = field(name("parent_id"), UUID.class);
     private static final org.jooq.Field<Integer> POSITION = field(name("position"), Integer.class);
+    private static final org.jooq.Field<UUID> LINE_ID = field(name("line_id"), UUID.class);
+    static final String ID = "$line";
 
     private static Table<Record> lines(UUID app, Module module, Field detail) {
         String key = app + ":" + module.id() + ":" + detail.id();
@@ -28,11 +30,27 @@ final class DetailLines {
     }
 
     static void create(DSLContext tx, UUID app, Module module, Field detail, Table<Record> parent) {
-        var create = tx.createTable(lines(app, module, detail)).column(PARENT).column(POSITION);
+        var create = tx.createTable(lines(app, module, detail)).column(PARENT).column(POSITION)
+                .column(LINE_ID, org.jooq.impl.SQLDataType.UUID.nullable(false));
         for (Field column : detail.columns()) {
             create.column(name("f_" + column.id()), Records.type(column).nullable(!column.required()));
         }
         create.primaryKey(PARENT, POSITION).constraint(foreignKey(PARENT).references(parent, field(name("id"), UUID.class))).execute();
+        tx.execute("create unique index " + lineIndex(app, module, detail) + " on " + lines(app, module, detail)
+                + "(line_id)");
+    }
+
+    static void ensure(DSLContext tx, UUID app, Module module, Field detail) {
+        var table = lines(app, module, detail);
+        if (tx.fetchExists(selectOne().from("information_schema.columns").where(
+                "table_schema=current_schema() and table_name=? and column_name='line_id'", table.getName()))) return;
+        tx.alterTable(table).addColumn(LINE_ID, org.jooq.impl.SQLDataType.UUID).execute();
+        for (var row : tx.select(PARENT, POSITION).from(table).where(LINE_ID.isNull()).fetch()) {
+            tx.update(table).set(LINE_ID, UUID.randomUUID()).where(PARENT.eq(row.value1()).and(POSITION.eq(row.value2())))
+                    .execute();
+        }
+        tx.alterTable(table).alterColumn(LINE_ID).setNotNull().execute();
+        tx.execute("create unique index if not exists " + lineIndex(app, module, detail) + " on " + table + "(line_id)");
     }
 
     static BigDecimal replace(DSLContext tx, UUID app, Module module, Field detail, UUID parent,
@@ -40,15 +58,30 @@ final class DetailLines {
         require(rows != null && rows.size() <= 100 && (!detail.required() || !rows.isEmpty()),
                 detail.label() + "：请检查必填要求，明细不能超过 100 行");
         var table = lines(app, module, detail);
+        var existing = tx.select(LINE_ID).from(table).where(PARENT.eq(parent)).fetchSet(LINE_ID);
+        var submitted = new java.util.HashSet<UUID>();
         tx.deleteFrom(table).where(PARENT.eq(parent)).execute();
         var total = BigDecimal.ZERO;
         int position = 0;
         for (var row : rows) {
-            require(row != null && row.keySet().stream().allMatch(k -> detail.columns().stream().anyMatch(c -> c.id().equals(k))),
+            require(row != null && row.keySet().stream().allMatch(k -> ID.equals(k)
+                            || detail.columns().stream().anyMatch(c -> c.id().equals(k))),
                     "明细包含未定义的列");
             var data = new LinkedHashMap<org.jooq.Field<?>, Object>();
             data.put(PARENT, parent);
             data.put(POSITION, ++position);
+            UUID line = null;
+            if (row.containsKey(ID)) {
+                try {
+                    line = UUID.fromString(row.get(ID));
+                } catch (Exception e) {
+                    throw new IllegalArgumentException("明细行标识无效");
+                }
+                require(existing.contains(line), "明细行不存在于当前记录");
+                require(submitted.add(line), "明细行不能重复");
+            }
+            if (line == null) line = UUID.randomUUID();
+            data.put(LINE_ID, line);
             boolean filled = false;
             for (Field column : detail.columns()) {
                 var value = column.parse(row.get(column.id()));
@@ -69,8 +102,23 @@ final class DetailLines {
         var data = tx.select().from(lines(app, module, detail)).where(PARENT.in(ids)).orderBy(PARENT, POSITION).fetch();
         for (Record row : data) {
             var values = Records.values(detail.columns(), row);
+            values.put(ID, row.get(LINE_ID).toString());
             result.computeIfAbsent(row.get(PARENT), unused -> new ArrayList<>()).add(values);
         }
         return result;
+    }
+
+    record Line(UUID id, int position, BigDecimal amount) {}
+
+    static List<Line> amounts(DSLContext tx, UUID app, Module module, Field detail, UUID parent) {
+        require(detail.total() != null, detail.label() + "：过账明细须配置数字合计");
+        var amount = field(name("f_" + detail.total()), BigDecimal.class);
+        return tx.select(LINE_ID, POSITION, amount).from(lines(app, module, detail)).where(PARENT.eq(parent))
+                .orderBy(POSITION).fetch(row -> new Line(row.value1(), row.value2(), row.value3()));
+    }
+
+    private static String lineIndex(UUID app, Module module, Field detail) {
+        return "ux_" + UUID.nameUUIDFromBytes((app + ":" + module.id() + ":" + detail.id() + ":line")
+                .getBytes(StandardCharsets.UTF_8)).toString().replace("-", "");
     }
 }

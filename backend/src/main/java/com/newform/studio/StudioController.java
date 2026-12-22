@@ -1,6 +1,7 @@
 package com.newform.studio;
 
 import org.springframework.http.MediaType;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -16,6 +17,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/studio")
+@ConditionalOnProperty(name = "studio.legacy-lab.enabled", havingValue = "true", matchIfMissing = true)
 class StudioController {
     private final BorrowStudio studio;
     private final ModelDrafts model;

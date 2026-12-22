@@ -15,6 +15,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -64,6 +66,10 @@ class Records {
     record Todo(UUID app, String module, UUID record, String title, LocalDate due) {}
     record Suggestion(int release, UUID record, int revision, String action) {}
     record Proposal(UUID id, String expires, Row record, Definition.Action action) {}
+    record Page(List<Row> rows, int total, int page, int size) {}
+    record BatchItem(UUID record, int revision) {}
+    record BatchSuggestion(int release, List<BatchItem> records, String action) {}
+    record BatchProposal(UUID id, String expires, List<Row> records, Definition.Action action) {}
 
     private static final org.jooq.Field<UUID> ID = field(name("id"), UUID.class);
     private static final org.jooq.Field<UUID> OWNER = field(name("owner_id"), UUID.class);
@@ -83,8 +89,9 @@ class Records {
     static DataType<?> type(Field f) {
         return switch (f.type()) {
             case DATE -> SQLDataType.LOCALDATE;
+            case DATETIME -> SQLDataType.LOCALDATETIME;
             case NUMBER -> SQLDataType.NUMERIC(f.snapshot() == null ? 22 : 24, 6);
-            case FORMULA -> SQLDataType.NUMERIC(24, 6);
+            case FORMULA, DURATION -> SQLDataType.NUMERIC(24, 6);
             case DETAIL -> SQLDataType.NUMERIC(24, 6).defaultValue(BigDecimal.ZERO);
             case REFERENCE -> SQLDataType.UUID;
             case STATE -> SQLDataType.VARCHAR.defaultValue(f.options().getFirst());
@@ -100,6 +107,9 @@ class Records {
         }
         for (Field f : module.fields()) {
             if (f.type() == FILE) continue;
+            if (f.type() == DETAIL && before != null && before.fields().stream().anyMatch(old -> old.id().equals(f.id()))) {
+                DetailLines.ensure(tx, app, module, f);
+            }
             if (before == null || before.fields().stream().noneMatch(old -> old.id().equals(f.id()))) {
                 if (f.type() == DETAIL) DetailLines.create(tx, app, module, f, table);
                 if (f.type() == DETAIL && f.total() == null) continue;
@@ -144,7 +154,10 @@ class Records {
             if (f.type() == FILE || f.type() == DETAIL && f.total() == null) continue;
             Object value = row.get("f_" + f.id());
             if (value != null) {
-                values.put(f.id(), value instanceof BigDecimal n ? n.stripTrailingZeros().toPlainString() : value.toString());
+                values.put(f.id(), value instanceof BigDecimal n ? n.stripTrailingZeros().toPlainString()
+                        : value instanceof LocalDateTime time ? time.toString()
+                        : value instanceof java.sql.Timestamp stamp ? stamp.toLocalDateTime().toString()
+                        : value.toString());
             }
         }
         return values;
@@ -195,8 +208,11 @@ class Records {
             var waiting = tx.fetch("""
                     select p.app_id,p.module_id,p.record_id from nf_approval p join nf_task t
                     on t.process_id=p.id and t.step=p.current_step
-                    where p.outcome is null and t.decision is null and t.assignee=? and t.role_name=?
-                    """, user.id(), user.role());
+                    where p.outcome is null and not p.suspended and t.decision is null and t.role_name=?
+                      and (t.assignee=? or exists(select 1 from nf_delegation d
+                        where d.principal=t.assignee and d.delegate=? and d.role_name=t.role_name
+                          and d.expires_at>current_timestamp))
+                    """, user.role(), user.id(), user.id());
             for (var a : tx.fetch("select id, active from nf_app where active>0 order by id for share")) {
                 var app = a.get(0, UUID.class);
                 var definition = platform.release(tx, app, a.get(1, int.class));
@@ -270,10 +286,73 @@ class Records {
         });
     }
 
-    List<Report.Row> report(User user, UUID app, String id, int release) {
+    BatchProposal propose(User user, UUID app, String key, BatchSuggestion input) {
+        require(input != null && input.records != null && !input.records.isEmpty()
+                && input.records.size() <= 20, "一次确认最多选择 20 条记录");
+        require(input.records.stream().map(BatchItem::record).distinct().count() == input.records.size(),
+                "不能重复选择同一记录");
         return platform.db.transactionResult(c -> {
             var tx = c.dsl();
-            return Report.run(tx, active(tx, app, release).project(user), user, app, id);
+            var definition = active(tx, app, input.release);
+            var module = definition.module(key).project(user, definition);
+            var action = module.actions().stream().filter(a -> a.aiExposed() && a.name().equals(input.action))
+                    .findFirst().orElseThrow(() -> new ResponseStatusException(FORBIDDEN, "未向办理助手开放该动作"));
+            var items = input.records.stream().sorted(java.util.Comparator.comparing(BatchItem::record)).toList();
+            var ids = items.stream().map(BatchItem::record).toList();
+            var stored = tx.select().from(tableFor(app, module)).where(scope(user, module).and(ID.in(ids)))
+                    .orderBy(ID).forShare().fetch(row -> projected(module, row));
+            require(stored.size() == items.size(), "部分记录不存在或不可见");
+            var hydrated = hydrate(tx, app, definition, module, stored, user);
+            var byId = hydrated.stream().collect(java.util.stream.Collectors.toMap(Row::id, java.util.function.Function.identity()));
+            for (var item : items) {
+                var row = byId.get(item.record);
+                require(row != null && row.revision == item.revision && row.actions.contains(input.action),
+                        "记录或可用动作已变化，请刷新后重新选择");
+            }
+            var group = UUID.randomUUID();
+            String expires = null;
+            for (var item : items) {
+                var saved = tx.fetchSingle("""
+                        insert into nf_proposal(id,group_id,actor,identity_context,app_id,release,module_id,
+                                                record_id,revision,action_name,group_size)
+                        values(?,?,?,?::jsonb,?,?,?,?,?,?,?) returning expires_at::text
+                        """, UUID.randomUUID(), group, user.id(), platform.mapper.writeValueAsString(user),
+                        app, input.release, key, item.record, item.revision, input.action, items.size());
+                expires = saved.get(0, String.class);
+            }
+            return new BatchProposal(group, expires, hydrated, action);
+        });
+    }
+
+    List<Row> confirm(User user, UUID app, String key, UUID group, boolean batch) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var saved = tx.fetch("""
+                    select id,release,record_id,revision,action_name,group_size from nf_proposal
+                    where group_id=? and actor=? and identity_context=?::jsonb and app_id=? and module_id=?
+                      and expires_at>clock_timestamp() order by record_id for update
+                    """, group, user.id(), platform.mapper.writeValueAsString(user), app, key);
+            require(!saved.isEmpty(), "提议已过期、已完成或身份不匹配，请重新生成");
+            require(saved.size() == saved.getFirst().get(5, int.class), "提议组不完整，请重新生成");
+            var commands = saved.stream().map(r -> new Command(r.get(0, UUID.class),
+                            r.get(1, int.class), Operation.ACTION, r.get(2, UUID.class), r.get(3, int.class),
+                            Map.of(), r.get(4, String.class)))
+                    .toList();
+            var result = new ArrayList<Row>();
+            for (var command : commands) result.add(tx.transactionResult(command(user, app, key, command, Map.of())));
+            tx.execute("delete from nf_proposal where group_id=?", group);
+            return result;
+        });
+    }
+
+    List<Report.Row> report(User user, UUID app, String id, int release) {
+        return report(user, app, id, release, null);
+    }
+
+    List<Report.Row> report(User user, UUID app, String id, int release, OffsetDateTime asOf) {
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            return Report.run(tx, active(tx, app, release).project(user), user, app, id, asOf);
         });
     }
 
@@ -285,6 +364,47 @@ class Records {
             var rows = tx.select().from(tableFor(app, module)).where(scope(user, module)).orderBy(ID).forShare()
                     .fetch(row -> projected(module, row));
             return hydrate(tx, app, definition, module, rows, user);
+        });
+    }
+
+    Page page(User user, UUID app, String key, int release, String search, String state, int page, int size,
+              String sort, boolean descending) {
+        require(page >= 1 && size >= 1 && size <= 100, "分页须从第 1 页开始，每页最多 100 条");
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            Definition definition = active(tx, app, release);
+            Module module = definition.module(key).project(user, definition);
+            var table = tableFor(app, module);
+            var where = scope(user, module);
+            if (state != null && !state.isBlank()) {
+                require(module.states().contains(state), "筛选状态不存在");
+                where = where.and(STATE.eq(state));
+            }
+            if (search != null && !search.isBlank()) {
+                String term = search.trim().toLowerCase();
+                org.jooq.Condition matching = falseCondition();
+                for (var f : module.fields()) {
+                    if (f.type() == FILE || f.type() == DETAIL && f.total() == null) continue;
+                    matching = matching.or(lower(field(name("f_" + f.id())).cast(String.class)).contains(term));
+                }
+                where = where.and(matching);
+            }
+            org.jooq.Field<?> ordering = ID;
+            if (sort != null && !sort.isBlank()) {
+                if (sort.equals("revision")) ordering = REV;
+                else {
+                    var f = module.field(sort);
+                    require(f.type() != FILE && (f.type() != DETAIL || f.total() != null),
+                            "排序字段不存在或不可排序");
+                    ordering = field(name("f_" + sort), type(f));
+                }
+            }
+            int total = tx.fetchCount(table, where);
+            var rows = tx.select().from(table).where(where)
+                    .orderBy(descending ? ordering.desc() : ordering.asc())
+                    .limit(size).offset((page - 1) * size).forShare()
+                    .fetch(row -> projected(module, row));
+            return new Page(hydrate(tx, app, definition, module, rows, user), total, page, size);
         });
     }
 
@@ -532,7 +652,8 @@ class Records {
                     var f = projected.field(field);
                     require(f.snapshot() == null, "不能直接修改动作快照");
                     require(f.type() != Definition.Kind.STATE, "受控状态只能通过动作修改");
-                    require(f.type() != DETAIL && f.formula() == null && f.decision() == null, "不能直接修改合计、公式或判断结果");
+                    require(f.type() != DETAIL && f.formula() == null && f.dateSpan() == null && f.decision() == null,
+                            "不能直接修改合计、公式、日期区间或判断结果");
                 }
                 for (String field : cmd.details.keySet()) {
                     var f = module.field(field);
@@ -544,7 +665,7 @@ class Records {
                         continue;
                     }
                     if (f.type() == DETAIL || f.type() == FILE || f.type() == Definition.Kind.STATE
-                            || f.formula() != null || f.decision() != null || f.snapshot() != null) continue;
+                            || f.formula() != null || f.dateSpan() != null || f.decision() != null || f.snapshot() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.values.containsKey(f.id())) continue;
                     Object value = f.parse(cmd.values.get(f.id()));
                     if (value instanceof UUID target) {
@@ -577,12 +698,12 @@ class Records {
                         tx.update(table).set(field(name("f_" + f.id()), BigDecimal.class), total).where(ID.eq(id)).execute();
                     }
                 }
-                if (module.fields().stream().anyMatch(f -> f.formula() != null || f.decision() != null)) {
+                if (module.fields().stream().anyMatch(f -> f.formula() != null || f.dateSpan() != null || f.decision() != null)) {
                     var input = values(module.fields(), tx.select().from(table).where(ID.eq(id)).fetchSingle());
                     module.compute(input);
                     var calculated = new LinkedHashMap<org.jooq.Field<?>, Object>();
                     for (var f : module.fields()) {
-                        if (f.formula() != null) {
+                        if (f.formula() != null || f.dateSpan() != null) {
                             calculated.put(field(name("f_" + f.id()), BigDecimal.class),
                                     input.containsKey(f.id()) ? new BigDecimal(input.get(f.id())) : null);
                         } else if (f.decision() != null) {

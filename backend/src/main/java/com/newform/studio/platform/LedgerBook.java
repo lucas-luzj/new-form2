@@ -163,15 +163,56 @@ final class LedgerBook {
                 """, account, account, app, module.id(), id).get(0, BigDecimal.class);
     }
 
-    private void append(DSLContext tx, Records.Row row, String from, String to, BigDecimal amount, Integer reverses) {
-        append(tx, row, from, to, amount, reverses, 1);
+    private record Movement(String detail, UUID line, BigDecimal amount) {}
+
+    private List<Movement> movements(DSLContext tx, Records.Row row, String account, BigDecimal requested) {
+        var binding = module.field(ledger.quantity());
+        if (binding.type() != Definition.Kind.DETAIL) {
+            return List.of(new Movement(null, null, requested));
+        }
+        var available = account.equals(pool) ? Map.<UUID, BigDecimal>of() :
+                tx.select(field(name("line_id"), UUID.class),
+                        sum(field("case when source={0} then -amount when destination={0} then amount else 0 end",
+                                BigDecimal.class, val(account), val(account))))
+                        .from(table(name("nf_posting")))
+                        .where(field(name("app_id"), UUID.class).eq(app))
+                        .and(field(name("module_id"), String.class).eq(module.id()))
+                        .and(field(name("record_id"), UUID.class).eq(row.id()))
+                        .and(field(name("detail_id"), String.class).eq(binding.id()))
+                        .groupBy(field(name("line_id"), UUID.class))
+                        .fetchMap(field(name("line_id"), UUID.class),
+                                sum(field("case when source={0} then -amount when destination={0} then amount else 0 end",
+                                        BigDecimal.class, val(account), val(account))));
+        var result = new java.util.ArrayList<Movement>();
+        var remaining = requested;
+        for (var line : DetailLines.amounts(tx, app, module, binding, row.id())) {
+            var balance = account.equals(pool) ? line.amount() : available.getOrDefault(line.id(), BigDecimal.ZERO);
+            require(balance.signum() >= 0 && line.amount().signum() > 0, "明细数量须为正数");
+            var take = remaining.min(balance);
+            if (take.signum() > 0) {
+                result.add(new Movement(binding.id(), line.id(), take));
+                remaining = remaining.subtract(take);
+            }
+            if (remaining.signum() == 0) break;
+        }
+        require(remaining.signum() == 0, "明细行余额不足，无法原子办理");
+        return List.copyOf(result);
     }
 
-    private void append(DSLContext tx, Records.Row row, String from, String to, BigDecimal amount, Integer reverses, int line) {
+    private void append(DSLContext tx, Records.Row row, String from, String to, Movement movement,
+                        Integer reverses, int line) {
         tx.execute("""
-                insert into nf_posting(app_id,module_id,record_id,revision,resource_id,source,destination,amount,previous_state,reverses,line)
-                values(?,?,?,?,?,?,?,?,?,?,?)
-                """, app, module.id(), row.id(), row.revision() + 1, resourceId(row), from, to, amount, row.state(), reverses, line);
+                insert into nf_posting(app_id,module_id,record_id,revision,resource_id,source,destination,amount,
+                                       previous_state,reverses,line,detail_id,line_id)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, app, module.id(), row.id(), row.revision() + 1, resourceId(row), from, to, movement.amount(),
+                row.state(), reverses, line, movement.detail(), movement.line());
+    }
+
+    private void appendAll(DSLContext tx, Records.Row row, String from, String to, BigDecimal amount,
+                           Integer reverses) {
+        int line = 0;
+        for (var movement : movements(tx, row, from, amount)) append(tx, row, from, to, movement, reverses, ++line);
     }
 
     String move(DSLContext tx, Records.Row row, Definition.Action action, String input) {
@@ -189,7 +230,7 @@ final class LedgerBook {
         }
         require(amount.signum() > 0 && amount.compareTo(balance) <= 0,
                 move.from() + "余额为 " + decimal(balance) + " " + ledger.unit() + "，办理量须为正且不能超额");
-        append(tx, row, move.from(), move.to(), amount, null);
+        appendAll(tx, row, move.from(), move.to(), amount, null);
         return !first && amount.compareTo(balance) < 0 ? row.state() : action.to();
     }
 
@@ -207,7 +248,7 @@ final class LedgerBook {
         var remaining = available(tx, locked);
         require(amount.signum() > 0 && amount.compareTo(remaining) <= 0,
                 "申请量须为正数且不能超过可用额度 " + decimal(remaining) + " " + ledger.unit());
-        append(tx, row, pool, ledger.accounts().get(1), amount, null);
+        appendAll(tx, row, pool, ledger.accounts().get(1), amount, null);
     }
 
     void settle(DSLContext tx, Records.Row row, boolean approved, String input) {
@@ -218,26 +259,68 @@ final class LedgerBook {
                 "冻结余额与申请量不一致，不能结算");
         var used = !approved ? BigDecimal.ZERO : input == null ? amount : new BigDecimal(input);
         require(used.signum() >= 0 && used.compareTo(amount) <= 0, "核准量超出冻结范围");
-        if (used.signum() > 0) append(tx, row, frozen, ledger.accounts().get(2), used, null);
-        var released = amount.subtract(used);
-        if (released.signum() > 0) append(tx, row, frozen, pool, released, null, used.signum() > 0 ? 2 : 1);
+        var movements = movements(tx, row, frozen, amount);
+        var pending = used;
+        int line = 0;
+        for (var movement : movements) {
+            var consumed = pending.min(movement.amount());
+            if (consumed.signum() > 0) {
+                append(tx, row, frozen, ledger.accounts().get(2),
+                        new Movement(movement.detail(), movement.line(), consumed), null, ++line);
+                pending = pending.subtract(consumed);
+            }
+            var released = movement.amount().subtract(consumed);
+            if (released.signum() > 0) {
+                append(tx, row, frozen, pool,
+                        new Movement(movement.detail(), movement.line(), released), null, ++line);
+            }
+        }
     }
 
     String reverse(DSLContext tx, Records.Row row, int revision) {
         require(ledger.reservation() == null, "审批占用不能单独冲销");
         BigDecimal shared = available(tx, lockResource(tx, resourceId(row)));
-        var original = tx.fetchOne("""
-                select * from nf_posting p where app_id=? and module_id=? and record_id=? and reverses is null
-                and not exists (select 1 from nf_posting r where r.app_id=p.app_id and r.module_id=p.module_id
-                  and r.record_id=p.record_id and r.reverses=p.revision)
-                order by revision desc limit 1
-                """, app, module.id(), row.id());
-        require(original != null && original.get("revision", int.class) == revision, "只能冲销本单最近一笔未冲销的流水");
-        String from = original.get("destination", String.class);
-        var amount = original.get("amount", BigDecimal.class);
-        require((pool.equals(from) ? shared : local(tx, row.id(), from)).compareTo(amount) >= 0, "余额已被占用，无法冲销");
-        append(tx, row, from, original.get("source", String.class), amount, revision);
-        return original.get("previous_state", String.class);
+        var latest = tx.fetchOne("""
+                select max(p.revision) from nf_posting p where app_id=? and module_id=? and record_id=?
+                and reverses is null and not exists (select 1 from nf_posting r
+                    where r.app_id=p.app_id and r.module_id=p.module_id and r.record_id=p.record_id
+                      and r.reverses=p.revision and r.line=p.line)
+                """, app, module.id(), row.id()).get(0, Integer.class);
+        require(latest != null, "没有可冲销的流水");
+        var originals = tx.fetch("""
+                select * from nf_posting where app_id=? and module_id=? and record_id=? and revision=?
+                order by line
+                """, app, module.id(), row.id(), latest);
+        require(!originals.isEmpty() && latest == revision, "只能冲销本单最近一笔未冲销的流水");
+        var sharedRequired = originals.stream()
+                .filter(original -> pool.equals(original.get("destination", String.class)))
+                .map(original -> original.get("amount", BigDecimal.class))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        require(sharedRequired.compareTo(shared) <= 0, "共享余额已被占用，无法冲销全部明细");
+        for (var original : originals) {
+            String from = original.get("destination", String.class);
+            var amount = original.get("amount", BigDecimal.class);
+            if (!pool.equals(from)) {
+                require(localLine(tx, row.id(), from, original.get("detail_id", String.class),
+                        original.get("line_id", UUID.class)).compareTo(amount) >= 0,
+                        "余额已被占用，无法冲销");
+            }
+        }
+        for (var original : originals) {
+            append(tx, row, original.get("destination", String.class), original.get("source", String.class),
+                    new Movement(original.get("detail_id", String.class), original.get("line_id", UUID.class),
+                            original.get("amount", BigDecimal.class)),
+                    revision, original.get("line", int.class));
+        }
+        return originals.getFirst().get("previous_state", String.class);
+    }
+
+    private BigDecimal localLine(DSLContext tx, UUID id, String account, String detail, UUID line) {
+        if (line == null) return local(tx, id, account);
+        return tx.fetchOne("""
+                select coalesce(sum(case when source=? then -amount when destination=? then amount else 0 end),0)
+                from nf_posting where app_id=? and module_id=? and record_id=? and detail_id=? and line_id=?
+                """, account, account, app, module.id(), id, detail, line).get(0, BigDecimal.class);
     }
 
     Map<UUID, Position> load(DSLContext tx, List<Records.Row> rows, boolean admin) {

@@ -1,8 +1,8 @@
-export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'FILE' | 'DECISION' | 'STATE'
+export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'DATETIME' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'DURATION' | 'FILE' | 'DECISION' | 'STATE'
 export const formats = { PDF: '.pdf', PNG: '.png', JPEG: '.jpg,.jpeg', TXT: '.txt' }
 export const kinds: Record<Kind, string> = {
-  TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果', FILE: '附件',
-  DECISION: '判断表结果', STATE: '受控状态',
+  TEXT: '单行文本', MEMO: '多行文本', NUMBER: '数字', DATE: '日期', DATETIME: '日期时间', CHOICE: '单选', REFERENCE: '关联记录', DETAIL: '单据明细', FORMULA: '计算结果', FILE: '附件',
+  DURATION: '日期区间天数', DECISION: '判断表结果', STATE: '受控状态',
 }
 export const arithmetic = { ADD: '加', SUBTRACT: '减', MULTIPLY: '乘', DIVIDE: '除以' }
 export const operators = { EQ: '等于', NE: '不等于', GT: '大于', GE: '不小于', LT: '小于', LE: '不大于' }
@@ -10,6 +10,7 @@ export interface Field {
   id: string; label: string; type: Kind; required: boolean; options: string[]; target: string | null
   visibleRole: string; columns: Field[]; total: string | null
   formula?: { left: string; op: keyof typeof arithmetic; right: string } | null
+  dateSpan?: { from: string; to: string; unit: 'CALENDAR'|'WORKDAY'|'HOUR'; includeStart: boolean; calendar?: WorkCalendar | null } | null
   file?: { accept: (keyof typeof formats)[]; maxSizeKB: number; multiple: boolean } | null
   decision?: DecisionTable | null
   snapshot?: { action: string; source: string } | null
@@ -24,7 +25,7 @@ export interface Ledger {
 export interface AllocationSide { reference: string; total: string; match: string | null }
 export interface Allocation { demand: AllocationSide; supply: AllocationSide; quantity: string; unit: string }
 export interface Move { from: string; to: string; partial: boolean }
-export interface Step { role: string; all: boolean; when: Rule | null }
+export interface Step { role: string; all: boolean; when: Rule | null; timeoutHours?: number | null }
 export interface WorkCalendar {
   firstYear: number; lastYear: number; weekdays: number[]; holidays: string[]; extraDays: string[]; offset: number
 }
@@ -54,7 +55,7 @@ export interface Module {
   layouts?: Layout[]
   pattern?: BusinessPattern | null
   reminder?: { date: string; state: string; calendar?: WorkCalendar | null; origin?: { reference: string; state: string } | null } | null
-  claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string} | null } | null
+  claim?: { role: string; limit: number; recycle?: {holdDays:number; idleDays:number; source:string; reference:string; action:string; basis?:'CLAIM_OR_ACTIVITY'|'ACTIVITY'} | null } | null
 }
 export function orderedFields(fields: Field[], order: string[]) {
   const byId = new Map(fields.map(f => [f.id, f]))
@@ -107,8 +108,8 @@ export interface Row {
   position: { balances: Record<string, string>; reversible: number | null } | null
   allocation: { unit: string; remaining: string | null; reversible: number | null; allocated: string | null; progress: string | null } | null
   files: Record<string, { id: string; name: string; size: number }[]>
-  pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean; partial: boolean; agreed: string | null } | null
-  holder: { login: string; mine: boolean; since: string } | null
+  pending: { release: number; step: number; role: string; unanimous: boolean; assigned: boolean; withdrawable: boolean; partial: boolean; agreed: string | null; suspended: boolean } | null
+  holder: { login: string; mine: boolean; since: string; review: boolean } | null
   stock: { unit: string; available: string; allowed: boolean; cutoff: string | null; book: string | null } | null
 }
 export interface Handoff { from: string; to: string; reason: string }

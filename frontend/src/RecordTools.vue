@@ -13,8 +13,8 @@ const measure = ref('')
 const text = ref('')
 const error = ref('')
 const busy = ref(false)
-const numeric = computed(() => props.module.fields.filter(f => f.type==='NUMBER' || f.type==='FORMULA' || f.total))
-const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !['REFERENCE', 'FORMULA', 'DETAIL', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
+const numeric = computed(() => props.module.fields.filter(f => f.type==='NUMBER' || f.type==='FORMULA' || f.type==='DURATION' || f.total))
+const writable = computed(() => props.module.fields.filter(f => !f.snapshot && !['FORMULA', 'DURATION', 'FILE', 'DECISION', 'STATE'].includes(f.type)))
 const canImport = computed(() => props.canCreate && writable.value.length && !props.module.fields.some(f => f.required && !writable.value.includes(f)))
 const groups = computed(() => props.module.states.map(state => {
   const rows = props.rows.filter(row => row.state===state)
@@ -62,8 +62,25 @@ async function submit() {
     const commands = rows.map((line,i) => {
       const cells = line.split('\t')
       if (cells.length!==columns.length) throw new Error(`第 ${i+1} 行列数与表头不符。`)
-      const values = Object.fromEntries(columns.map((id,j)=>[id,cells[j]]))
-      return { requestId: ids[i] ??= crypto.randomUUID(), release: props.release, operation: 'CREATE', revision: 0, values }
+      const values: Record<string,string> = {}
+      const details: Record<string, Record<string,string>[]> = {}
+      columns.forEach((id,j) => {
+        const input = props.module.fields.find(f=>f.id===id)!
+        if (input.type !== 'DETAIL') {
+          values[id] = cells[j]
+          return
+        }
+        try {
+          const parsed = JSON.parse(cells[j] || '[]')
+          if (!Array.isArray(parsed) || parsed.some(row=>!row || typeof row!=='object' || Array.isArray(row))) {
+            throw new Error()
+          }
+          details[id] = parsed
+        } catch {
+          throw new Error(`第 ${i+1} 行「${input.label}」不是有效的明细 JSON。`)
+        }
+      })
+      return { requestId: ids[i] ??= crypto.randomUUID(), release: props.release, operation: 'CREATE', revision: 0, values, details }
     })
     await api(`${props.path}/batch`, commands)
     upload.value?.close()
@@ -77,7 +94,7 @@ async function submit() {
 
 <template>
   <button @click="measure=numeric[0]?.id || ''; report?.showModal()">汇总分析</button>
-  <button :disabled="!rows.length" @click="csv">导出列表</button>
+  <button :disabled="!rows.length" @click="csv">导出当前页</button>
   <button v-if="canImport" @click="upload?.showModal()">批量新建</button>
   <dialog ref="report">
     <h2>{{ module.name }} · 当前筛选范围</h2>
@@ -93,7 +110,7 @@ async function submit() {
   </dialog>
   <dialog ref="upload" class="wide" @cancel="busy && $event.preventDefault()">
     <h2>批量新建{{ module.name }}</h2>
-    <p>从表格复制，首行为字段名，列用制表符分隔，单元格不要换行。每次最多 100 条，任一行失败均不写入。</p>
+    <p>从表格复制，首行为字段名，列用制表符分隔，单元格不要换行。每次最多 100 条，任一行失败均不写入。关联字段填记录 UUID；明细字段填 JSON，例如 [{"amount":"2"}]。</p>
     <p>可填列：{{ writable.map(f=>f.label).join('、') }}</p>
     <label>表格数据<textarea v-model="text" :disabled="busy" rows="8"></textarea></label>
     <p v-if="error" class="error" role="alert">{{ error }}</p>

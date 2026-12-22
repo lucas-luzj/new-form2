@@ -85,12 +85,12 @@ const snapshotActions = computed(() => mod.value.actions.filter(a => a.name && !
 function snapshotInputs(output: Field) {
   return mod.value.fields.filter(f => f!==output && !f.snapshot && (f.type===output.type
     || (output.type==='TEXT' && ['CHOICE','DECISION'].includes(f.type))
-    || (output.type==='NUMBER' && (f.type==='FORMULA' || f.total))))
+    || (output.type==='NUMBER' && (f.type==='FORMULA' || f.type==='DURATION' || f.total))))
 }
 const origins = computed(() => mod.value.fields.filter(f=>f.type==='REFERENCE' && f.required && f.target && f.target!==mod.value.id))
 const originStates = computed(() => app.value.definition.modules.find(m=>m.id===origins.value.find(f=>
   f.id===mod.value.reminder?.origin?.reference)?.target)?.states ?? [])
-const operands = computed(() => mod.value.fields.filter(f => !f.snapshot && (f.type === 'NUMBER' || f.total)))
+const operands = computed(() => mod.value.fields.filter(f => !f.snapshot && (f.type === 'NUMBER' || f.type === 'DURATION' || f.total)))
 const activitySources = computed(() => app.value.definition.modules.filter(m => m.id!==mod.value.id
   && m.actions.length && m.fields.some(f=>f.target===mod.value.id)))
 const activity = computed(() => activitySources.value.find(m=>m.id===mod.value.claim?.recycle?.source))
@@ -219,10 +219,12 @@ function changeType(f: Field) {
   f.columns = f.type === 'DETAIL' ? [field('项目', 'TEXT', true), field('金额', 'NUMBER', true)] : []
   f.total = f.columns[1]?.id ?? null
   f.formula = f.type === 'FORMULA' ? { left: '', op: 'MULTIPLY', right: '' } : null
+  f.dateSpan = f.type === 'DURATION'
+    ? { from: '', to: '', unit: 'CALENDAR', includeStart: false, calendar: null } : null
   f.file = f.type === 'FILE' ? { accept: ['PDF', 'PNG', 'JPEG', 'TXT'], maxSizeKB: 2048, multiple: false } : null
   f.decision = f.type === 'DECISION'
     ? { hit: 'FIRST', fallback: '', rows: [{ conditions: [{field:'',op:'EQ',value:''}], result:'' }] } : null
-  if (f.formula || f.decision || f.type==='STATE') f.required = false
+  if (f.formula || f.dateSpan || f.decision || f.type==='STATE') f.required = false
 }
 function renameState(i: number, value: string) {
   const old = mod.value.states[i]
@@ -368,7 +370,7 @@ async function publishCandidate() {
           <label>类型<select v-model="f.type" @change="changeType(f)">
             <option v-for="(label,type) in kinds" :key="type" :value="type">{{ label }}</option>
           </select></label>
-          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.decision || f.snapshot || f.type==='STATE')"
+          <label class="check"><input type="checkbox" :disabled="!!(f.formula || f.dateSpan || f.decision || f.snapshot || f.type==='STATE')"
             :checked="f.required" @change="setRequired(f,($event.target as HTMLInputElement).checked)">必填</label>
           <button :disabled="mod.fields.length === 1" :aria-label="'删除字段 '+f.label" @click="removeField(i)"><Delete /></button>
           <label v-if="f.type === 'CHOICE' || f.type === 'STATE'" class="full">{{ f.type==='STATE' ? '维度状态，用逗号隔开，首项为初始值。请在「状态与动作」中配置流转。' : '选项，用逗号隔开' }}
@@ -413,6 +415,23 @@ async function publishCandidate() {
             <label>左侧数值<select v-model="f.formula.left"><option v-for="o in operands" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
             <label>运算<select v-model="f.formula.op"><option v-for="(label,k) in arithmetic" :key="k" :value="k">{{ label }}</option></select></label>
             <label>右侧数值<select v-model="f.formula.right"><option v-for="o in operands" :key="o.id" :value="o.id">{{ o.label }}</option></select></label>
+          </div>
+          <div v-if="f.dateSpan" class="full rule">
+            <div class="row-line">
+              <label>起始日期<select v-model="f.dateSpan.from">
+                <option v-for="d in mod.fields.filter(field=>field.type===(f.dateSpan?.unit==='HOUR'?'DATETIME':'DATE'))" :key="d.id" :value="d.id">{{ d.label }}</option>
+              </select></label>
+              <label>结束日期<select v-model="f.dateSpan.to">
+                <option v-for="d in mod.fields.filter(field=>field.type===(f.dateSpan?.unit==='HOUR'?'DATETIME':'DATE'))" :key="d.id" :value="d.id">{{ d.label }}</option>
+              </select></label>
+              <label>计数口径<select v-model="f.dateSpan.unit"
+                @change="f.dateSpan.from=''; f.dateSpan.to=''; f.dateSpan.calendar=null; if(f.dateSpan.unit==='HOUR') f.dateSpan.includeStart=false">
+                <option value="CALENDAR">自然日</option><option value="WORKDAY">工作日</option><option value="HOUR">小时</option>
+              </select></label>
+              <label v-if="f.dateSpan.unit!=='HOUR'" class="check"><input type="checkbox" v-model="f.dateSpan.includeStart">包含起始日</label>
+            </div>
+            <CalendarEditor v-if="f.dateSpan.unit==='WORKDAY'" v-model="f.dateSpan.calendar" />
+            <p>结束日期早于起始日期会阻止保存；计算结果为只读数字，可直接用于判断表和审批条件。</p>
           </div>
           <div v-if="f.type==='DETAIL'" class="full rule">
             <div class="row-line" v-for="(col,n) in f.columns" :key="col.id">
@@ -475,14 +494,15 @@ async function publishCandidate() {
               <div class="row-line">
                 <label>第 {{ n+1 }} 步审批岗位<input v-model="step.role" maxlength="40"></label>
                 <label>办理方式<select v-model="step.all"><option :value="false">任一人通过</option><option :value="true">全员会签</option></select></label>
+                <label>超时挂起（小时）<input v-model.number="step.timeoutHours" type="number" min="1" max="8760" placeholder="不限制"></label>
                 <button :disabled="a.approval.steps.length===1" @click="a.approval.steps.splice(n,1)">移除节点</button>
               </div>
               <RuleEditor v-model="step.when" :fields="mod.fields" />
             </div>
-            <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null})">+ 添加审批节点</button>
+            <button class="link" @click="a.approval.steps.push({role:'',all:false,when:null,timeoutHours:null})">+ 添加审批节点</button>
           </div>
           <div class="row-line">
-            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
+            <button v-if="(!mod.ledger || mod.ledger.reservation) && !mod.allocation && !a.transitions?.length" class="link" @click="a.approval=a.approval?null:{approved:mod.states[2] || '',steps:[{role:'',all:false,when:null,timeoutHours:null}]}">{{ a.approval ? '取消审批' : '+ 发起审批' }}</button>
             <button class="link" @click="mod.actions.splice(i,1)">删除动作</button></div>
           <p>{{ explain(mod,a) }}</p>
         </div>
@@ -555,7 +575,7 @@ async function publishCandidate() {
           <label>每人名额<input v-model.number="mod.claim.limit" type="number" min="1" max="100000"></label>
           <p class="full">自动回收需要另一个模块关联本模块并配置有效活动动作。仅持有人成功办理该动作时重置空闲期，按 24 小时计一天。</p>
           <button class="link" :disabled="!mod.claim.recycle && !activitySources.length"
-            @click="mod.claim.recycle=mod.claim.recycle?null:{holdDays:7,idleDays:30,source:activitySources[0].id,reference:'',action:''}">
+            @click="mod.claim.recycle=mod.claim.recycle?null:{holdDays:7,idleDays:30,source:activitySources[0].id,reference:'',action:'',basis:'CLAIM_OR_ACTIVITY'}">
             {{ mod.claim.recycle ? '关闭后续领取的自动回收' : '启用自动回收' }}
           </button>
           <template v-if="mod.claim.recycle">
@@ -568,6 +588,12 @@ async function publishCandidate() {
             <label>有效活动动作<select v-model="mod.claim.recycle.action">
               <option v-for="a in activity?.actions" :key="a.name">{{ a.name }}</option>
             </select></label>
+            <label class="full">连续空闲起算
+              <select v-model="mod.claim.recycle.basis">
+                <option value="CLAIM_OR_ACTIVITY">取本轮领取与最近有效活动中较晚者</option>
+                <option value="ACTIVITY">只看最近有效活动；缺少历史时待核实</option>
+              </select>
+            </label>
             <label>领取满多少天<input type="number" min="0" max="3650" v-model.number="mod.claim.recycle.holdDays"></label>
             <label>且连续空闲超过多少天<input type="number" min="1" max="3650" v-model.number="mod.claim.recycle.idleDays"></label>
           </template>

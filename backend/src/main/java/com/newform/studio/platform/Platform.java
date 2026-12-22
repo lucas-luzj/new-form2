@@ -34,6 +34,8 @@ class Platform {
     record Account(String login, String password, String department, String role) {}
     record Identity(String department, String role) {}
     record Membership(UUID user, Identity identity, boolean remove) {}
+    record Delegation(String principal, String delegate, String role, String expires) {}
+    record DelegationChange(String principal, String delegate, String role, Integer days, boolean remove) {}
     record App(UUID id, int revision, int active, Definition definition, List<String> blockedCreates) {}
     record Save(UUID id, int revision, Definition definition, Conversion.Consent conversion) {
         Save(UUID id, int revision, Definition definition) {
@@ -140,6 +142,53 @@ class Platform {
     List<User> users(User user) {
         user.requireAdmin();
         return db.fetch("select id, login, department, role_name, administrator from nf_user order by login").into(User.class);
+    }
+
+    List<Delegation> delegations(User admin, String principal) {
+        admin.requireAdmin();
+        return db.fetch("""
+                select p.login,d.login,t.role_name,t.expires_at::text
+                from nf_delegation t
+                join nf_user p on p.id=t.principal
+                join nf_user d on d.id=t.delegate
+                where p.login=?
+                order by d.login,t.role_name
+                """, principal).into(Delegation.class);
+    }
+
+    List<Delegation> delegation(User admin, DelegationChange change) {
+        admin.requireAdmin();
+        Definition.checkLabel(change.principal);
+        Definition.checkLabel(change.delegate);
+        Definition.checkLabel(change.role);
+        var principal = db.fetchOne("select id from nf_user where login=?", change.principal);
+        var delegate = db.fetchOne("select id from nf_user where login=?", change.delegate);
+        require(principal != null && delegate != null, "请选择有效的委托人和接收人");
+        var from = principal.get(0, UUID.class);
+        var to = delegate.get(0, UUID.class);
+        require(!from.equals(to), "不能委托给本人");
+        require(db.fetchExists(org.jooq.impl.DSL.table("nf_identity"), org.jooq.impl.DSL.field("id", UUID.class).eq(from)
+                        .and(org.jooq.impl.DSL.field("role_name", String.class).eq(change.role))),
+                "委托人未拥有该审批岗位");
+        require(db.fetchExists(org.jooq.impl.DSL.table("nf_identity"), org.jooq.impl.DSL.field("id", UUID.class).eq(to)
+                        .and(org.jooq.impl.DSL.field("role_name", String.class).eq(change.role))),
+                "接收人未拥有该审批岗位");
+        int changed;
+        if (change.remove) {
+            changed = db.execute("""
+                    delete from nf_delegation where principal=? and delegate=? and role_name=?
+                    """, from, to, change.role);
+        } else {
+            require(change.days != null && change.days > 0 && change.days <= 365, "委托有效期须为 1 至 365 天");
+            changed = db.execute("""
+                    insert into nf_delegation(principal,delegate,role_name,expires_at)
+                    values(?,?,?,current_timestamp + ? * interval '1 day')
+                    on conflict(principal,delegate,role_name) do update
+                    set expires_at=excluded.expires_at,created_at=current_timestamp
+                    """, from, to, change.role, change.days);
+        }
+        require(changed == 1, change.remove ? "委托不存在" : "无法保存委托");
+        return delegations(admin, change.principal);
     }
 
     List<App> apps(User user, boolean design) {

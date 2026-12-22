@@ -10,6 +10,8 @@ import ModelSettings from './ModelSettings.vue'
 import { api, fresh, type Application, type Definition, type Identity, type Todo, type User } from './platform'
 import { templates } from './templates'
 
+interface Delegation { principal: string; delegate: string; role: string; expires: string }
+
 const lab = location.pathname === '/borrow-lab.html' || location.search === '?lab=borrow'
 const session = ref<{ setup: boolean; user: User | null }>()
 const user = computed(() => session.value?.user)
@@ -25,6 +27,8 @@ const members = ref<User[]>([])
 const identities = ref<Identity[]>([])
 const member = ref<User>()
 const assigned = ref<Identity[]>([])
+const delegations = ref<Delegation[]>([])
+const delegation = ref({ delegate: '', role: '', days: 30 })
 const todos = ref<Todo[]>([])
 const focus = ref<Todo>()
 const identityIndex = computed(() => identities.value.findIndex(i => i.role===user.value?.role && i.department===user.value.department))
@@ -68,12 +72,23 @@ function editMember(target?: User) {
   perform(async () => {
     assigned.value = target ? await api<Identity[]>(`identities?member=${target.id}`) : []
     member.value = target
+    delegations.value = target ? await api<Delegation[]>(`delegations?principal=${encodeURIComponent(target.login)}`) : []
+    delegation.value = { delegate: '', role: '', days: 30 }
     credentials.value = { login: '', password: '', department: '', role: '' }
   })
 }
 async function changeIdentity(identity: Identity, remove: boolean) {
   assigned.value = await api<Identity[]>('identities', { user: member.value?.id, identity, remove })
   credentials.value.department = credentials.value.role = ''
+}
+async function changeDelegation(remove = false, value?: Delegation) {
+  delegations.value = await api<Delegation[]>('delegations', {
+    principal: member.value?.login,
+    delegate: value?.delegate ?? delegation.value.delegate,
+    role: value?.role ?? delegation.value.role,
+    days: delegation.value.days,
+    remove,
+  })
 }
 onMounted(() => {
   if (!lab) perform(async () => {
@@ -258,6 +273,24 @@ function home() {
               <button v-if="identity.department!==member.department || identity.role!==member.role" type="button"
                 class="link" :disabled="busy" @click="perform(()=>changeIdentity(identity,true))">撤销身份</button>
               <small v-else>主身份</small>
+            </div>
+            <h4>审批委托</h4>
+            <div v-for="item in delegations" :key="item.delegate+item.role" class="row-line">
+              <span>{{ item.delegate }} · {{ item.role }} · 至 {{ item.expires.slice(0,10) }}</span>
+              <button type="button" class="link" :disabled="busy" @click="perform(()=>changeDelegation(true,item))">撤销委托</button>
+            </div>
+            <div class="row-line">
+              <select v-model="delegation.delegate" aria-label="审批代理人">
+                <option value="" disabled>选择代理人</option>
+                <option v-for="candidate in members.filter(m=>!m.admin && m.id!==member?.id)" :key="candidate.id" :value="candidate.login">{{ candidate.login }}</option>
+              </select>
+              <select v-model="delegation.role" aria-label="审批委托角色">
+                <option value="" disabled>选择角色</option>
+                <option v-for="role in [...new Set(assigned.map(i=>i.role))]" :key="role">{{ role }}</option>
+              </select>
+              <label>有效天数<input v-model.number="delegation.days" type="number" min="1" max="365"></label>
+              <button type="button" :disabled="busy || !delegation.delegate || !delegation.role"
+                @click="perform(()=>changeDelegation())">保存委托</button>
             </div>
             <button type="button" class="link" :disabled="busy" @click="editMember()">返回成员列表</button>
           </div>

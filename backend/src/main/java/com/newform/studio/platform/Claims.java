@@ -16,17 +16,20 @@ import static org.jooq.impl.DSL.*;
 import static org.springframework.http.HttpStatus.FORBIDDEN;
 
 final class Claims {
-    record Holder(String login, boolean mine, String since) {}
+    record Holder(String login, boolean mine, String since, boolean review) {}
 
     static Map<UUID, Holder> load(DSLContext tx, UUID app, Module module, List<Records.Row> rows, User user) {
         if (module.claim() == null) return Map.of();
         var holders = new HashMap<UUID, Holder>();
         var records = tx.fetch("""
-                select c.record_id,u.login,c.holder=?,c.claimed_at::text from nf_claim c join nf_user u on c.holder=u.id
+                select c.record_id,u.login,c.holder=?,c.claimed_at::text,
+                       c.idle_basis='ACTIVITY' and c.last_activity is null
+                  from nf_claim c join nf_user u on c.holder=u.id
                 where c.app_id=? and c.module_id=? and c.record_id=any(?::uuid[])
                 """, user.id(), app, module.id(), rows.stream().map(Records.Row::id).toArray(UUID[]::new));
         for (var r : records) {
-            holders.put(r.get(0, UUID.class), new Holder(r.get(1, String.class), r.get(2, boolean.class), r.get(3, String.class)));
+            holders.put(r.get(0, UUID.class), new Holder(r.get(1, String.class), r.get(2, boolean.class),
+                    r.get(3, String.class), r.get(4, boolean.class)));
         }
         return holders;
     }
@@ -44,12 +47,23 @@ final class Claims {
                     app, module.id(), user.id()).get(0, int.class);
             require(used < rule.limit(), "领取名额已达上限：" + rule.limit());
             var timer = rule.recycle();
+            OffsetDateTime lastActivity = null;
+            if (timer != null) {
+                lastActivity = tx.fetchOne("""
+                        select max(occurred_at) from nf_history
+                        where app_id=? and module_id=? and operation=?
+                          and result->'values'->>?=? and occurred_at<=clock_timestamp()
+                        """, app, timer.source(), timer.action(), timer.reference(), row.id().toString())
+                        .get(0, OffsetDateTime.class);
+            }
             tx.execute("""
-                    insert into nf_claim(app_id,module_id,record_id,holder,rule_release,hold_days,idle_days,source_module,source_field,source_action)
-                    values(?,?,?,?,?,?,?,?,?,?)
+                    insert into nf_claim(app_id,module_id,record_id,holder,rule_release,hold_days,idle_days,
+                                         source_module,source_field,source_action,last_activity,idle_basis)
+                    values(?,?,?,?,?,?,?,?,?,?,?::timestamptz,?)
                     """, app, module.id(), row.id(), user.id(), release, timer == null ? null : timer.holdDays(),
                     timer == null ? null : timer.idleDays(), timer == null ? null : timer.source(),
-                    timer == null ? null : timer.reference(), timer == null ? null : timer.action());
+                    timer == null ? null : timer.reference(), timer == null ? null : timer.action(), lastActivity,
+                    timer == null ? Definition.RecycleBasis.CLAIM_OR_ACTIVITY.name() : timer.basis().name());
         } else if (operation == Records.Operation.RELEASE) {
             require(current != null, "记录尚未领取");
             if (!current.mine && !user.admin()) throw new ResponseStatusException(FORBIDDEN, "仅持有人或管理员可退回");
@@ -81,7 +95,13 @@ final class Claims {
     private static final String DUE = """
             idle_days is not null
             and ?::timestamptz >= claimed_at + hold_days * interval '24 hours'
-            and ?::timestamptz > greatest(claimed_at,last_activity) + idle_days * interval '24 hours'
+            and case
+                when idle_basis='ACTIVITY' then
+                    last_activity is not null
+                    and ?::timestamptz > last_activity + idle_days * interval '24 hours'
+                else
+                    ?::timestamptz > greatest(claimed_at,last_activity) + idle_days * interval '24 hours'
+            end
             """;
 
     static int recycle(Platform platform) {
@@ -90,7 +110,7 @@ final class Claims {
 
     static int recycle(Platform platform, OffsetDateTime cutoff) {
         var candidates = platform.db.fetch("select app_id,module_id,record_id from nf_claim where " + DUE
-                + " order by claimed_at limit 100", cutoff, cutoff);
+                + " order by claimed_at limit 100", cutoff, cutoff, cutoff);
         int count = 0;
         for (var item : candidates) {
             var app = item.get(0, UUID.class);
@@ -105,7 +125,7 @@ final class Claims {
                 var revision = field(name("revision"), Integer.class);
                 int next = tx.select(revision).from(table).where(record).forUpdate().fetchSingle(revision) + 1;
                 var claim = tx.fetchOne("delete from nf_claim where app_id=? and module_id=? and record_id=? and "
-                        + DUE + " returning holder,rule_release", app, key, id, cutoff, cutoff);
+                        + DUE + " returning holder,rule_release", app, key, id, cutoff, cutoff, cutoff);
                 if (claim == null) return false;
                 tx.update(table).set(revision, next).where(record).execute();
                 tx.execute("""

@@ -132,6 +132,16 @@ final class Rehearsals {
         });
     }
 
+    void failure(User owner, UUID id, UUID actor, String module, Records.Command command, String error) {
+        run(owner, id, isolated -> {
+            require(error != null && !error.isBlank() && error.length() <= 1000, "请记录有效的拒绝原因");
+            isolated.db.execute("""
+                    insert into sim_failure(actor,module_id,payload,error) values(?,?,?::jsonb,?)
+                    """, actor, module, isolated.mapper.writeValueAsString(command), error);
+            return null;
+        });
+    }
+
     Session add(User owner, UUID id, Member member) {
         return run(owner, id, isolated -> snapshot(isolated, id, insert(isolated.db, member, false)));
     }

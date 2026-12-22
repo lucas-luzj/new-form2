@@ -9,6 +9,7 @@ import ScanDesk from './ScanDesk.vue'
 import type { Handoff, Metric, ReportGroup } from './platform'
 import { api, can, condition, defaultColumns, explain, formats, type Application, type Details, type Field, type HistoryItem, type Row, type Todo, type User } from './platform'
 
+interface RowPage { rows: Row[]; total: number; page: number; size: number }
 const props = defineProps<{ app: Application; user: User; focus?: Todo; sandbox?: string }>()
 defineEmits<{ close: [] }>()
 const modules = props.app.definition.modules
@@ -32,9 +33,14 @@ const defaults = computed(() => defaultColumns(mod.value, mobile.value ? 'CARD' 
 const columns = ref(mod.value.fields)
 const shown = computed(() => scanning.value ? mod.value.fields : columns.value)
 watch(mod, () => { scanning.value = false })
-watch(scanning, () => { scanned.value = '' })
+watch(scanning, () => { scanned.value = ''; page.value = 1; refresh() })
 const focused = ref(props.focus?.record)
 const rows = ref<Row[]>([])
+const page = ref(1)
+const pageSize = ref(50)
+const total = ref(0)
+const sort = ref('')
+const descending = ref(false)
 const related = ref<Record<string, Row[]>>({})
 const search = ref('')
 const status = ref('')
@@ -55,6 +61,7 @@ function openSource(metric: Metric, group: ReportGroup) {
   search.value = status.value = ''
   assigned.value = false
   focused.value = undefined
+  page.value = 1
   refresh()
 }
 const busy = ref(false)
@@ -65,15 +72,39 @@ const handoffDialog = ref<HTMLDialogElement>()
 const handoff = ref<{ row: Row; assignees: string[]; replacements: string[]; input: Handoff }>()
 const partial = ref<{ row: Row; action?: string; source: string; amount: string; counting?: boolean }>()
 const assigned = ref(false)
+const fullList = computed(() => scanning.value || !!focused.value || assigned.value || !!drill.value)
 const timeline = ref<HTMLDialogElement>()
 const history = ref<HistoryItem[]>([])
+function decimalSum(left: string, right: string) {
+  const scaled = (value: string) => {
+    const [whole, fraction = ''] = value.split('.')
+    return BigInt(whole + fraction.padEnd(6, '0').slice(0, 6))
+  }
+  const total = scaled(left) + scaled(right)
+  const sign = total < 0n ? '-' : ''
+  const digits = (total < 0n ? -total : total).toString().padStart(7, '0')
+  return sign + `${digits.slice(0,-6)}.${digits.slice(-6)}`.replace(/\.?0+$/,'')
+}
+const historyView = computed(() => {
+  const grouped: HistoryItem[] = []
+  for (const event of history.value) {
+    if (!event.entry) { grouped.push(event); continue }
+    const previous = grouped.find(item => item.revision === event.revision
+      && item.login === event.login && item.operation === event.operation
+      && item.entry?.source === event.entry?.source && item.entry?.destination === event.entry?.destination
+      && item.entry?.reverses === event.entry?.reverses)
+    if (!previous) grouped.push({ ...event, entry: event.entry ? { ...event.entry } : null })
+    else if (previous.entry && event.entry) previous.entry.amount = decimalSum(previous.entry.amount, event.entry.amount)
+  }
+  return grouped
+})
 const editing = ref<Row>()
 const values = ref<Record<string, string>>({})
 const details = ref<Details>({})
 const uploads = ref<Record<string, File[]>>({})
 const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
-const regular = computed(() => mod.value.fields.filter(f => !f.snapshot && !['DETAIL','FORMULA','FILE','DECISION','STATE'].includes(f.type)))
+const regular = computed(() => mod.value.fields.filter(f => !f.snapshot && !['DETAIL','FORMULA','DURATION','FILE','DECISION','STATE'].includes(f.type)))
 const decisions = computed(() => mod.value.fields.filter(f => f.decision))
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
@@ -82,9 +113,11 @@ const allocationUnit = computed(() => modules.find(m => m.allocation && m.fields
 const prefix = props.sandbox ? `rehearsals/${props.sandbox}/${props.user.id}/` : ''
 const path = (key: string) => `${prefix}apps/${props.app.id}/${key}`
 const load = (key: string) => api<Row[]>(`${path(key)}?release=${props.app.active}`)
+function printList() { window.print() }
 const visible = computed(() => rows.value.filter(row => scanning.value ? row.id===scanned.value :
-  matchesGroup(row) && (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned) && (!status.value || row.state === status.value) && mod.value.fields.some(f =>
-    display(f, row).toLowerCase().includes(search.value.trim().toLowerCase()))))
+  matchesGroup(row) && (!focused.value || row.id===focused.value) && (!assigned.value || row.pending?.assigned)
+    && (!fullList.value || (!status.value || row.state === status.value) && mod.value.fields.some(f =>
+      display(f, row).toLowerCase().includes(search.value.trim().toLowerCase())))))
 
 function caption(id: string, row: Row) {
   const label = modules.find(m => m.id === id)?.fields.find(f => f.type !== 'REFERENCE')
@@ -104,7 +137,22 @@ async function refresh() {
   rows.value = []
   related.value = {}
   try {
-    rows.value = await load(mod.value.id)
+    if (fullList.value) {
+      rows.value = await load(mod.value.id)
+      total.value = rows.value.length
+    } else {
+      const query = new URLSearchParams({
+        release: String(props.app.active), page: String(page.value), size: String(pageSize.value),
+        descending: String(descending.value),
+      })
+      if (search.value.trim()) query.set('search', search.value.trim())
+      if (status.value) query.set('state', status.value)
+      if (sort.value) query.set('sort', sort.value)
+      const result = await api<RowPage>(`${path(mod.value.id)}/page?${query}`)
+      rows.value = result.rows
+      total.value = result.total
+      page.value = result.page
+    }
     const targets = new Set(mod.value.fields.map(f => f.target).filter((id): id is string => !!id))
     for (const id of targets) {
       if (modules.some(m => m.id === id)) related.value[id] = await load(id)
@@ -122,7 +170,7 @@ function edit(row?: Row) {
   uploads.value = {}
   editing.value = row
   values.value = { ...row?.values }
-  for (const f of mod.value.fields) if (f.formula || f.decision || f.snapshot || f.type==='STATE') delete values.value[f.id]
+  for (const f of mod.value.fields) if (f.formula || f.dateSpan || f.decision || f.snapshot || f.type==='STATE') delete values.value[f.id]
   details.value = {}
   for (const f of lines.value) {
     delete values.value[f.id]
@@ -245,28 +293,37 @@ async function showHistory(row: Row) {
   </div>
   <fieldset :disabled="busy" class="card runtime">
     <div class="tabs">
-      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; search=''; status=''; assigned=false; focused=undefined; drill=undefined; refresh()">{{ m.name }}</button>
+      <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="mod=m; page=1; search=''; status=''; assigned=false; focused=undefined; drill=undefined; refresh()">{{ m.name }}</button>
       <button v-if="scanFields.length" :aria-pressed="scanning" @click="scanning=!scanning">{{ scanning ? '退出扫码' : '扫码工作台' }}</button>
       <Reports v-if="!scanning" :app="app" :prefix="prefix" @drill="openSource" />
       <Assistant v-if="!scanning" :key="mod.id" :module="mod" :rows="rows" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
-        @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event" />
+        @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event; page=1; refresh()" />
     </div>
     <ScanDesk v-if="scanning" v-model="scanned" :fields="scanFields" :rows="rows" :busy="busy" />
     <p v-if="drill && !scanning" class="notice">报表来源：{{ drill.metric.name }} · {{ drill.group.month }} {{ drill.group.key }} {{ drill.metric.state }}
-      <button class="link" @click="drill=undefined">清除报表筛选</button>
+      <button class="link" @click="drill=undefined; page=1; refresh()">清除报表筛选</button>
     </p>
     <div v-show="!scanning" class="filters">
-      <input v-model="search" placeholder="搜索记录" aria-label="搜索记录">
-      <select v-model="status" aria-label="筛选状态">
+      <input v-model="search" placeholder="搜索记录" aria-label="搜索记录" @keyup.enter="page=1; refresh()">
+      <select v-model="status" aria-label="筛选状态" @change="page=1; refresh()">
         <option value="">全部状态</option><option v-for="s in mod.states" :key="s">{{ s }}</option>
       </select>
+      <select v-model="sort" aria-label="排序字段" @change="page=1; refresh()">
+        <option value="">按记录</option><option value="revision">按修订</option>
+        <option v-for="f in mod.fields.filter(f=>f.type!=='FILE' && (f.type!=='DETAIL' || f.total))" :key="f.id" :value="f.id">{{ f.label }}</option>
+      </select>
+      <button class="link" @click="descending=!descending; page=1; refresh()">{{ descending ? '降序' : '升序' }}</button>
+      <button class="link" @click="printList">打印</button>
       <button @click="refresh"><Refresh />刷新</button>
       <ListPreferences :fields="mod.fields" :mobile="mobile" :storage-key="layoutKey" :defaults="defaults" @change="columns=$event" />
-      <button v-if="focused" @click="focused=undefined">显示全部记录</button>
-      <button v-if="assigned || rows.some(r=>r.pending)" :aria-pressed="assigned" @click="assigned=!assigned">待我审批 · {{ rows.filter(r=>r.pending?.assigned).length }}</button>
+      <button v-if="focused" @click="focused=undefined; page=1; refresh()">显示全部记录</button>
+      <button :aria-pressed="assigned"
+        @click="assigned=!assigned; page=1; refresh()">待我审批{{ assigned ? ` · ${visible.length}` : '' }}</button>
       <RecordTools :key="mod.id" :module="mod" :rows="visible" :display="display" :path="path(mod.id)" :release="app.active" :can-create="canCreate"
-        @filter="status=$event" @imported="focused=undefined; assigned=false; search=''; status=''; refresh()" />
-      <small>{{ visible.length }} 条记录</small>
+        @filter="status=$event; page=1; refresh()"
+        @imported="focused=undefined; assigned=false; search=''; status=''; page=1; refresh()" />
+      <small v-if="fullList">共 {{ visible.length }} 条</small>
+      <small v-else>第 {{ page }} 页 · 共 {{ total }} 条</small>
     </div>
     <p v-if="error && !form?.open && !transfer?.open && !handoffDialog?.open" class="error" role="alert">{{ error }}</p>
     <div v-if="!scanning || scanned" class="table-wrap">
@@ -292,8 +349,8 @@ async function showHistory(row: Row) {
           <td v-if="allocationUnit" :data-label="`待分配（${allocationUnit}）`">{{ row.allocation?.remaining }}</td>
           <td v-if="allocationUnit" data-label="分配进度">{{ row.allocation?.progress }} · 已分配 {{ row.allocation?.allocated }} {{ allocationUnit }}</td>
           <td data-label="状态"><span class="badge">{{ row.state }}</span>
-            <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}</p>
-            <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}` : '共享池' }}</p>
+            <p v-if="row.pending">v{{ row.pending.release }} · 第 {{ row.pending.step }} 步 · {{ row.pending.role }}{{ row.pending.unanimous ? '会签' : '或签' }}{{ row.pending.suspended ? ' · 已超时挂起，待管理员转交' : '' }}</p>
+            <p v-if="mod.claim">{{ row.holder ? `持有人：${row.holder.login}${row.holder.review ? ' · 自动回收待核实' : ''}` : '共享池' }}</p>
             <template v-if="row.stock">
               <p>共享余额：{{ row.stock.available }} {{ row.stock.unit }}</p>
               <p v-if="row.stock.cutoff">盘点中 · 截止 {{ row.stock.cutoff }} · 账面 {{ row.stock.book }} {{ row.stock.unit }}</p>
@@ -325,6 +382,11 @@ async function showHistory(row: Row) {
       </table>
     </div>
     <div v-if="!scanning && !visible.length && !error" class="empty">{{ busy ? '正在加载…' : search || status ? '没有匹配的记录' : '暂无记录' }}</div>
+    <div v-if="!fullList && total>pageSize" class="actions">
+      <button :disabled="page===1 || busy" @click="page--; refresh()">上一页</button>
+      <select v-model.number="pageSize" @change="page=1; refresh()"><option :value="25">25 条/页</option><option :value="50">50 条/页</option><option :value="100">100 条/页</option></select>
+      <button :disabled="page*pageSize>=total || busy" @click="page++; refresh()">下一页</button>
+    </div>
     <details v-if="mod.actions.length || decisions.length"><summary>查看业务规则</summary>
       <div v-for="f in decisions" :key="f.id">
         <b>{{ f.label }} · {{ f.decision?.hit === 'FIRST' ? '从上到下取首个匹配项' : '只允许命中一行' }}</b>
@@ -350,7 +412,7 @@ async function showHistory(row: Row) {
             <option value="">请选择</option>
             <option v-for="r in related[f.target]" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
           </select>
-          <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
+          <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':f.type==='DATETIME'?'datetime-local':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'" :required="f.required" maxlength="300">
         </label>
         <section v-for="f in fileFields" :key="f.id" class="full">
           <label>{{ f.label }}{{ f.required ? ' *' : '' }}
@@ -419,7 +481,7 @@ async function showHistory(row: Row) {
     </form>
   </dialog>
   <dialog ref="timeline"><h2>操作历史</h2>
-    <p v-for="(event,i) in history" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
+    <p v-for="(event,i) in historyView" :key="i"><b>{{ event.login }} · {{ event.operation }}</b><br>
       <span v-if="event.handoff">{{ event.handoff.from }} → {{ event.handoff.to }} · {{ event.handoff.reason }}<br></span>
       <span v-if="event.due">当时的截止日：{{ event.due }}<br></span>
       <span v-if="event.entry">{{ event.entry.source }} → {{ event.entry.destination }} · {{ event.entry.amount }} {{ mod.ledger?.unit ?? mod.allocation?.unit }}{{ event.entry.reverses ? ` · 冲销修订 ${event.entry.reverses}` : '' }}<br></span>

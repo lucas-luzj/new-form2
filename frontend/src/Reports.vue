@@ -8,6 +8,7 @@ const dialog = ref<HTMLDialogElement>()
 const index = ref(0)
 const report = computed(() => props.app.definition.reports?.[index.value])
 const rows = ref<{ group: ReportGroup; cells: string[] }[]>([])
+const asOf = ref('')
 const error = ref('')
 const busy = ref(false)
 async function load() {
@@ -16,7 +17,8 @@ async function load() {
   error.value = ''
   rows.value = []
   try {
-    rows.value = await api(`${props.prefix}reports/${props.app.id}/${report.value.id}?release=${props.app.active}`)
+    const point = asOf.value ? `&asOf=${encodeURIComponent(new Date(asOf.value).toISOString())}` : ''
+    rows.value = await api(`${props.prefix}reports/${props.app.id}/${report.value.id}?release=${props.app.active}${point}`)
   } catch (e) {
     error.value = (e as Error).message
   } finally { busy.value = false }
@@ -37,6 +39,7 @@ function describe(m: Metric) {
       <label>选择报表<select v-model="index" :disabled="busy" @change="load">
         <option v-for="(r,i) in app.definition.reports" :key="r.id" :value="i">{{ r.name }}</option>
       </select></label>
+      <label>历史时点（仅快照指标）<input v-model="asOf" type="datetime-local"></label>
       <button :disabled="busy" @click="load">重新统计</button>
       <button @click="dialog?.close()">关闭</button>
     </div>

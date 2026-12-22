@@ -70,6 +70,7 @@ class WorkspaceController {
     @Scheduled(fixedDelay = 60000)
     void recycleClaims() {
         Claims.recycle(platform);
+        Approvals.expire(platform);
     }
 
     @Scheduled(fixedDelay = 300000)
@@ -143,6 +144,16 @@ class WorkspaceController {
     @PostMapping(value = "/identities", consumes = APPLICATION_JSON_VALUE)
     List<Platform.Identity> membership(HttpSession session, @RequestBody Platform.Membership change) {
         return platform.membership(current(session), change);
+    }
+
+    @GetMapping("/delegations")
+    List<Platform.Delegation> delegations(HttpSession session, @RequestParam String principal) {
+        return platform.delegations(current(session), principal);
+    }
+
+    @PostMapping(value = "/delegations", consumes = APPLICATION_JSON_VALUE)
+    List<Platform.Delegation> delegation(HttpSession session, @RequestBody Platform.DelegationChange change) {
+        return platform.delegation(current(session), change);
     }
 
     @PostMapping(value = "/switch", consumes = APPLICATION_JSON_VALUE)
@@ -404,8 +415,9 @@ class WorkspaceController {
 
     @GetMapping({"/reports/{app}/{id}", "/rehearsals/{sandbox}/{actor}/reports/{app}/{id}"})
     List<Report.Row> report(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
-                            @PathVariable String id, @RequestParam int release) {
-        return withRecords(current(session), path, (runtime, user) -> runtime.report(user, app, id, release));
+                            @PathVariable String id, @RequestParam int release,
+                            @RequestParam(required = false) java.time.OffsetDateTime asOf) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.report(user, app, id, release, asOf));
     }
 
     @GetMapping({LIVE, SIM})
@@ -414,9 +426,26 @@ class WorkspaceController {
         return withRecords(current(session), path, (runtime, user) -> runtime.list(user, app, module, release));
     }
 
+    @GetMapping({LIVE + "/page", SIM + "/page"})
+    Records.Page page(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                      @PathVariable String module, @RequestParam int release,
+                      @RequestParam(required = false) String search, @RequestParam(required = false) String state,
+                      @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "50") int size,
+                      @RequestParam(required = false) String sort,
+                      @RequestParam(defaultValue = "false") boolean descending) {
+        return withRecords(current(session), path,
+                (runtime, user) -> runtime.page(user, app, module, release, search, state, page, size, sort, descending));
+    }
+
     @PostMapping(value = {LIVE + "/proposals", SIM + "/proposals"}, consumes = APPLICATION_JSON_VALUE)
     Records.Proposal proposeAction(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
                                    @PathVariable String module, @RequestBody Records.Suggestion input) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.propose(user, app, module, input));
+    }
+
+    @PostMapping(value = {LIVE + "/proposal-batches", SIM + "/proposal-batches"}, consumes = APPLICATION_JSON_VALUE)
+    Records.BatchProposal proposeActions(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                                        @PathVariable String module, @RequestBody Records.BatchSuggestion input) {
         return withRecords(current(session), path, (runtime, user) -> runtime.propose(user, app, module, input));
     }
 
@@ -426,10 +455,26 @@ class WorkspaceController {
         return withRecords(current(session), path, (runtime, user) -> runtime.confirm(user, app, module, id));
     }
 
+    @PostMapping(value = {LIVE + "/proposal-batches/{id}/confirm", SIM + "/proposal-batches/{id}/confirm"},
+            consumes = APPLICATION_JSON_VALUE)
+    List<Records.Row> confirmBatch(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                                   @PathVariable String module, @PathVariable UUID id) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.confirm(user, app, module, id, true));
+    }
+
     @PostMapping(value = {LIVE, SIM}, consumes = APPLICATION_JSON_VALUE)
     Records.Row execute(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
                         @PathVariable String module, @RequestBody Records.Command cmd) {
-        return withRecords(current(session), path, (runtime, user) -> runtime.execute(user, app, module, cmd));
+        var owner = current(session);
+        try {
+            return withRecords(owner, path, (runtime, user) -> runtime.execute(user, app, module, cmd));
+        } catch (IllegalArgumentException | ResponseStatusException e) {
+            if (path.containsKey("sandbox")) {
+                rehearsals.failure(owner, UUID.fromString(path.get("sandbox")), UUID.fromString(path.get("actor")),
+                        module, cmd, e instanceof ResponseStatusException ex ? ex.getReason() : e.getMessage());
+            }
+            throw e;
+        }
     }
 
     @PostMapping(value = {LIVE, SIM}, consumes = MediaType.MULTIPART_FORM_DATA_VALUE, headers = "X-NewForm-Upload=1")

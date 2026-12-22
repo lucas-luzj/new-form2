@@ -51,7 +51,7 @@ function toggleGroup(report: Report) {
           <option v-for="(label,id) in measures" :key="id" :value="id">{{ label }}</option>
         </select></label>
         <label v-if="m.measure!=='COUNT'">统计字段<select v-model="m.value">
-          <option v-for="f in fields(m).filter(f=>f.total || ['NUMBER','FORMULA'].includes(f.type) || (m.measure==='DISTINCT' && !['FILE','REFERENCE','DETAIL'].includes(f.type)))" :key="f.id" :value="f.id">{{ caption(f) }}</option>
+          <option v-for="f in fields(m).filter(f=>f.total || ['NUMBER','FORMULA','DURATION'].includes(f.type) || (m.measure==='DISTINCT' && !['FILE','REFERENCE','DETAIL'].includes(f.type)))" :key="f.id" :value="f.id">{{ caption(f) }}</option>
         </select></label>
         <label>指标单位<input v-model.trim="m.unit" maxlength="40"></label>
         <label>仅统计状态<select v-model="m.state">

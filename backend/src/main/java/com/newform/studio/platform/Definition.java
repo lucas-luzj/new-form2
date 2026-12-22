@@ -3,6 +3,7 @@ package com.newform.studio.platform;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.HashSet;
 import java.util.List;
@@ -44,13 +45,14 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         if (releaseReviewer == null) releaseReviewer = "";
     }
 
-    public enum Kind { TEXT, MEMO, NUMBER, DATE, CHOICE, REFERENCE, DETAIL, FORMULA, FILE, DECISION, STATE }
+    public enum Kind { TEXT, MEMO, NUMBER, DATE, DATETIME, CHOICE, REFERENCE, DETAIL, FORMULA, DURATION, FILE, DECISION, STATE }
     public enum Format { PDF, PNG, JPEG, TXT }
     public record FilePolicy(List<Format> accept, int maxSizeKB, boolean multiple) {}
     public enum Scope { OWN, DEPARTMENT, ALL }
     public enum Operator { EQ, NE, GT, GE, LT, LE }
     public enum Arithmetic { ADD, SUBTRACT, MULTIPLY, DIVIDE }
     public enum Hit { FIRST, UNIQUE }
+    public enum DayUnit { CALENDAR, WORKDAY, HOUR }
     public record Branch(List<Rule> conditions, String result) {}
     public record DecisionTable(Hit hit, List<Branch> rows, String fallback) {
         String evaluate(Module module, Map<String, String> values, String label) {
@@ -85,11 +87,51 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
+    public record DateSpan(String from, String to, DayUnit unit, boolean includeStart, WorkCalendar calendar) {
+        BigDecimal evaluate(Map<String, String> values) {
+            if (!values.containsKey(from) || !values.containsKey(to)) return null;
+            if (unit == DayUnit.HOUR) {
+                var first = LocalDateTime.parse(values.get(from).replace(' ', 'T'));
+                var last = LocalDateTime.parse(values.get(to).replace(' ', 'T'));
+                require(!last.isBefore(first), "结束时间不能早于起始时间");
+                var elapsed = java.time.Duration.between(first, last);
+                var seconds = BigDecimal.valueOf(elapsed.getSeconds())
+                        .add(BigDecimal.valueOf(elapsed.getNano(), 9));
+                return seconds.divide(BigDecimal.valueOf(3600), 6, RoundingMode.HALF_UP);
+            }
+            var first = LocalDate.parse(values.get(from));
+            var last = LocalDate.parse(values.get(to));
+            require(!last.isBefore(first), "结束日期不能早于起始日期");
+            BigDecimal days = switch (unit) {
+                case CALENDAR -> BigDecimal.valueOf(Math.toIntExact(
+                        java.time.temporal.ChronoUnit.DAYS.between(first, last)) + (includeStart ? 1 : 0));
+                case WORKDAY -> {
+                    require(calendar != null, "工作日计算需要工作日历");
+                    int total = 0;
+                    LocalDate day = includeStart ? first : first.plusDays(1);
+                    while (!day.isAfter(last)) {
+                        if (calendar.working(day)) total++;
+                        day = day.plusDays(1);
+                    }
+                    yield BigDecimal.valueOf(total);
+                }
+                case HOUR -> throw new IllegalStateException();
+            };
+            return days;
+        }
+    }
+
     public record Snapshot(String action, String source) {}
 
     public record Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                         String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
-                        DecisionTable decision, Snapshot snapshot) {
+                        DecisionTable decision, Snapshot snapshot, DateSpan dateSpan) {
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                     String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
+                     DecisionTable decision, Snapshot snapshot) {
+            this(id, label, type, required, options, target, visibleRole, columns, total, formula, file,
+                    decision, snapshot, null);
+        }
         public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                      String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file, DecisionTable decision) {
             this(id, label, type, required, options, target, visibleRole, columns, total, formula, file, decision, null);
@@ -131,7 +173,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 checkId(column.id);
                 require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE)
                         && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.target == null
-                        && column.total == null && column.formula == null && column.file == null && column.decision == null && column.snapshot == null
+                        && column.total == null && column.formula == null && column.file == null && column.decision == null
+                        && column.snapshot == null && column.dateSpan == null
                         && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
             }
             require(total == null || columns.stream().anyMatch(c -> c.id.equals(total) && c.type == Kind.NUMBER),
@@ -146,7 +189,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             require(value.length() <= (type == Kind.MEMO ? 4000 : 300), label + "内容过长");
             try {
                 return switch (type) {
-                    case NUMBER, DETAIL, FORMULA -> {
+                    case NUMBER, DETAIL, FORMULA, DURATION -> {
                         require(value.matches(type == Kind.NUMBER && snapshot == null ? "-?\\d{1,16}(\\.\\d{1,6})?" : "-?\\d{1,18}(\\.\\d{1,6})?"),
                                 label + "请输入有效数字，单项最多 16 位整数、6 位小数");
                         yield new BigDecimal(value);
@@ -154,6 +197,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     case DATE -> {
                         require(value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") && !value.startsWith("0000"), label + "日期无效");
                         yield LocalDate.parse(value);
+                    }
+                    case DATETIME -> {
+                        require(value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?")
+                                && !value.startsWith("0000"), label + "日期时间无效");
+                        yield LocalDateTime.parse(value);
                     }
                     case CHOICE, STATE -> {
                         require(options.contains(value), label + "不在可选范围内");
@@ -178,8 +226,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             if (actual == null) return false;
             Object expected = f.parse(value);
             int diff = switch (f.type) {
-                case NUMBER, DETAIL, FORMULA -> ((BigDecimal) actual).compareTo((BigDecimal) expected);
+                case NUMBER, DETAIL, FORMULA, DURATION -> ((BigDecimal) actual).compareTo((BigDecimal) expected);
                 case DATE -> ((LocalDate) actual).compareTo((LocalDate) expected);
+                case DATETIME -> ((LocalDateTime) actual).compareTo((LocalDateTime) expected);
                 default -> actual.equals(expected) ? 0 : 1;
             };
             return switch (op) {
@@ -210,7 +259,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     public record Side(String reference, String total, String match) {}
     public record Allocation(Side demand, Side supply, String quantity, String unit) {}
     public record Move(String from, String to, boolean partial) {}
-    public record Step(String role, boolean all, Rule when) {}
+    public record Step(String role, boolean all, Rule when, Integer timeoutHours) {
+        public Step(String role, boolean all, Rule when) {
+            this(role, all, when, null);
+        }
+    }
     public record Approval(String approved, List<Step> steps, Boolean partial) {
         public Approval {
             if (partial == null) partial = false;
@@ -231,7 +284,16 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             return calendar == null ? day : calendar.due(day);
         }
     }
-    public record Recycle(int holdDays, int idleDays, String source, String reference, String action) {}
+    public enum RecycleBasis { CLAIM_OR_ACTIVITY, ACTIVITY }
+    public record Recycle(int holdDays, int idleDays, String source, String reference, String action,
+                          RecycleBasis basis) {
+        public Recycle {
+            if (basis == null) basis = RecycleBasis.CLAIM_OR_ACTIVITY;
+        }
+        public Recycle(int holdDays, int idleDays, String source, String reference, String action) {
+            this(holdDays, idleDays, source, reference, action, RecycleBasis.CLAIM_OR_ACTIVITY);
+        }
+    }
     public record Claim(String role, int limit, Recycle recycle) {
         public Claim(String role, int limit) {
             this(role, limit, null);
@@ -342,6 +404,12 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
 
         void compute(Map<String, String> values) {
             for (var f : fields) {
+                if (f.dateSpan == null) continue;
+                var result = f.dateSpan.evaluate(values);
+                if (result == null) values.remove(f.id);
+                else values.put(f.id, result.stripTrailingZeros().toPlainString());
+            }
+            for (var f : fields) {
                 if (f.formula == null) continue;
                 var result = f.formula.evaluate(values);
                 if (result == null) values.remove(f.id);
@@ -389,7 +457,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             var input = field(binding.source);
             boolean compatible = switch (output.type) {
                 case TEXT -> input.type == Kind.TEXT || input.type == Kind.CHOICE || input.type == Kind.DECISION;
-                case NUMBER -> input.type == Kind.NUMBER || input.type == Kind.FORMULA || input.total != null;
+                case NUMBER -> input.type == Kind.NUMBER || input.type == Kind.FORMULA || input.type == Kind.DURATION || input.total != null;
                 case DATE -> input.type == Kind.DATE;
                 default -> false;
             };
@@ -405,7 +473,9 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             Field f = field(rule.field);
             require(rule.op != null && f.type != Kind.REFERENCE && f.type != Kind.FILE && (f.type != Kind.DETAIL || f.total != null)
                             && f.parse(rule.value) != null, name + "：条件值不能为空或使用关联、附件字段");
-            require(f.type == Kind.NUMBER || f.type == Kind.DATE || f.type == Kind.DETAIL || f.type == Kind.FORMULA ||
+            require(f.type == Kind.NUMBER || f.type == Kind.DATE || f.type == Kind.DATETIME
+                            || f.type == Kind.DETAIL || f.type == Kind.FORMULA
+                            || f.type == Kind.DURATION ||
                     rule.op == Operator.EQ || rule.op == Operator.NE, name + "：非数字和日期只支持等于或不等于");
         }
 
@@ -522,6 +592,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             for (Step step : flow.steps) {
                 require(step != null && validRole(step.role) && !step.role.isBlank() && !step.role.equals("*")
                         && (readRole.equals("*") || readRole.equals(step.role)), "请指定有查看权的审批岗位，不能为通配符");
+                require(step.timeoutHours == null || step.timeoutHours > 0 && step.timeoutHours <= 8760,
+                        "审批超时须为 1 至 8760 小时");
                 validateRule(step.when);
             }
         }
@@ -560,10 +632,36 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     require(!field.required && formula.op != null, "计算字段只读且必须选择运算符");
                     for (String key : new String[]{formula.left, formula.right}) {
                         Field source = field(key);
-                        require(source.snapshot == null && (source.type == Kind.NUMBER || source.type == Kind.DETAIL && source.total != null)
+                        require(source.snapshot == null && (source.type == Kind.NUMBER || source.type == Kind.DURATION
+                                        || source.type == Kind.DETAIL && source.total != null)
                                 && (source.visibleRole.isEmpty() || source.visibleRole.equals("*")
                                 || source.visibleRole.equals(field.visibleRole)), "公式只能引用有权读取的数字和明细合计");
                     }
+                }
+                require((field.type == Kind.DURATION) == (field.dateSpan != null), field.label + "：日期区间须配置起止日期");
+                if (field.dateSpan != null) {
+                    var span = field.dateSpan;
+                    require(!field.required && span.unit != null, field.label + "：日期区间只读且须选择自然日或工作日");
+                    for (String key : new String[]{span.from, span.to}) {
+                        var source = field(key);
+                        boolean compatible = span.unit == DayUnit.HOUR
+                                ? source.type == Kind.DATETIME : source.type == Kind.DATE;
+                        require(compatible && source.snapshot == null
+                                        && (source.visibleRole.isEmpty() || source.visibleRole.equals("*")
+                                        || source.visibleRole.equals(field.visibleRole)),
+                                field.label + "：日期区间只能引用可读取的日期字段");
+                    }
+                    require(span.unit != DayUnit.WORKDAY || span.calendar != null,
+                            field.label + "：工作日计算必须配置工作日历");
+                    if (span.calendar != null) {
+                        var calendar = new WorkCalendar(span.calendar.firstYear(), span.calendar.lastYear(),
+                                span.calendar.weekdays(), span.calendar.holidays(), span.calendar.extraDays(), 0);
+                        calendar.validate();
+                    }
+                    require(span.unit == DayUnit.WORKDAY || span.calendar == null,
+                            field.label + "：自然日和小时计算不能配置工作日历");
+                    require(span.unit != DayUnit.HOUR || !span.includeStart,
+                            field.label + "：小时计算不使用包含起始日");
                 }
                 if (field.type == Kind.STATE) {
                     require(!field.required, field.label + "：受控状态自动初始化，不可设为必填");
@@ -600,6 +698,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     var rule = claim.recycle;
                     require(rule.holdDays >= 0 && rule.holdDays <= 3650 && rule.idleDays > 0 && rule.idleDays <= 3650,
                             "保护期为 0 至 3650 天，空闲期为 1 至 3650 天");
+                    require(rule.basis != null, "请选择空闲起算口径");
                     var source = app.module(rule.source);
                     require(!source.id.equals(id) && id.equals(source.field(rule.reference).target)
                             && source.actions != null && source.actions.stream().anyMatch(a -> a != null && java.util.Objects.equals(a.name, rule.action)),
@@ -717,15 +816,16 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         && updated.options.containsAll(field.options) && field.required == updated.required,
                         field.label + "：不支持改类型、改关联、删除选项或修改必填约束");
                 require(field.columns.equals(updated.columns) && java.util.Objects.equals(field.total, updated.total)
-                                && java.util.Objects.equals(field.formula, updated.formula) && java.util.Objects.equals(field.file, updated.file),
-                        field.label + "：修改已发布明细结构、合计、公式或附件限制需要专门迁移");
+                                && java.util.Objects.equals(field.formula, updated.formula) && java.util.Objects.equals(field.file, updated.file)
+                                && java.util.Objects.equals(field.dateSpan, updated.dateSpan),
+                        field.label + "：修改已发布明细结构、合计、公式、日期区间或附件限制需要专门迁移");
             }
             for (Field field : next.fields) {
                 if (field.snapshot != null && before.fields.stream().noneMatch(f -> f.id.equals(field.id))) {
                     require(before.fields.stream().noneMatch(f -> f.snapshot != null && f.snapshot.action.equals(field.snapshot.action)),
                             "已发布的同一动作快照不能追加字段，以免混用不同办理时间的数据");
                 }
-                require(!field.required && field.type != Kind.FORMULA && field.type != Kind.DECISION
+                require(!field.required && field.type != Kind.FORMULA && field.type != Kind.DURATION && field.type != Kind.DECISION
                                 || before.fields.stream().anyMatch(f -> f.id.equals(field.id)),
                         "已发布模块新增字段必须可选且不能为公式或判断表");
             }

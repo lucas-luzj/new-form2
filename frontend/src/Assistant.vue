@@ -24,9 +24,9 @@ const input = ref('')
 const error = ref('')
 const busy = ref(false)
 const listening = ref(false)
-const selected = ref('')
+const selected = ref<string[]>([])
 const match = ref<{ keyword: string; action: Action }>()
-const proposal = ref<{ id: string; expires: string; record: Row; action: Action }>()
+const proposal = ref<{ id: string; expires: string; records: Row[]; action: Action }>()
 const candidates = computed(() => {
   const plan = match.value
   return plan ? props.rows.filter(r => r.actions.includes(plan.action.name)
@@ -42,7 +42,8 @@ function stop() {
 onBeforeUnmount(stop)
 function reset() {
   match.value = proposal.value = undefined
-  error.value = selected.value = ''
+  error.value = ''
+  selected.value = []
 }
 async function listen() {
   reset()
@@ -78,7 +79,13 @@ function parse() {
   reset()
   const text = input.value.trim().replace(/[。.]$/, '')
   if (text.startsWith('查找') && text.slice(2).trim()) {
-    emit('search',text.slice(2).trim())
+    const keyword = text.slice(2).trim()
+    const relative = { 今天: 0, 明天: 1, 后天: 2, 大后天: 3, 昨天: -1, 前天: -2 }[keyword]
+    if (relative !== undefined) {
+      const day = new Date()
+      day.setDate(day.getDate() + relative)
+      emit('search', day.toLocaleDateString('sv-SE'))
+    } else emit('search', keyword)
     dialog.value?.close()
     return
   }
@@ -92,12 +99,16 @@ function parse() {
   if (!candidates.value.length) error.value = '未找到完全匹配且允许执行该动作的记录，请核对名称、状态或刷新列表。'
 }
 async function review() {
-  const record = candidates.value.find(r=>r.id===selected.value)
-  if (!record || !match.value || busy.value) return
+  const records = candidates.value.filter(r=>selected.value.includes(r.id))
+  if (!records.length || !match.value || busy.value) return
   error.value = ''
   busy.value = true
   try {
-    proposal.value = await api(`${props.path}/proposals`, { release:props.release, record:record.id, revision:record.revision, action:match.value.action.name })
+    proposal.value = await api(`${props.path}/proposal-batches`, {
+      release: props.release,
+      records: records.map(record => ({ record: record.id, revision: record.revision })),
+      action: match.value.action.name,
+    })
   } catch (e) {
     error.value = (e as Error).message
   } finally { busy.value = false }
@@ -107,7 +118,7 @@ async function confirmProposal() {
   busy.value = true
   error.value = ''
   try {
-    await api(`${props.path}/proposals/${proposal.value.id}/confirm`, {})
+    await api(`${props.path}/proposal-batches/${proposal.value.id}/confirm`, {})
     dialog.value?.close()
     emit('completed')
   } catch (e) {
@@ -128,17 +139,26 @@ async function confirmProposal() {
       <button :disabled="busy || listening || !input.trim()" @click="parse">解析指令</button>
     </div>
     <template v-if="match && candidates.length">
-      <label>选择匹配记录（{{ candidates.length }} 条）<select v-model="selected" :disabled="busy" @change="proposal=undefined; error=''">
-        <option value="">请核对并选择</option>
-        <option v-for="r in candidates" :value="r.id" :key="r.id">{{ fields.map(f=>display(f,r)).filter(Boolean).join(' · ') }} · {{ r.state }} · {{ r.id.slice(0,8) }}</option>
-      </select></label>
-      <button v-if="!proposal" :disabled="!selected || busy" @click="review">生成确认卡</button>
+      <label>选择匹配记录（{{ candidates.length }} 条）
+        <select v-model="selected" multiple :size="Math.min(6,candidates.length)" :disabled="busy"
+          @change="proposal=undefined; error=''">
+          <option value="" disabled>请核对并选择，可同时选择多条</option>
+          <option v-for="r in candidates" :value="r.id" :key="r.id">
+            {{ fields.map(f=>display(f,r)).filter(Boolean).join(' · ') }} · {{ r.state }} · {{ r.id.slice(0,8) }}
+          </option>
+        </select>
+      </label>
+      <button v-if="!proposal" :disabled="!selected.length || busy" @click="review">生成确认卡</button>
+      <small>已选择 {{ selected.length }} 条</small>
     </template>
     <section class="rule" v-if="proposal">
-      <b>{{ user.login }} · {{ user.department }} · {{ user.role }} · 修订 {{ proposal.record.revision }}</b>
+      <b>{{ user.login }} · {{ user.department }} · {{ user.role }} · 共 {{ proposal.records.length }} 条</b>
       <p>{{ explain(module,proposal.action) }}</p>
       <p v-if="proposal.action.approval">将向命中的审批人发出任务通知。</p>
-      <div v-for="f in module.fields" :key="f.id">{{ f.label }}：{{ display(f,proposal.record) || '—' }}</div>
+      <details v-for="record in proposal.records" :key="record.id">
+        <summary>{{ fields.map(f=>display(f,record)).filter(Boolean).join(' · ') }} · 修订 {{ record.revision }}</summary>
+        <div v-for="f in module.fields" :key="f.id">{{ f.label }}：{{ display(f,record) || '—' }}</div>
+      </details>
       <p>提议有效至 {{ proposal.expires.slice(0,19) }}。更改指令或记录后需重新核对。</p>
     </section>
     <p v-if="error" role="alert" class="error">{{ error }}</p>

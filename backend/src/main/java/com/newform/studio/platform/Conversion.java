@@ -21,7 +21,7 @@ final class Conversion {
     record Issue(UUID record, String original) {}
     record Preview(UUID id, String label, int converted, int empty, List<Issue> issues) {}
     record Consent(UUID review, Map<UUID, String> replacements) {}
-    private record Scan(Preview preview, int count, long revisions, Map<UUID, BigDecimal> expected) {}
+    private record Scan(Preview preview, int count, long revisions, Map<UUID, Object> expected) {}
 
     static Target target(Definition previous, Definition next) {
         Target target = null;
@@ -30,12 +30,13 @@ final class Conversion {
             for (var old : before.fields()) {
                 var updated = after.field(old.id());
                 if (old.type() == updated.type()) continue;
-                require(target == null && old.type() == Kind.TEXT && updated.type() == Kind.NUMBER,
-                        "每次迁移仅支持一个单行文本字段转数字");
+                require(target == null && old.type() == Kind.TEXT
+                                && (updated.type() == Kind.NUMBER || updated.type() == Kind.DATE || updated.type() == Kind.DATETIME),
+                        "每次迁移仅支持一个单行文本字段转数字、日期或日期时间");
                 target = new Target(before.id(), old.id());
             }
         }
-        require(target != null, "请先将一个已发布的单行文本字段改为数字");
+        require(target != null, "请先将一个已发布的单行文本字段改为数字、日期或日期时间");
         next.checkUpgrade(previous, target);
         return target;
     }
@@ -47,15 +48,15 @@ final class Conversion {
         var rows = tx.select(field(name("id"), UUID.class), field(name("revision"), Integer.class), column)
                 .from(Records.tableFor(app, module)).orderBy(field(name("id"))).fetch();
         var issues = new ArrayList<Issue>();
-        var expected = new LinkedHashMap<UUID, BigDecimal>();
+        var expected = new LinkedHashMap<UUID, Object>();
         long revisions = 0;
         int empty = 0;
         for (var row : rows) {
             revisions += row.value2();
             try {
-                var amount = (BigDecimal) field.parse(row.value3());
-                if (amount == null) empty++;
-                expected.put(row.value1(), amount);
+                var parsed = field.parse(row.value3());
+                if (parsed == null) empty++;
+                expected.put(row.value1(), parsed);
             } catch (IllegalArgumentException e) {
                 issues.add(new Issue(row.value1(), row.value3()));
             }
@@ -99,16 +100,26 @@ final class Conversion {
         for (var issue : scan.preview.issues) {
             String value = replacements.get(issue.record);
             require(value != null, "缺少异常值的处理结论");
-            var amount = (BigDecimal) field.parse(value);
-            scan.expected.put(issue.record, amount);
-            tx.update(table).set(column, amount == null ? null : amount.toPlainString()).where(id.eq(issue.record)).execute();
+            var parsed = field.parse(value);
+            scan.expected.put(issue.record, parsed);
+            tx.update(table).set(column, parsed == null ? null : parsed.toString()).where(id.eq(issue.record)).execute();
         }
-        tx.query("alter table {0} alter column {1} type numeric(22,6) using {1}::numeric(22,6)", table, column).execute();
-        var converted = tx.select(id, field(column.getQualifiedName(), BigDecimal.class)).from(table).fetch();
+        String sqlType = switch (field.type()) {
+            case NUMBER -> "numeric(22,6)";
+            case DATE -> "date";
+            case DATETIME -> "timestamp without time zone";
+            default -> throw new IllegalStateException("不支持的迁移类型");
+        };
+        tx.query("alter table {0} alter column {1} type " + sqlType + " using {1}::" + sqlType, table, column).execute();
+        var converted = tx.select(id, field(column.getQualifiedName(), Records.type(field))).from(table).fetch();
         require(converted.size() == scan.count, "迁移前后记录数量不一致");
         for (var row : converted) {
             var expected = scan.expected.get(row.value1());
-            require(expected == null ? row.value2() == null : expected.compareTo(row.value2()) == 0, "迁移后数值对账不一致");
+            require(expected == null ? row.value2() == null
+                            : expected instanceof BigDecimal number
+                            ? number.compareTo((BigDecimal) row.value2()) == 0
+                            : expected.equals(row.value2()),
+                    "迁移后值对账不一致");
         }
         tx.execute("update nf_conversion set applied_at=current_timestamp, report=?::jsonb where id=?",
                 mapper.writeValueAsString(Map.of("preview", scan.preview, "replacements", replacements)), consent.review);

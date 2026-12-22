@@ -22,7 +22,12 @@ final class Notifications {
                 select p.app_id,p.module_id,p.record_id,t.assignee,t.role_name,'收到审批任务 · 第 ' || t.step || ' 步'
                 from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
                 where p.id=? and t.decision is null
-                """, process);
+                union all
+                select p.app_id,p.module_id,p.record_id,d.delegate,t.role_name,'收到委托的审批任务 · 第 ' || t.step || ' 步'
+                from nf_approval p join nf_task t on p.id=t.process_id and p.current_step=t.step
+                join nf_delegation d on d.principal=t.assignee and d.role_name=t.role_name
+                where p.id=? and t.decision is null and d.expires_at>current_timestamp
+                """, process, process);
     }
 
     static void send(DSLContext tx, UUID app, String module, UUID record, UUID recipient, String subject) {
