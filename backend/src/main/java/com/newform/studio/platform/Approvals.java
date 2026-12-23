@@ -86,15 +86,18 @@ final class Approvals {
     }
 
     static void start(DSLContext tx, UUID app, Module module, Records.Row row, int release, User user,
-                      String department, Definition.Approval approval) {
+                      String department, Definition.Action action, Evaluation eval) {
+        var approval = action.approval();
         UUID process = UUID.randomUUID();
         tx.execute("""
-                insert into nf_approval(id,app_id,module_id,record_id,release,initiator,returned_state,approved_state,partial_allowed)
-                values(?,?,?,?,?,?,?,?,?)
-                """, process, app, module.id(), row.id(), release, user.id(), row.state(), approval.approved(), approval.partial());
+                insert into nf_approval(id,app_id,module_id,record_id,release,initiator,returned_state,approved_state,partial_allowed,action)
+                values(?,?,?,?,?,?,?,?,?,?)
+                """, process, app, module.id(), row.id(), release, user.id(), row.state(), approval.approved(), approval.partial(),
+                action.name());
         int number = 0;
+        var context = eval.context(eval.load(module.id(), row.id()));
         for (var step : approval.steps()) {
-            if (step.when() != null && !step.when().matches(module, row.values())) continue;
+            if (step.when() != null && !Expr.parse(step.when()).test(context)) continue;
             int stepNumber = ++number;
             int count = tx.execute("""
                     insert into nf_task(process_id,step,assignee,role_name,unanimous,timeout_hours)

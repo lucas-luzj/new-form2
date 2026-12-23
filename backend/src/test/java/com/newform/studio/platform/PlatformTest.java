@@ -39,7 +39,7 @@ class PlatformTest {
                 new Field("device", "设备", Kind.REFERENCE, true, List.of(), "equipment"),
                 new Field("cost", "费用", Kind.NUMBER, true, List.of(), null)),
                 List.of("待处理", "维修中"), List.of(new Action("接单", "待处理", "维修中", "维修员",
-                new Rule("cost", Operator.GT, "0"))), "*", "维修员", Scope.OWN);
+                "cost > 0")), "*", "维修员", Scope.OWN);
         return new Definition(1, "设备维修", List.of(equipment, job));
     }
 
@@ -131,7 +131,7 @@ class PlatformTest {
         assertThatThrownBy(() -> bind.apply(List.of(source.actions().getFirst(), direct)).validate())
                 .hasMessageContaining("审批模式");
         var conditional = new Action("提交", "草稿", "审批中", "*", null, null,
-                new Approval("已批准", List.of(new Step("主管", false, new Rule("cost", Operator.GT, "0")))));
+                new Approval("已批准", List.of(new Step("主管", false, "cost > 0"))));
         assertThatThrownBy(() -> bind.apply(List.of(conditional)).validate()).hasMessageContaining("无条件审批节点");
         assertThatThrownBy(() -> new BusinessPattern(BusinessPattern.Kind.POOL, 2, false, false).validate(source))
                 .hasMessageContaining("版本");
@@ -777,7 +777,7 @@ class PlatformTest {
                 List.of(new Field("cost", "金额", Kind.NUMBER, true, List.of(), null)), "cost");
         var secret = new Field("phone", "联系电话", Kind.TEXT, false, List.of(), null, "会计", List.of(), null);
         var module = new Module("sheet", "维修清单", List.of(detail, secret), List.of("草稿", "生效"),
-                List.of(new Action("确认", "草稿", "生效", "*", new Rule("lines", Operator.GT, "0.2"))),
+                List.of(new Action("确认", "草稿", "生效", "*", "lines > 0.2")),
                 "*", "*", Scope.ALL);
         var id = store.save(admin, new Save(null, 0, new Definition(1, "维修清单", List.of(module))), true).id();
         var command = new Command(UUID.randomUUID(), 1, Operation.CREATE, null, 0, Map.of("phone", "仅会计可见"),
@@ -1390,7 +1390,7 @@ class PlatformTest {
 
     private Definition approval(String threshold) {
         var flow = new Approval("已批准", List.of(new Step("主管", true, null),
-                new Step("维修员", false, new Rule("cost", Operator.GT, threshold))));
+                new Step("维修员", false, "cost > " + threshold)));
         return new Definition(1, "采购", List.of(new Module("order", "采购单",
                 List.of(new Field("cost", "金额", Kind.NUMBER, true, List.of(), null)),
                 List.of("草稿", "审批中", "已批准"), List.of(new Action("送审", "草稿", "审批中", "*", null, null, flow)),
@@ -1469,7 +1469,7 @@ class PlatformTest {
         var reviews = new ReleaseReview(store, new Scenarios(store, new Rehearsals(store)));
         var change = reviews.prepare(admin, new Save(id, 1, approval("10000")));
         assertThat(change.waiting()).isOne();
-        assertThat(change.changes()).anySatisfy(line -> assertThat(line).contains("金额大于5000", "金额大于10000"));
+        assertThat(change.changes()).anySatisfy(line -> assertThat(line).contains("金额 > 5000", "金额 > 10000"));
         reviews.approve(admin, new ReleaseReview.Approval(change.id(), "调整终审金额", false));
         var stale = reviews.prepare(admin, new Save(id, 2, approval("20000")));
         assertThat(store.versions(admin, id).getLast().waiting()).isOne();
@@ -1822,7 +1822,7 @@ class PlatformTest {
                 new Field("price", "总价", Kind.NUMBER, true, List.of(), null),
                 new Field("count", "数量", Kind.NUMBER, true, List.of(), null), formula),
                 List.of("草稿", "生效"), List.of(new Action("确认", "草稿", "生效", "*",
-                new Rule("average", Operator.GE, "0.333333"))), "*", "*", Scope.ALL);
+                "average >= 0.333333")), "*", "*", Scope.ALL);
         var id = store.save(admin, new Save(null, 0, new Definition(1, "询价", List.of(module))), true).id();
         var one = create(Map.of("price", "1", "count", "3"));
         var bad = create(Map.of("price", "100", "count", "0"));
@@ -1849,8 +1849,8 @@ class PlatformTest {
                 new Field("count", "次数", Kind.NUMBER, true, List.of(), null),
                 new Field("days", "天数", Kind.NUMBER, true, List.of(), null), route),
                 List.of("申请", "审批中", "已办理"), List.of(
-                new Action("直接延期", "申请", "已办理", "*", new Rule("route", Operator.EQ, "直接办理")),
-                new Action("送审", "申请", "审批中", "*", new Rule("route", Operator.EQ, "主管审批"),
+                new Action("直接延期", "申请", "已办理", "*", "route == '直接办理'"),
+                new Action("送审", "申请", "审批中", "*", "route == '主管审批'",
                         null, new Approval("已办理", List.of(new Step("主管", false, null))))),
                 "*", "*", Scope.ALL);
         return new Definition(1, "延期规则", List.of(module));
@@ -1909,8 +1909,8 @@ class PlatformTest {
                 new Field("hour_end", "结束时间", Kind.DATETIME, false, List.of(), null),
                 duration, working, hours, route),
                 List.of("申请", "审批中", "已办理"), List.of(
-                new Action("直接延期", "申请", "已办理", "*", new Rule("route", Operator.EQ, "直接办理")),
-                new Action("送审", "申请", "审批中", "*", new Rule("route", Operator.EQ, "主管审批"),
+                new Action("直接延期", "申请", "已办理", "*", "route == '直接办理'"),
+                new Action("送审", "申请", "审批中", "*", "route == '主管审批'",
                         null, new Approval("已办理", List.of(new Step("主管", false, null))))),
                 "*", "*", Scope.ALL)));
         var datedId = store.save(admin, new Save(null, 0, dated), true).id();
@@ -2319,7 +2319,7 @@ class PlatformTest {
                 List.of(new AppPackages.Example("缺少原单", orphan))))).hasMessageContaining("案例格式不完整：缺少原单");
     }
 
-    private Module stockDocument(String key, String title, String prefix, Direction direction) {
+    private Module stockDocument(String key, String title, String prefix, Op direction) {
         var columns = List.of(
                 new Field("item", "物品", Kind.REFERENCE, true, List.of(), "goods"),
                 new Field("spec", "规格", Kind.TEXT, false, List.of(), null, "", List.of(), null, null, null, null,
@@ -2335,9 +2335,9 @@ class PlatformTest {
                 new Field("lines", "明细", Kind.DETAIL, true, List.of(), null, "", columns, "amount")),
                 List.of("草稿", "已过账"), List.of(
                 new Action("过账", "草稿", "已过账", "*", null, null, null, List.of(), false,
-                        new StockEffect("lines", "item", "qty", "stock", direction)),
+                        List.of(Effect.update("goods", "lines", "line.item", new Assignment("stock", direction, "line.qty")))),
                 new Action("撤销", "已过账", "草稿", "*", null, null, null, List.of(), false,
-                        new StockEffect(null, null, null, null, Direction.REVERSE))),
+                        List.of(Effect.reverse()))),
                 "*", "*", Scope.ALL);
     }
 
@@ -2349,8 +2349,8 @@ class PlatformTest {
                 new Field("stock", "库存", Kind.NUMBER, false, List.of(), null)),
                 List.of("在用"), List.of(), "*", "*", Scope.ALL);
         var definition = new Definition(1, "经销存", List.of(goods,
-                stockDocument("receipt", "入库单", "RK", Direction.IN),
-                stockDocument("issue", "出库单", "CK", Direction.OUT)));
+                stockDocument("receipt", "入库单", "RK", Op.ADD),
+                stockDocument("issue", "出库单", "CK", Op.SUBTRACT)));
         var app = store.save(admin, new Save(null, 0, definition), true).id();
         var bolt = runtime.execute(admin, app, "goods", create(Map.of("title", "螺栓", "spec", "M8", "price", "2", "stock", "5")));
         var item = bolt.id().toString();
@@ -2370,11 +2370,11 @@ class PlatformTest {
         var posted = runtime.execute(admin, app, "receipt", act(receipt, "过账", null));
         assertThat(runtime.list(admin, app, "goods", 1).getFirst().values()).containsEntry("stock", "10");
         assertThat(runtime.history(admin, app, "goods", 1, bolt.id())).extracting(Records.Event::operation)
-                .anyMatch(o -> o.startsWith("库存 +3（入库单 RK"));
+                .anyMatch(o -> o.startsWith("过账 库存 +3（入库单 RK"));
         var current = runtime.list(admin, app, "goods", 1).getFirst();
         assertThatThrownBy(() -> runtime.execute(admin, app, "goods", new Command(UUID.randomUUID(), 1,
                 Operation.UPDATE, current.id(), current.revision(), Map.of("stock", "100"), null)))
-                .hasMessageContaining("过账维护");
+                .hasMessageContaining("业务动作自动维护");
 
         var issue = runtime.execute(admin, app, "issue", new Command(UUID.randomUUID(), 1, Operation.CREATE, null, 0,
                 Map.of(), null, Map.of("lines", List.of(Map.of("item", item, "qty", "11")))));

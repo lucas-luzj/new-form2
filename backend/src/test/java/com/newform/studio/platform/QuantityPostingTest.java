@@ -39,35 +39,39 @@ class QuantityPostingTest {
         var inbound = new Module("inbound", "入库单", List.of(
                 new Field("warehouse", "入库仓库", Kind.REFERENCE, true, List.of(), "warehouse"), lines),
                 List.of("草稿", "完成"), List.of(
-                new Action("完成入库", "草稿", "完成", "", null, null, null, List.of(), false, null,
-                        List.of(new Post("stock", "stock_qty", "lines", "qty", Map.of(),
-                                Map.of("item", "lines.item", "warehouse", "warehouse")))),
-                new Action("撤销入库", "完成", "草稿", "", null, null, null, List.of(), false, null,
-                        List.of(new Post(null, null, null, null, null, null, true)))),
+                action("完成入库", "草稿", "完成", add("lines", "warehouse")),
+                action("撤销入库", "完成", "草稿", Effect.reverse())),
                 "*", "*", Scope.ALL);
         var outbound = new Module("outbound", "出库单", List.of(
                 new Field("warehouse", "出库仓库", Kind.REFERENCE, true, List.of(), "warehouse"), lines),
                 List.of("草稿", "完成"), List.of(
-                new Action("完成出库", "草稿", "完成", "", null, null, null, List.of(), false, null,
-                        List.of(new Post("stock", "stock_qty", "lines", "qty",
-                                Map.of("item", "lines.item", "warehouse", "warehouse"), Map.of()))),
-                new Action("撤销出库", "完成", "草稿", "", null, null, null, List.of(), false, null,
-                        List.of(new Post(null, null, null, null, null, null, true)))),
+                action("完成出库", "草稿", "完成", take("lines", "warehouse")),
+                action("撤销出库", "完成", "草稿", Effect.reverse())),
                 "*", "*", Scope.ALL);
         var transfer = new Module("transfer", "调拨单", List.of(
                 new Field("from_wh", "调出仓库", Kind.REFERENCE, true, List.of(), "warehouse"),
                 new Field("to_wh", "调入仓库", Kind.REFERENCE, true, List.of(), "warehouse"), lines),
                 List.of("草稿", "完成"), List.of(
-                new Action("完成调拨", "草稿", "完成", "", null, null, null, List.of(), false, null,
-                        List.of(new Post("stock", "stock_qty", "lines", "qty",
-                                Map.of("item", "lines.item", "warehouse", "from_wh"),
-                                Map.of("item", "lines.item", "warehouse", "to_wh")))),
-                new Action("撤销调拨", "完成", "草稿", "", null, null, null, List.of(), false, null,
-                        List.of(new Post(null, null, null, null, null, null, true)))),
+                action("完成调拨", "草稿", "完成", take("lines", "from_wh"), add("lines", "to_wh")),
+                action("撤销调拨", "完成", "草稿", Effect.reverse())),
                 "*", "*", Scope.ALL);
         var definition = new Definition(1, "按仓库库存", List.of(item, warehouse, stock, inbound, outbound, transfer));
         definition.validate();
         return definition;
+    }
+
+    static Action action(String name, String from, String to, Effect... effects) {
+        return new Action(name, from, to, "", null, null, null, List.of(), false, List.of(effects));
+    }
+
+    static Effect add(String detail, String warehouse) {
+        return Effect.balance("stock", detail, Map.of("item", "line.item", "warehouse", warehouse), true,
+                new Assignment("stock_qty", Op.ADD, "line.qty"));
+    }
+
+    static Effect take(String detail, String warehouse) {
+        return Effect.balance("stock", detail, Map.of("item", "line.item", "warehouse", warehouse), false,
+                new Assignment("stock_qty", Op.SUBTRACT, "line.qty"));
     }
 
     private static Command create(Map<String, String> input) {
@@ -155,7 +159,7 @@ class QuantityPostingTest {
             var tooMuch = runtime.execute(admin, app, "outbound", createWithLines(Map.of("warehouse", w1),
                     List.of(Map.of("item", item, "qty", "10"))));
             assertThatThrownBy(() -> runtime.execute(admin, app, "outbound", act(tooMuch, "完成出库")))
-                    .hasMessageContaining("第 1 行").hasMessageContaining("库存不足");
+                    .hasMessageContaining("第 1 行").hasMessageContaining("库存数量不足");
 
             var missing = runtime.execute(admin, app, "outbound", createWithLines(Map.of("warehouse", w2),
                     List.of(Map.of("item", item, "qty", "1"))));
@@ -181,7 +185,7 @@ class QuantityPostingTest {
                     .filter(r -> w1.equals(r.values().get("warehouse"))).findFirst().orElseThrow();
             assertThatThrownBy(() -> runtime.execute(admin, app, "stock", new Command(UUID.randomUUID(), 1,
                     Operation.UPDATE, row.id(), row.revision(), Map.of("stock_qty", "999"), null)))
-                    .hasMessageContaining("过账维护");
+                    .hasMessageContaining("业务动作自动维护");
         });
     }
 
@@ -191,18 +195,13 @@ class QuantityPostingTest {
         inSchema((store, admin) -> {
             var columns = List.of(new Field("item", "物品", Kind.REFERENCE, true, List.of(), "item"),
                     new Field("qty", "数量", Kind.NUMBER, true, List.of(), null));
-            var keys = Map.of("item", "materials.item", "warehouse", "warehouse");
             var rework = new Module("rework", "返工单", List.of(
                     new Field("warehouse", "仓库", Kind.REFERENCE, true, List.of(), "warehouse"),
                     new Field("materials", "用料", Kind.DETAIL, true, List.of(), null, "", columns, null),
                     new Field("products", "产出", Kind.DETAIL, true, List.of(), null, "", columns, null)),
                     List.of("草稿", "完成"), List.of(
-                    new Action("完成返工", "草稿", "完成", "", null, null, null, List.of(), false, null, List.of(
-                            new Post("stock", "stock_qty", "materials", "qty", keys, Map.of()),
-                            new Post("stock", "stock_qty", "products", "qty", Map.of(),
-                                    Map.of("item", "products.item", "warehouse", "warehouse")))),
-                    new Action("撤销返工", "完成", "草稿", "", null, null, null, List.of(), false, null,
-                            List.of(new Post(null, null, null, null, null, null, true)))),
+                    action("完成返工", "草稿", "完成", take("materials", "warehouse"), add("products", "warehouse")),
+                    action("撤销返工", "完成", "草稿", Effect.reverse())),
                     "*", "*", Scope.ALL);
             var modules = new ArrayList<>(definition().modules());
             modules.add(rework);
@@ -223,7 +222,7 @@ class QuantityPostingTest {
             assertThat(stockOf(runtime, admin, app, item, w1)).isEqualTo("2");
             var short_ = draft.apply(List.of("10", "1"));
             assertThatThrownBy(() -> runtime.execute(admin, app, "rework", act(short_, "完成返工")))
-                    .hasMessageContaining("库存不足");
+                    .hasMessageContaining("库存数量不足");
         });
     }
 
@@ -238,8 +237,8 @@ class QuantityPostingTest {
                     stock.fields().stream().filter(f -> !f.id().equals("warehouse")).toList(), stock.states(), List.of(),
                     "*", "*", Scope.ALL, null, null, null, null, List.of(), null, new Balance(List.of("item")));
             var itemInbound = new Module("inbound", "入库单", List.of(inbound.fields().get(1)), inbound.states(), List.of(
-                    new Action("完成入库", "草稿", "完成", "", null, null, null, List.of(), false, null,
-                            List.of(new Post("stock", "stock_qty", "lines", "qty", Map.of(), Map.of("item", "lines.item")))),
+                    action("完成入库", "草稿", "完成", Effect.balance("stock", "lines", Map.of("item", "line.item"), true,
+                            new Assignment("stock_qty", Op.ADD, "line.qty"))),
                     inbound.actions().get(1)), "*", "*", Scope.ALL);
             var previous = new Definition(1, "按仓库库存",
                     List.of(next.module("item"), next.module("warehouse"), byItem, itemInbound));
@@ -256,7 +255,7 @@ class QuantityPostingTest {
             var upgrade = new Save(app, published.revision(), next);
             var review = new ReleaseReview(store, new Scenarios(store, new Rehearsals(store))).prepare(admin, upgrade);
             assertThat(review.changes()).anySatisfy(line -> assertThat(line).contains("余额键：物品 → 物品、仓库"))
-                    .anySatisfy(line -> assertThat(line).contains("增加 物品=明细·物品、仓库=入库仓库"));
+                    .anySatisfy(line -> assertThat(line).contains("按 物品=行.物品、仓库=入库仓库"));
             store.save(admin, upgrade, true);
 
             var second = runtime.execute(admin, app, "inbound", createWithLines(2, Map.of("warehouse", w1.toString()),

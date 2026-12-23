@@ -98,12 +98,13 @@ class DesignChatTest {
                   {"id":"qty","label":"数量","type":"NUMBER","required":true}]}],
                  "states":["草稿","完成"],
                  "actions":[{"name":"确认入库","from":"草稿","to":"完成","when":null,
-                  "stock":{"detail":"lines","item":"goods","quantity":"qty","target":"stock","direction":"IN"}}]}]}
+                  "effects":[{"type":"UPDATE","module":"item","each":"lines","record":"line.goods",
+                    "set":[{"field":"stock","op":"ADD","value":"line.qty"}]}]}]}]}
                 """);
         var inbound = result.modules().get(1);
         assertThat(inbound.actions()).hasSize(1);
         assertThat(inbound.actions().getFirst().role()).isEmpty();
-        assertThat(inbound.actions().getFirst().stock().direction()).isEqualTo(Direction.IN);
+        assertThat(inbound.actions().getFirst().effects().getFirst().set().getFirst().op()).isEqualTo(Op.ADD);
         assertThat(events).extracting(e -> e.get("type")).doesNotContain("issues");
     }
 
@@ -168,17 +169,18 @@ class DesignChatTest {
                      {"id":"qty","label":"数量","type":"NUMBER","required":true}]}],
                   "states":["草稿","完成"],"actions":[
                    {"name":"完成入库","from":"草稿","to":"完成","when":null,
-                    "post":[{"ledger":"stock","field":"stock_qty","lines":"lines","quantity":"qty",
-                      "to":{"item":"lines.item","warehouse":"warehouse"}}]},
-                   {"name":"撤销入库","from":"完成","to":"草稿","when":null,"post":[{"reverse":true}]}]}]}
+                    "effects":[{"type":"UPDATE","module":"stock","each":"lines",
+                      "keys":{"item":"line.item","warehouse":"warehouse"},"create":true,
+                      "set":[{"field":"stock_qty","op":"ADD","value":"line.qty"}]}]},
+                   {"name":"撤销入库","from":"完成","to":"草稿","when":null,"effects":[{"type":"REVERSE"}]}]}]}
                 """);
         var stock = result.modules().stream().filter(m -> m.id().equals("stock")).findFirst().orElseThrow();
         assertThat(stock.balance().keys()).containsExactly("item", "warehouse");
         assertThat(stock.scope()).isEqualTo(Scope.ALL);
         var inbound = result.modules().stream().filter(m -> m.id().equals("inbound")).findFirst().orElseThrow();
-        assertThat(inbound.actions().getFirst().post()).hasSize(1);
+        assertThat(inbound.actions().getFirst().effects()).hasSize(1);
         assertThat(inbound.actions().getFirst().role()).isEmpty();
-        assertThat(inbound.actions().get(1).post().getFirst().reverse()).isTrue();
+        assertThat(inbound.actions().get(1).effects().getFirst().type()).isEqualTo(EffectType.REVERSE);
         assertThat(events).extracting(e -> e.get("type")).doesNotContain("issues");
     }
 

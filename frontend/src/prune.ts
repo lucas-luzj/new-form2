@@ -1,14 +1,17 @@
 // 删除模块、字段或明细列时，同步清理依赖它们的配置。
 // 直接修改传入的定义，返回需要让用户知晓的连带改动。
-import { creditAccount, type Definition, type Field, type Module } from './platform'
+import { effectEnv, filterEnv, initialEnv, recordEnv, references, renameStateLiteral, type Env } from './expression'
+import { creditAccount, type Action, type Definition, type Effect, type Field, type Module } from './platform'
 
 export function pruneModule(definition: Definition, id: string): string[] {
   const notes: string[] = []
   const removed = definition.modules.find(m => m.id === id)
   if (!removed) return notes
   const others = definition.modules.filter(m => m.id !== id)
+  removed.actions = []
+  removed.checks = []
+  pruneEffects(others, e => e.module === id, notes)
   for (const m of others) {
-    prunePosts(m, p => p.ledger === id, notes)
     for (const f of [...m.fields]) {
       if (f.type === 'REFERENCE' && f.target === id) {
         notes.push(`移除「${m.name}」的关联字段「${f.label}」`)
@@ -47,6 +50,8 @@ export function pruneField(definition: Definition, moduleId: string, fieldId: st
   if (!m || !removed) return notes
   // 这些绑定依赖被删字段才能定位，须在移除前处理。
   pruneExternal(definition, m, removed, notes)
+  pruneExpressions(definition, removed, notes)
+  pruneEffectFields(definition, m, removed, notes)
   m.fields = m.fields.filter(f => f !== removed)
   for (const layout of m.layouts ?? []) {
     layout.order = layout.order.filter(id => id !== fieldId)
@@ -76,30 +81,15 @@ export function pruneField(definition: Definition, moduleId: string, fieldId: st
     }
   }
   for (const action of m.actions) {
-    if (action.when?.field === fieldId) {
-      action.when = null
-      notes.push(`「${m.name}」动作「${action.name}」去掉执行条件`)
-    }
     if (action.transitions?.some(t => t.field === fieldId)) {
       action.transitions = action.transitions.filter(t => t.field !== fieldId)
       notes.push(`「${m.name}」动作「${action.name}」去掉对「${removed.label}」的状态变更`)
     }
-    for (const step of action.approval?.steps ?? []) {
-      if (step.when?.field === fieldId) {
-        step.when = null
-        notes.push(`「${m.name}」动作「${action.name}」的审批节点去掉启用条件`)
-      }
-    }
-    if (action.stock?.detail === fieldId) dropStock(m, action, notes)
-    if (action.post?.length) pruneActionPosts(m, action, p =>
-      p.lines === fieldId || p.quantity === fieldId
-      || Object.values(p.from ?? {}).some(v => v === fieldId || v.startsWith(fieldId + '.'))
-      || Object.values(p.to ?? {}).some(v => v === fieldId || v.startsWith(fieldId + '.')), notes)
   }
   if (m.balance?.keys.includes(fieldId)) {
     m.balance = null
     notes.push(`取消「${m.name}」的余额键设置`)
-    for (const other of definition.modules) if (other.id !== m.id) prunePosts(other, p => p.ledger === m.id, notes)
+    pruneEffects(definition.modules, e => e.module === m.id && Object.keys(e.keys).length > 0, notes)
   }
   if (m.reminder?.date === fieldId) {
     m.reminder = null
@@ -131,7 +121,15 @@ export function pruneColumn(definition: Definition, moduleId: string, detailId: 
   const m = definition.modules.find(m => m.id === moduleId)
   const detail = m?.fields.find(f => f.id === detailId)
   if (!m || !detail) return notes
-  const label = detail.columns.find(c => c.id === columnId)?.label
+  const removed = detail.columns.find(c => c.id === columnId)
+  if (!removed) return notes
+  pruneExpressions(definition, removed, notes)
+  for (const e of definition.modules.flatMap(o => o.actions).flatMap(a => a.effects ?? [])) {
+    for (const lines of e.module === moduleId ? e.lines : []) {
+      if (lines.detail === detailId) delete lines.set[columnId]
+    }
+  }
+  const label = removed.label
   detail.columns = detail.columns.filter(c => c.id !== columnId)
   for (const c of detail.columns) {
     if (c.lookup?.column === columnId) {
@@ -147,14 +145,6 @@ export function pruneColumn(definition: Definition, moduleId: string, detailId: 
   if (detail.total === columnId) {
     detail.total = null
     notes.push(`明细「${detail.label}」不再汇总「${label}」`)
-  }
-  for (const action of m.actions) {
-    const stock = action.stock
-    if (stock?.detail === detailId && (stock.item === columnId || stock.quantity === columnId)) dropStock(m, action, notes)
-    if (action.post?.length) pruneActionPosts(m, action, p =>
-      p.lines === detailId && (p.quantity === columnId
-        || Object.values(p.from ?? {}).some(v => v === `${detailId}.${columnId}`)
-        || Object.values(p.to ?? {}).some(v => v === `${detailId}.${columnId}`)), notes)
   }
   return notes
 }
@@ -192,13 +182,6 @@ function pruneExternal(definition: Definition, owner: Module, removed: Field, no
         }
       }
     }
-    for (const action of m.actions) {
-      const stock = action.stock
-      if (stock?.target !== id) continue
-      const item = m.fields.find(f => f.id === stock.detail)?.columns.find(c => c.id === stock.item)
-      if (item?.target === owner.id) dropStock(m, action, notes)
-    }
-    if (m.id !== owner.id) prunePosts(m, p => p.ledger === owner.id && p.field === id, notes)
     for (const detail of m.fields) {
       for (const column of detail.columns ?? []) {
         const reference = detail.columns.find(c => c.id === column.lookup?.column)
@@ -236,24 +219,143 @@ function pruneReports(definition: Definition, stale: (metric: NonNullable<Defini
   }
 }
 
-function dropStock(m: Module, action: Module['actions'][number], notes: string[]) {
-  action.stock = null
-  notes.push(`取消「${m.name}」动作「${action.name}」的库存过账`)
-}
+/** assigns：表达式结果写入的状态所在模块。 */
+interface Site { env: Env; text: string; drop: () => string | undefined; set: (text: string) => void; assigns?: string }
 
-function prunePosts(m: Module, stale: (p: NonNullable<Module['actions'][number]['post']>[number]) => boolean, notes: string[]) {
-  for (const action of m.actions) {
-    if (action.post?.length) pruneActionPosts(m, action, stale, notes)
+/** 模块状态改名后，同步更新表达式里与该状态比较或赋给该状态的文本。 */
+export function renameStateInExpressions(definition: Definition, module: Module, from: string, to: string) {
+  for (const site of expressionSites(definition)) {
+    const text = renameStateLiteral(site.text, site.env, module.states, from, to, site.assigns === module.id)
+    if (text !== site.text) site.set(text)
   }
 }
 
-function pruneActionPosts(m: Module, action: Module['actions'][number], stale: (p: NonNullable<Module['actions'][number]['post']>[number]) => boolean,
-  notes: string[]) {
-  if (!action.post?.length) return
-  const kept = action.post.filter(p => !stale(p))
-  if (kept.length === action.post.length) return
-  action.post = kept.length ? kept : null
-  notes.push(`「${m.name}」动作「${action.name}」移除相关数量过账`)
+function dropEffect(action: Action, effect: Effect) {
+  if (!action.effects?.includes(effect)) return false
+  action.effects = action.effects.filter(e => e !== effect)
+  return true
+}
+const effectNote = (m: Module, action: Action) => `移除「${m.name}」动作「${action.name}」的相关效果`
+
+function pruneEffects(modules: Module[], stale: (e: Effect) => boolean, notes: string[]) {
+  for (const m of modules) {
+    for (const action of m.actions) {
+      for (const e of (action.effects ?? []).filter(stale)) {
+        if (dropEffect(action, e)) addNote(notes, effectNote(m, action))
+      }
+    }
+  }
+}
+
+function addNote(notes: string[], note: string | undefined) {
+  if (note && !notes.includes(note)) notes.push(note)
+}
+
+/** 效果里按标识引用被删字段的部分：逐行明细、赋值字段和生成明细。 */
+function pruneEffectFields(definition: Definition, owner: Module, removed: Field, notes: string[]) {
+  const id = removed.id
+  for (const m of definition.modules) {
+    for (const action of m.actions) {
+      for (const e of [...action.effects ?? []]) {
+        const own = m.id === owner.id
+        const writes = e.module === owner.id
+        if (own && e.each === id) {
+          if (dropEffect(action, e)) addNote(notes, effectNote(m, action))
+          continue
+        }
+        const set = writes ? e.set.filter(a => a.field !== id) : e.set
+        const lines = e.lines.filter(l => !(writes && l.detail === id) && !(own && l.each === id))
+        if (set.length === e.set.length && lines.length === e.lines.length) continue
+        e.set = set
+        e.lines = lines
+        if (e.type === 'UPDATE' && !set.length) dropEffect(action, e)
+        addNote(notes, effectNote(m, action))
+      }
+    }
+  }
+}
+
+/** 定义中的全部表达式，及其失效时的处理。 */
+function expressionSites(definition: Definition): Site[] {
+  const sites: Site[] = []
+  const add = <K extends string>(env: Env, holder: { [P in K]?: string | null }, key: K, drop: Site['drop'],
+    assigns?: string) => {
+    const text = holder[key]
+    if (text) sites.push({ env, text, drop, assigns, set: value => { (holder as Record<string, string>)[key] = value } })
+  }
+  const moduleById = (id: string | null) => definition.modules.find(m => m.id === id)
+  for (const m of definition.modules) {
+    const record = recordEnv(definition, m)
+    for (const check of m.checks ?? []) {
+      add(record, check, 'expr', () => {
+        m.checks = m.checks!.filter(c => c !== check)
+        return `移除「${m.name}」的保存校验「${check.message}」`
+      })
+    }
+    for (const f of m.fields) {
+      const target = moduleById(f.target)
+      if (target) add(filterEnv(definition, m, target), f, 'filter', () => {
+        f.filter = null
+        return `清除「${m.name}」字段「${f.label}」的可选条件`
+      })
+      add(initialEnv(definition, m), f, 'initial', () => {
+        f.initial = null
+        return `清除「${m.name}」字段「${f.label}」的默认值`
+      })
+      for (const c of f.columns ?? []) {
+        const source = moduleById(c.target)
+        if (source) add(filterEnv(definition, m, source, f), c, 'filter', () => {
+          c.filter = null
+          return `清除「${m.name}」明细列「${c.label}」的可选条件`
+        })
+      }
+    }
+    for (const action of m.actions) {
+      add(record, action, 'when', () => {
+        action.when = null
+        return `「${m.name}」动作「${action.name}」去掉执行条件`
+      })
+      for (const step of action.approval?.steps ?? []) {
+        add(record, step, 'when', () => {
+          step.when = null
+          return `「${m.name}」动作「${action.name}」的审批节点去掉启用条件`
+        })
+      }
+      for (const e of action.effects ?? []) {
+        const each = m.fields.find(f => f.id === e.each)
+        const env = effectEnv(definition, m, each)
+        const drop = () => dropEffect(action, e) ? effectNote(m, action) : undefined
+        for (const key of ['when', 'record', 'message'] as const) add(env, e, key, drop)
+        for (const map of [e.keys, e.params]) {
+          for (const key of Object.keys(map)) add(env, map, key, drop)
+        }
+        const values = effectEnv(definition, m, each, moduleById(e.module))
+        for (const assignment of e.set) {
+          add(values, assignment, 'value', () => {
+            e.set = e.set.filter(a => a !== assignment)
+            if (e.type === 'UPDATE' && !e.set.length) dropEffect(action, e)
+            return effectNote(m, action)
+          }, assignment.field === '$state' ? e.module ?? undefined : undefined)
+        }
+        for (const lines of e.lines) {
+          const rows = effectEnv(definition, m, m.fields.find(f => f.id === lines.each))
+          for (const column of Object.keys(lines.set)) {
+            add(rows, lines.set, column, () => {
+              delete lines.set[column]
+              return effectNote(m, action)
+            })
+          }
+        }
+      }
+    }
+  }
+  return sites
+}
+
+/** 须在字段仍存在时调用，才能解析出引用。 */
+function pruneExpressions(definition: Definition, removed: Field, notes: string[]) {
+  const stale = expressionSites(definition).filter(s => references(s.text, s.env).has(removed))
+  for (const site of stale) addNote(notes, site.drop())
 }
 
 function dropLedger(m: Module, notes: string[]) {

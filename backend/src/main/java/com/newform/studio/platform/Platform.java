@@ -337,16 +337,32 @@ class Platform {
                 if ((field.formula() != null || field.decision() != null) && values.containsKey(field.id()))
                     lines.add(field.label() + "：" + values.get(field.id()));
             }
-            var available = module.available(trial.state, values);
-            if (available.isEmpty()) lines.add("没有可用动作");
+            var self = new Expr.Values(Expr.Shape.of(module), null, trial.state, values, detail -> List.of());
+            var context = new Expr.Context(definition, self, Map.of("doc", self), actor,
+                    new Evaluation(db, trial.app, definition, actor).now(), (key, id) -> null);
+            var candidates = module.available(trial.state, values);
+            var available = new ArrayList<Definition.Action>();
+            for (var action : candidates) {
+                if (action.when() != null && Expr.parse(action.when()).needsRecords(module.fields())) {
+                    lines.add(action.name() + "：无法试算（办理条件依赖关联记录或明细，请在实际记录上核验）");
+                } else if (action.permits(context)) {
+                    available.add(action);
+                }
+            }
+            if (available.isEmpty() && lines.stream().noneMatch(line -> line.contains("无法试算"))) lines.add("没有可用动作");
             for (var action : available) {
                 String effect = action.to();
                 for (var change : action.transitions()) {
                     effect += "，" + module.field(change.field()).label() + "：" + change.from() + " → " + change.to();
                 }
                 if (action.approval() != null) {
+                    if (action.approval().steps().stream().anyMatch(s -> s.when() != null
+                            && Expr.parse(s.when()).needsRecords(module.fields()))) {
+                        lines.add(action.name() + "：无法试算审批路线（节点条件依赖关联记录或明细）");
+                        continue;
+                    }
                     var route = action.approval().steps().stream()
-                            .filter(s -> s.when() == null || s.when().matches(module, values))
+                            .filter(s -> s.when() == null || Expr.parse(s.when()).test(context))
                             .map(s -> s.role() + (s.all() ? "会签" : "或签")).toList();
                     effect = route.isEmpty() ? "未命中审批节点，不能提交"
                             : String.join(" → ", route) + " → " + action.approval().approved();

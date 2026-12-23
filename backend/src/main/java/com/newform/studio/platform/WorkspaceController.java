@@ -311,6 +311,12 @@ class WorkspaceController {
         return platform.review(current(session), save);
     }
 
+    @GetMapping("/extensions")
+    Extensions.Info extensions(HttpSession session) {
+        current(session);
+        return Extensions.info();
+    }
+
     @GetMapping("/settings")
     List<SettingsStore.Entry> settings(HttpSession session) {
         current(session).requireAdmin();
@@ -612,6 +618,12 @@ class WorkspaceController {
     List<Records.Row> selected(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
                                @PathVariable String module, @RequestParam int release, @RequestBody List<UUID> ids) {
         return withRecords(current(session), path, (runtime, user) -> runtime.selected(user, app, module, release, ids));
+    }
+
+    @PostMapping(value = {LIVE + "/choices", SIM + "/choices"}, consumes = APPLICATION_JSON_VALUE)
+    Records.Page choices(HttpSession session, @PathVariable Map<String, String> path, @PathVariable UUID app,
+                         @PathVariable String module, @RequestBody Records.Choices input) {
+        return withRecords(current(session), path, (runtime, user) -> runtime.choices(user, app, module, input));
     }
 
     @PostMapping(value = {LIVE + "/proposals", SIM + "/proposals"}, consumes = APPLICATION_JSON_VALUE)

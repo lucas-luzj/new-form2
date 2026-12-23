@@ -7,3 +7,4 @@ frontend/dist/
 .env.*
 .idea/
 *.iml
+.workbuddy/

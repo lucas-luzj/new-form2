@@ -14,6 +14,8 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 import static com.newform.studio.platform.Definition.require;
@@ -62,7 +64,19 @@ final class DetailLines {
     }
 
     static BigDecimal replace(DSLContext tx, UUID app, Definition definition, Module module, Field detail,
-                              UUID parent, List<Map<String, String>> rows, User user) {
+                              UUID parent, List<Map<String, String>> rows, User user, Set<String> headerChanges) {
+        return replace(tx, app, definition, module, detail, parent, rows, user, false, headerChanges);
+    }
+
+    /** system：由效果生成的明细，关联记录只要求存在，不按当前用户可见范围限制。 */
+    static BigDecimal replace(DSLContext tx, UUID app, Definition definition, Module module, Field detail,
+                              UUID parent, List<Map<String, String>> rows, User user, boolean system) {
+        return replace(tx, app, definition, module, detail, parent, rows, user, system, Set.of());
+    }
+
+    private static BigDecimal replace(DSLContext tx, UUID app, Definition definition, Module module, Field detail,
+                                      UUID parent, List<Map<String, String>> rows, User user, boolean system,
+                                      Set<String> headerChanges) {
         require(rows != null && rows.size() <= 100 && (!detail.required() || !rows.isEmpty()),
                 detail.label() + "：请检查必填要求，明细不能超过 100 行");
         var table = lines(app, module, detail);
@@ -70,7 +84,8 @@ final class DetailLines {
         for (Record row : tx.select().from(table).where(PARENT.eq(parent)).fetch()) {
             existing.put(row.get(LINE_ID), Records.values(detail.columns(), row));
         }
-        var references = new References(tx, app, definition, detail, user);
+        var references = new References(tx, app, definition, detail, user, system);
+        var filters = new Filters(tx, app, definition, module, detail, parent, user);
         var submitted = new java.util.HashSet<UUID>();
         tx.deleteFrom(table).where(PARENT.eq(parent)).execute();
         var total = BigDecimal.ZERO;
@@ -126,6 +141,14 @@ final class DetailLines {
                     parsed.put(column.id(), value);
                     if (value != null) values.put(column.id(), value.toPlainString());
                 }
+                for (Field column : detail.columns()) {
+                    var value = values.get(column.id());
+                    if (column.filter() == null || value == null
+                            || unchanged(column, values, previous, headerChanges)) {
+                        continue;
+                    }
+                    filters.require(column, value, values);
+                }
             } catch (IllegalArgumentException e) {
                 throw new IllegalArgumentException(detail.label() + "第 " + position + " 行：" + e.getMessage(), e);
             }
@@ -141,6 +164,51 @@ final class DetailLines {
         return total;
     }
 
+    /** 引用值及条件依赖的表头、当前行字段都未改动时不复验，避免历史单据因候选记录变化而无法编辑。 */
+    private static boolean unchanged(Field column, Map<String, String> values, Map<String, String> previous,
+                                     Set<String> headerChanges) {
+        if (!Objects.equals(values.get(column.id()), previous.get(column.id()))) return false;
+        var filter = Expr.parse(column.filter());
+        return filter.references("doc").stream().noneMatch(headerChanges::contains)
+                && filter.references("line").stream()
+                .allMatch(key -> Objects.equals(values.get(key), previous.get(key)));
+    }
+
+    /** 关联列可选条件：以候选记录为当前对象，doc.* 取本单表头，line.* 取当前行。 */
+    private static final class Filters {
+        private final DSLContext tx;
+        private final UUID app;
+        private final Definition definition;
+        private final Module module;
+        private final Field detail;
+        private final UUID parent;
+        private final Evaluation eval;
+        private final User user;
+        private Expr.Values header;
+
+        Filters(DSLContext tx, UUID app, Definition definition, Module module, Field detail, UUID parent, User user) {
+            this.tx = tx;
+            this.app = app;
+            this.definition = definition;
+            this.module = module;
+            this.detail = detail;
+            this.parent = parent;
+            this.user = user;
+            this.eval = new Evaluation(tx, app, definition, user);
+        }
+
+        void require(Field column, String value, Map<String, String> line) {
+            if (header == null) {
+                var row = tx.select().from(Records.tableFor(app, module))
+                        .where(field(name("id"), UUID.class).eq(parent)).fetchSingle();
+                header = eval.stored(module, row);
+            }
+            var candidate = eval.load(column.target(), UUID.fromString(value));
+            Definition.require(eval.selectable(column.filter(), candidate,
+                    Map.of("doc", header, "line", Expr.Values.line(detail, line))), column.label() + "不符合可选条件");
+        }
+    }
+
     /** 解析明细行的关联列，并缓存当前用户可见的关联记录供带入。 */
     private static final class References {
         private final DSLContext tx;
@@ -148,23 +216,26 @@ final class DetailLines {
         private final Definition definition;
         private final Field detail;
         private final User user;
+        private final boolean system;
         private final Map<String, Map<String, String>> cache = new HashMap<>();
 
-        References(DSLContext tx, UUID app, Definition definition, Field detail, User user) {
+        References(DSLContext tx, UUID app, Definition definition, Field detail, User user, boolean system) {
             this.tx = tx;
             this.app = app;
             this.definition = definition;
             this.detail = detail;
             this.user = user;
+            this.system = system;
         }
 
         private Map<String, String> visible(Field column, String id) {
             var key = column.target() + "/" + id;
             if (!cache.containsKey(key)) {
                 var target = definition.module(column.target());
-                var projected = target.project(user, definition);
-                var found = !projected.readable(user) ? null : tx.select().from(Records.tableFor(app, target))
-                        .where(Records.scope(user, projected).and(field(name("id"), UUID.class).eq(UUID.fromString(id))))
+                var match = field(name("id"), UUID.class).eq(UUID.fromString(id));
+                var projected = system ? target : target.project(user, definition);
+                var found = !system && !projected.readable(user) ? null : tx.select().from(Records.tableFor(app, target))
+                        .where(system ? match : Records.scope(user, projected).and(match))
                         .fetchOne();
                 cache.put(key, found == null ? null : Records.values(target.fields(), found));
             }

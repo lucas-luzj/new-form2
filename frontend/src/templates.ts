@@ -40,10 +40,10 @@ export const templates: Definition[] = [
         field('备注', 'MEMO')], 'expense'),
       readRole: '*', writeRole: '员工', scope: 'DEPARTMENT', states: ['草稿', '待审核', '已通过'],
       actions: [
-        { name: '提交', from: '草稿', to: '待审核', role: '员工', when: { field: 'amount', op: 'GT', value: '0' },
+        { name: '提交', from: '草稿', to: '待审核', role: '员工', when: 'amount > 0',
           approval: { approved: '已通过', steps: [
             { role: '主管', all: false, when: null },
-            { role: '总经理', all: false, when: { field: 'amount', op: 'GT', value: '5000' } },
+            { role: '总经理', all: false, when: 'amount > 5000' },
           ] } },
       ],
     }],
@@ -60,7 +60,7 @@ export const templates: Definition[] = [
       reminder: { date: 'due', state: '借用中' },
       ledger: { resource: 'item', opening: 'opening', quantity: 'quantity', unit: '件', accounts: ['可用', '在外', '待检', '已转购'] },
       actions: [
-        { name: '发出', from: '待发出', to: '借用中', role: '仓管', when: { field: 'quantity', op: 'GT', value: '0' },
+        { name: '发出', from: '待发出', to: '借用中', role: '仓管', when: 'quantity > 0',
           move: { from: '可用', to: '在外', partial: false } },
         { name: '归还', from: '借用中', to: '已结清', role: '仓管', when: null, move: { from: '在外', to: '待检', partial: true } },
         { name: '转购', from: '借用中', to: '已结清', role: '仓管', when: null, move: { from: '在外', to: '已转购', partial: true } },
@@ -85,13 +85,13 @@ export const templates: Definition[] = [
         { ...field('成交日期', 'DATE', false, 'won'), snapshot: { action: '客户接受', source: 'day' } },
       ], 'orders'), readRole: '*', writeRole: '销售', scope: 'ALL', states: ['草稿', '待审核', '已批准', '已成交'],
         actions: [
-          { name: '提交报价', from: '草稿', to: '待审核', role: '销售', when: { field: 'price', op: 'GT', value: '0' },
+          { name: '提交报价', from: '草稿', to: '待审核', role: '销售', when: 'price > 0',
             approval: { approved: '已批准', steps: [
               { role: '主管', all: false, when: null },
-              { role: '总经理', all: false, when: { field: 'amount', op: 'GT', value: '3500' } },
+              { role: '总经理', all: false, when: 'amount > 3500' },
             ] } },
           { name: '退回改单', from: '已批准', to: '草稿', role: '销售', when: null },
-          { name: '客户接受', from: '已批准', to: '已成交', role: '销售', when: { field: 'amount', op: 'GT', value: '0' } },
+          { name: '客户接受', from: '已批准', to: '已成交', role: '销售', when: 'amount > 0' },
         ] },
       { ...moduleOf('到账', [
         field('到账编号', 'TEXT', true, 'code'), { ...field('客户', 'REFERENCE', true, 'client'), target: 'clients' }, field('到账金额', 'NUMBER', true, 'amount'),

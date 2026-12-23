@@ -87,7 +87,7 @@ function insert() {
   if (allocation.value || ledger.value) {
     const quantity = field(allocation.value ? '分配量' : approval.value ? '申请量' : '数量', 'NUMBER', true)
     main.fields.push(quantity)
-    const positive = { field: quantity.id, op: 'GT' as const, value: '0' }
+    const positive = `${quantity.id} > 0`
     if (allocation.value) {
       main.allocation = { demand: bind(resource.value, '需求单', '需求总量'), supply: bind(supply.value, '供给单', '供给总量'),
         quantity: quantity.id, unit: unit.value }

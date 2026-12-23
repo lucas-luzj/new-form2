@@ -64,8 +64,22 @@ final class DesignChat {
             （例如 item_id、unit_price、goods；不要驼峰、中文、连字符或空格）。动作没有 id，用 name 标识。
             名称、标签、选项、状态用中文，不超过 40 字。
             最多 24 个模块，每个 1–60 个字段、1–30 个状态；模块名、字段标签各自不得重复。
-            states 第一项为初始状态，每个状态都必须能由动作从初始状态到达；动作 from 和 to 不同；无动作时只有一个状态。
-            when 形如 {"field":"字段id","op":"GT","value":"0"}，数字和日期可用 GT GE LT LE EQ NE，其他只能 EQ NE，不能用于关联或附件。
+            states 第一项为初始状态，每个状态都必须能由动作从初始状态到达；无动作时只有一个状态。
+            动作 from 和 to 不同；只执行效果、不改状态时可以相同（此时必须配置 effects）。
+            初始状态且未产生过账、未被引用的记录系统自带删除操作，不要为删除设计状态或动作。
+
+            表达式（条件、默认值、可选范围、校验、效果赋值统一使用，是字符串）：
+              字段直接写字段id；关联记录取值用点号，如 item.category；state 为主状态，id 为记录本身。
+              文本和选项写单引号：'成品'；日期写 '2026-01-31'。
+              运算：+ - * /，== != > >= < <=，and or not，x in ('a','b')，x not in ('a')。
+              函数：if(条件,甲,乙) coalesce empty round abs floor ceil min max concat contains startsWith len
+              today() now() user() role() department() days(起,止) addDays(日期,天) year month
+              sum(明细.数字列) sum(明细, line.qty * line.price) count(明细) all(明细, 条件) any(明细, 条件)。
+            动作条件 "when":"total > 0 and empty(reject_reason)"（不满足时按钮不显示且服务端拒绝）。
+            模块校验 "checks":[{"expr":"all(items, line.qty > 0)","message":"数量必须大于 0"}]，保存和办理时须成立。
+            关联字段和明细关联列可设可选范围 "filter"：裸字段指候选记录，doc.* 指本单表头，line.* 指当前明细行，
+              如 "state != '已作废'"、"category == '成品'"、"warehouse == doc.warehouse"。
+            字段新建默认值 "initial"："today()"、"user()"、"'普通'"、"1" 等表达式。
 
             字段类型 type：
             TEXT 单行文本、MEMO 多行文本、NUMBER、DATE、DATETIME；
@@ -91,35 +105,36 @@ final class DesignChat {
             STATE 独立受控状态：required=false，options 2–30 个且首项为初始值，由动作的
               "transitions":[{"field":"字段id","from":"待发","to":"已发"}] 改变，每个选项都须能到达。
             日期待办 "reminder":{"date":"日期字段id","state":"生效状态"}。
-            数量过账（库存、按仓库库存、调拨优先用它；动作属性 "post" 是数组，一个动作可以同时过账多本余额、多个字段）：
+            动作效果（动作属性 "effects" 是数组，按顺序在办理动作时原子执行；库存、回写其他单据、生成下游单据都用它）：
+              1) 更新记录：{"type":"UPDATE","module":"目标模块id","each":"明细字段id或省略","record":"指向目标记录的关联表达式",
+                 "when":"条件或省略","set":[{"field":"目标字段id","op":"SET|ADD|SUBTRACT","value":"表达式"}]}。
+                 each 时逐行执行，用 line.列id 取行值；value 中 target.字段id 取目标记录当前值；
+                 "field":"$state" 改目标记录主状态（value 如 "'已完成'"，只能 SET）。更新本单时省略 record 和 keys。
+              2) 余额过账：UPDATE 且用 "keys" 代替 record 按余额键定位，"create":true 表示找不到时自动新建，
+                 如 {"type":"UPDATE","module":"stock","each":"items","keys":{"item":"line.item","warehouse":"warehouse"},
+                 "create":true,"set":[{"field":"stock_qty","op":"ADD","value":"line.qty"}]}。
+                 出库用 SUBTRACT 且 create 省略；余额不足时拒绝（允许为负才写 "allowNegative":true）。
+                 调拨写两项效果：来源仓库 SUBTRACT，目标仓库 ADD 且 create。
+              3) 生成单据：{"type":"CREATE","module":"目标模块id","set":[{"field":"字段id","value":"表达式"}],
+                 "lines":[{"detail":"目标明细字段id","each":"本单明细字段id","set":{"目标列id":"line.列id"}}]}。
+              4) 撤销本单全部效果：[{"type":"REVERSE"}]，须单独配置在撤销动作上。
+              NOTIFY 通知和 CUSTOM 扩展效果需要管理员配置，不要生成。
               余额记录仍是普通模块（如库存台账），模块上声明唯一键 "balance":{"keys":["item","warehouse"]}，
                 keys 为 1–3 个指向其他模块的必填公开关联字段；余额模块不能有动作、分账、分配、领取、业务模式，
                 除键字段外不能有必填字段，也不能有自动编号字段；系统会把它设为全部记录可见。
-              动作 "post":[{"ledger":"余额模块id","field":"余额数字字段id","lines":"明细字段id","quantity":"数量列id",
-                "from":{"键名":"绑定"},"to":{"键名":"绑定"}}]。
-              from/to 的键名必须与 balance.keys 完全一致；绑定写 "明细字段id.关联列id"（必须是 lines 明细中的关联列，
-                目标与键字段一致）或本模块公开的表头关联字段id。
-              只写 to 是入库（按键找不到余额记录时自动新建，只填键和系统字段）；只写 from 是出库（找不到或不足报库存不足）；
-                from 和 to 都写是调拨（同一行来源减、去向加）。撤销过账用 "post":[{"reverse":true}]。
-              余额字段由过账维护（新建余额记录时可录期初值）；过账后单据不能修改，撤销后才能改。
-              带 post 的动作不能同时分账、分配、审批、受控状态变更或设 aiExposed。
-              示例：库存台账 stock 声明 {"keys":["item","warehouse"]}，含 stock_qty；入库单明细 items 列为 item(关联物品)、qty，
-                表头有 warehouse（关联仓库），入库动作 "post":[{"ledger":"stock","field":"stock_qty","lines":"items",
-                "quantity":"qty","to":{"item":"items.item","warehouse":"warehouse"}}]；
-                出库单把 to 换成 from；调拨单表头 from_wh/to_wh，同一 post 同时写
-                "from":{"item":"items.item","warehouse":"from_wh"},"to":{"item":"items.item","warehouse":"to_wh"}。
+              被 ADD/SUBTRACT 维护的字段不能手工修改（新建记录时可录期初值）；过账后单据不能修改，撤销后才能改。
+              带效果的动作不能设 aiExposed，不能用在分账和分配模块上。
               单据表头保留仓库字段即可按仓库定位余额记录，不需要在明细里手选库存行。
-              旧的 "stock" 单条过账仍支持（只用于不按仓库分账的简单库存），新应用优先用 post，两者不能同时配置。
             经销存类应用建议：物品资料（参考价）、仓库资料、库存台账（物品×仓库，balance.keys）、供应商、客户、采购单、
-              入库单、销售单、出库单、调拨单，单据带明细和自动编号。
+              入库单、销售单、出库单、调拨单，单据带明细和自动编号；明细物品列用 filter 排除停用物品。
             跨模块报表（顶层 reports）：{"id":"summary","name":"月度统计","monthly":true,"dimension":"地区",
               "metrics":[{"name":"收入","module":"模块id","group":"地区字段id","date":"日期字段id","measure":"SUM",
               "value":"数字字段id","unit":"元","state":null}],"ratio":null}。measure 为 COUNT SUM AVG MIN MAX DISTINCT，
               COUNT 时 value 为 null；dimension 为 null 时各指标 group 也为 null；monthly=false 时 date 为 null。
 
             权限、岗位、分账台账、领取、分配、布局、审批、账户转移只能由管理员在设计器中配置，你不能设置；
-            定义中标记“已配置”的内容会自动保留，其用到的状态和字段不要删除。库存出入库用上面的 post 动作实现，不需要分账。
-            目前不支持：移动加权成本核算、批次、预留或冻结库存、跨单据数量校验（如入库不超过采购数量），涉及时在 reply 中说明。
+            定义中标记“已配置”的内容会自动保留，其用到的状态和字段不要删除。库存出入库用上面的 effects 实现，不需要分账。
+            目前不支持：移动加权成本核算、批次、预留或冻结库存，涉及时在 reply 中说明。
             不要臆造平台不支持的逻辑；完全无法表达时返回 {"unsupported":true,"reply":"原因"}。
             未确定的口径不得猜测，放入 decisions；不得代替用户回答。
             """;
@@ -129,7 +144,7 @@ final class DesignChat {
             本应用已发布版本 %d，模块里可能已有业务数据。可以按用户要求删除或修改模块、字段、状态、公式和类型，
             发布时系统会列出受影响的记录数并请用户确认。不要删除或改动用户没有要求的内容（尽量沿用原 id），
             涉及删除、改类型、删选项或状态时，在 reply 中说明会影响已有数据。删除模块或字段时，一并移除引用它的
-            关联字段、明细列、报表和出入库动作。
+            关联字段、明细列、报表和引用它的表达式与动作效果。
             """;
 
     private final JsonMapper mapper;

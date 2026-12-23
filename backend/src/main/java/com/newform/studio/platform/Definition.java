@@ -176,10 +176,17 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
+    /** filter：关联字段可选范围，裸字段指候选记录，doc.* 指本单表头，line.* 指当前明细行。initial：新建默认值。 */
     public record Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                         String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
                         DecisionTable decision, Snapshot snapshot, DateSpan dateSpan, Carry lookup,
-                        Numbering numbering) {
+                        Numbering numbering, String filter, String initial) {
+        public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
+                     String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
+                     DecisionTable decision, Snapshot snapshot, DateSpan dateSpan, Carry lookup, Numbering numbering) {
+            this(id, label, type, required, options, target, visibleRole, columns, total, formula, file,
+                    decision, snapshot, dateSpan, lookup, numbering, null, null);
+        }
         public Field(String id, String label, Kind type, boolean required, List<String> options, String target,
                      String visibleRole, List<Field> columns, String total, Formula formula, FilePolicy file,
                      DecisionTable decision, Snapshot snapshot, DateSpan dateSpan) {
@@ -217,6 +224,8 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             if (visibleRole == null) visibleRole = "";
             if (options == null) options = List.of();
             if (columns == null) columns = List.of();
+            filter = blankToNull(filter);
+            initial = blankToNull(initial);
         }
 
         boolean visible(Platform.User user) {
@@ -232,7 +241,7 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             return type == Kind.NUMBER || type == Kind.FORMULA;
         }
 
-        void validateDetail(Definition app) {
+        void validateDetail(Definition app, Module module) {
             if (type != Kind.DETAIL) {
                 require(columns.isEmpty() && total == null, "只有明细字段能定义子列和合计");
                 return;
@@ -243,15 +252,20 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             columns.stream().filter(c -> c.type == Kind.NUMBER).forEach(c -> operands.add(c.id));
             for (Field column : columns) {
                 String at = label + "的「" + column.label + "」列：";
-                checkId(column.id, at);
+                checkFieldId(column, at);
                 require((column.type == Kind.TEXT || column.type == Kind.NUMBER || column.type == Kind.DATE
                         || column.type == Kind.REFERENCE || column.type == Kind.FORMULA)
                         && column.columns.isEmpty() && column.visibleRole.isEmpty() && column.total == null
                         && column.file == null && column.decision == null && column.snapshot == null
-                        && column.dateSpan == null && column.numbering == null
+                        && column.dateSpan == null && column.numbering == null && column.initial == null
                         && column.options != null && column.options.isEmpty(), "请检查明细列类型及配置");
                 if (column.type == Kind.REFERENCE) app.module(column.target);
                 else require(column.target == null, at + "只有关联列能指定关联模块");
+                if (column.filter != null) {
+                    require(column.type == Kind.REFERENCE, at + "只有关联列能设置可选条件");
+                    Expr.parse(column.filter).condition(new Expr.Env(app, Expr.Shape.of(app.module(column.target)),
+                            Map.of("doc", Expr.Shape.of(module), "line", Expr.Shape.columns(this))));
+                }
                 if (column.type == Kind.FORMULA) {
                     var rule = column.formula;
                     require(!column.required && rule != null && rule.op != null && operands.contains(rule.left)
@@ -372,8 +386,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
     public record Move(String from, String to, boolean partial) {}
-    public record Step(String role, boolean all, Rule when, Integer timeoutHours) {
-        public Step(String role, boolean all, Rule when) {
+    public record Step(String role, boolean all, String when, Integer timeoutHours) {
+        public Step {
+            when = blankToNull(when);
+        }
+        public Step(String role, boolean all, String when) {
             this(role, all, when, null);
         }
     }
@@ -414,51 +431,96 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     }
 
     public record Transition(String field, String from, String to) {}
-    public enum Direction { IN, OUT, REVERSE }
-    /** 动作按明细逐行增减关联记录上的数量字段；REVERSE 撤销本单尚未撤销的过账。 */
-    public record StockEffect(String detail, String item, String quantity, String target, Direction direction) {}
+    public enum EffectType { UPDATE, CREATE, REVERSE, NOTIFY, CUSTOM }
+    public enum Op { SET, ADD, SUBTRACT }
+    /** 目标字段赋值；字段 $state 表示记录主状态。 */
+    public record Assignment(String field, Op op, String value) {
+        public Assignment {
+            if (op == null) op = Op.SET;
+        }
+        public Assignment(String field, String value) {
+            this(field, Op.SET, value);
+        }
+    }
+    /** 新建单据时，按来源明细逐行生成目标明细。 */
+    public record EffectLines(String detail, String each, Map<String, String> set) {
+        public EffectLines {
+            if (set == null) set = Map.of();
+        }
+    }
+    /**
+     * 动作效果。UPDATE 按 record 表达式或 keys 定位目标记录并赋值（都为空且目标为本模块时改本单）；
+     * CREATE 新建一张目标单据；REVERSE 撤销本单尚未撤销的效果；NOTIFY 通知岗位；CUSTOM 调用扩展。
+     * each 指定明细字段时按行执行，表达式中用 line.* 取行值，target.* 取目标记录值。
+     */
+    public record Effect(EffectType type, String module, String each, String record, Map<String, String> keys,
+                         Boolean create, String when, List<Assignment> set, Boolean allowNegative,
+                         List<EffectLines> lines, String role, String message, String plugin,
+                         Map<String, String> params) {
+        public Effect {
+            record = blankToNull(record);
+            when = blankToNull(when);
+            message = blankToNull(message);
+            if (each != null && each.isBlank()) each = null;
+            if (keys == null) keys = Map.of();
+            if (create == null) create = false;
+            if (set == null) set = List.of();
+            if (allowNegative == null) allowNegative = false;
+            if (lines == null) lines = List.of();
+            if (params == null) params = Map.of();
+        }
+        public static Effect update(String module, String each, String record, Assignment... set) {
+            return new Effect(EffectType.UPDATE, module, each, record, null, false, null, List.of(set), false,
+                    null, null, null, null, null);
+        }
+        public static Effect balance(String module, String each, Map<String, String> keys, boolean create,
+                                     Assignment... set) {
+            return new Effect(EffectType.UPDATE, module, each, null, keys, create, null, List.of(set), false,
+                    null, null, null, null, null);
+        }
+        public static Effect create(String module, List<Assignment> set, EffectLines... lines) {
+            return new Effect(EffectType.CREATE, module, null, null, null, false, null, set, false,
+                    List.of(lines), null, null, null, null);
+        }
+        public static Effect reverse() {
+            return new Effect(EffectType.REVERSE, null, null, null, null, false, null, null, false,
+                    null, null, null, null, null);
+        }
+        boolean adjusts() {
+            return set.stream().anyMatch(a -> a.op != Op.SET);
+        }
+    }
+    /** 保存记录时须成立的校验。 */
+    public record Check(String expr, String message) {}
     /** 余额模块的唯一键：按这组字段定位唯一一条余额记录。 */
     public record Balance(List<String> keys) {
         public Balance {
             if (keys == null) keys = List.of();
         }
     }
-    /** 动作的数量过账：按键定位余额记录，只写 to 为入库、只写 from 为出库、都写为调拨；reverse 为撤销本单过账。 */
-    public record Post(String ledger, String field, String lines, String quantity, Map<String, String> from,
-                       Map<String, String> to, Boolean reverse) {
-        public Post {
-            if (reverse == null) reverse = false;
-            if (from == null) from = Map.of();
-            if (to == null) to = Map.of();
-        }
-        public Post(String ledger, String field, String lines, String quantity, Map<String, String> from,
-                    Map<String, String> to) {
-            this(ledger, field, lines, quantity, from, to, false);
-        }
-    }
-    public record Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
-                         List<Transition> transitions, Boolean aiExposed, StockEffect stock, List<Post> post) {
+    public record Action(String name, String from, String to, String role, String when, Move move, Approval approval,
+                         List<Transition> transitions, Boolean aiExposed, List<Effect> effects) {
         public Action {
+            when = blankToNull(when);
             if (transitions == null) transitions = List.of();
             if (aiExposed == null) aiExposed = false;
-            if (post == null) post = List.of();
+            if (effects == null) effects = List.of();
         }
-        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
-                      List<Transition> transitions, Boolean aiExposed, StockEffect stock) {
-            this(name, from, to, role, when, move, approval, transitions, aiExposed, stock, List.of());
+        boolean permits(Expr.Context context) {
+            return when == null || Expr.parse(when).test(context);
         }
-        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
+        public Action(String name, String from, String to, String role, String when, Move move, Approval approval,
                       List<Transition> transitions, Boolean aiExposed) {
-            this(name, from, to, role, when, move, approval, transitions, aiExposed, null);
+            this(name, from, to, role, when, move, approval, transitions, aiExposed, List.of());
         }
-        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval,
+        public Action(String name, String from, String to, String role, String when, Move move, Approval approval,
                       List<Transition> transitions) {
             this(name, from, to, role, when, move, approval, transitions, false);
         }
-        public Action(String name, String from, String to, String role, Rule when, Move move, Approval approval) {
+        public Action(String name, String from, String to, String role, String when, Move move, Approval approval) {
             this(name, from, to, role, when, move, approval, List.of());
         }
-        public Action(String name, String from, String to, String role, Rule when) {
+        public Action(String name, String from, String to, String role, String when) {
             this(name, from, to, role, when, null, null);
         }
     }
@@ -485,12 +547,20 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     public record Module(String id, String name, List<Field> fields, List<String> states,
                          List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
                          Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern,
-                         Balance balance) {
+                         Balance balance, List<Check> checks) {
         public Module {
             if (fields == null) fields = List.of();
             if (states == null) states = List.of();
             if (actions == null) actions = List.of();
             if (layouts == null) layouts = List.of();
+            if (checks == null) checks = List.of();
+        }
+        public Module(String id, String name, List<Field> fields, List<String> states,
+                      List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
+                      Reminder reminder, Claim claim, Allocation allocation, List<Layout> layouts, BusinessPattern pattern,
+                      Balance balance) {
+            this(id, name, fields, states, actions, readRole, writeRole, scope, ledger, reminder, claim, allocation,
+                    layouts, pattern, balance, List.of());
         }
         public Module(String id, String name, List<Field> fields, List<String> states,
                       List<Action> actions, String readRole, String writeRole, Scope scope, Ledger ledger,
@@ -538,21 +608,30 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 if (layout.role.equals("*")) selected.putIfAbsent(layout.view, layout);
                 else if (!user.admin() && user.role().equals(layout.role)) selected.put(layout.view, layout);
             }
+            var ids = allowed.stream().map(Field::id).collect(java.util.stream.Collectors.toSet());
+            var hidden = fields.stream().map(Field::id).filter(f -> !ids.contains(f)).collect(java.util.stream.Collectors.toSet());
             return new Module(id, name, allowed, states, actions.stream()
-                    .filter(a -> user.allows(a.role) && (a.when == null || field(a.when.field).visible(user))
+                    .filter(a -> user.allows(a.role) && !mentions(a.when, hidden)
                             && a.transitions.stream().allMatch(t -> field(t.field).visible(user))
-                            && (a.approval == null || a.approval.steps.stream()
-                            .allMatch(s -> s.when == null || field(s.when.field).visible(user)))).toList(),
+                            && (a.approval == null || a.approval.steps.stream().noneMatch(s -> mentions(s.when, hidden))))
+                    .toList(),
                     readRole, writeRole, scope, ledger,
                     reminder != null && field(reminder.date).visible(user) && (reminder.origin == null
                             || allowed.contains(field(reminder.origin.reference))) ? reminder : null, claim, allocation,
-                    selected.values().stream().map(layout -> layout.project(allowed)).toList(), pattern, balance);
+                    selected.values().stream().map(layout -> layout.project(allowed)).toList(), pattern, balance, checks);
         }
 
+        private static boolean mentions(String expression, Set<String> fields) {
+            if (expression == null || fields.isEmpty()) return false;
+            var parsed = Expr.parse(expression);
+            return parsed.references(null).stream().anyMatch(fields::contains)
+                    || parsed.references("doc").stream().anyMatch(fields::contains);
+        }
+
+        /** 按主状态和维度状态筛选可用动作；执行条件另由 {@link Action#permits} 判断。 */
         List<Action> available(String state, Map<String, String> values) {
             return actions.stream().filter(a -> a.from.equals(state)
-                    && a.transitions.stream().allMatch(t -> t.from.equals(values.get(t.field)))
-                    && (a.when == null || a.when.matches(this, values))).toList();
+                    && a.transitions.stream().allMatch(t -> t.from.equals(values.get(t.field)))).toList();
         }
 
         void compute(Map<String, String> values) {
@@ -741,90 +820,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             }
         }
 
-        private void validateStock(Definition app, Action a) {
-            var effect = a.stock;
-            require(ledger == null && allocation == null && a.move == null && a.approval == null && !a.aiExposed
-                            && a.post.isEmpty(),
-                    a.name + "：库存过账仅支持普通动作，不能同时分账、分配、审批、数量过账或开放办理助手");
-            require(effect.direction != null, a.name + "：请选择入库、出库或撤销");
-            if (effect.direction == Direction.REVERSE) return;
-            var detail = field(effect.detail);
-            require(detail.type == Kind.DETAIL, a.name + "：请选择过账明细");
-            var item = detail.column(effect.item);
-            var quantity = detail.column(effect.quantity);
-            require(item.type == Kind.REFERENCE && quantity.numeric(), a.name + "：请选择明细中的物品关联列和数量列");
-            var stocked = app.module(item.target);
-            require(!stocked.id.equals(id) && stocked.ledger == null && stocked.allocation == null
-                            && stocked.balance == null,
-                    a.name + "：库存须记在另一个未启用分账、分配或余额键的模块上");
-            var target = stocked.field(effect.target);
-            require(target.type == Kind.NUMBER && target.snapshot == null && target.visibleRole.isEmpty(),
-                    a.name + "：库存字段须为「" + stocked.name + "」中公开的数字字段");
-            require(app.modules.stream().noneMatch(m -> m.ledger != null
-                            && stocked.id.equals(m.field(m.ledger.resource).target)
-                            && (target.id.equals(m.ledger.opening)
-                            || m.ledger.reservation != null && target.id.equals(m.ledger.reservation.year()))),
-                    a.name + "：分账台账的期初量不能同时做库存过账");
-        }
-
-        private void validatePosts(Definition app, Action a) {
-            require(a.stock == null, a.name + "：不能同时配置库存过账和数量过账");
-            require(ledger == null && allocation == null && a.move == null && a.approval == null
-                            && a.transitions.isEmpty() && !a.aiExposed,
-                    a.name + "：数量过账仅支持普通动作，不能同时分账、分配、审批、状态维度或开放办理助手");
-            if (a.post.size() == 1 && Boolean.TRUE.equals(a.post.getFirst().reverse())) return;
-            var seen = new HashSet<Post>();
-            for (Post p : a.post) {
-                require(p != null && !Boolean.TRUE.equals(p.reverse()), a.name + "：撤销过账必须单独配置为唯一的反向条目");
-                require(p.ledger != null && !p.ledger.equals(id), a.name + "：请选择其他模块作为余额模块");
-                var stocked = app.module(p.ledger);
-                require(stocked.balance != null && !stocked.balance.keys().isEmpty(),
-                        a.name + "：「" + stocked.name() + "」未声明余额键，不能按键过账");
-                var target = stocked.field(p.field);
-                require(target.type == Kind.NUMBER && target.snapshot == null && target.visibleRole.isEmpty(),
-                        a.name + "：余额字段须为「" + stocked.name() + "」中公开的数字字段");
-                var detail = field(p.lines);
-                require(detail.type == Kind.DETAIL, a.name + "：请选择过账明细");
-                var quantity = detail.column(p.quantity);
-                require(quantity.numeric(), a.name + "：请选择明细中的数量列");
-                require(seen.add(p), a.name + "：同一过账条目重复配置");
-                require(!p.from.isEmpty() || !p.to.isEmpty(), a.name + "：请至少指定来源键或去向键");
-                for (var side : List.of(p.from, p.to)) {
-                    if (side.isEmpty()) continue;
-                    require(side.keySet().equals(new HashSet<>(stocked.balance.keys())),
-                            a.name + "：来源和去向的键必须与「" + stocked.name() + "」的余额键一致");
-                    for (var key : stocked.balance.keys()) {
-                        var keyField = stocked.field(key);
-                        var linked = app.module(keyField.target);
-                        var binding = side.get(key);
-                        require(binding != null && !binding.isBlank(),
-                                a.name + "：请为余额键「" + keyField.label + "」指定来源");
-                        if (binding.contains(".")) {
-                            var parts = binding.split("\\.", -1);
-                            require(parts.length == 2 && parts[0].equals(detail.id),
-                                    a.name + "：键「" + keyField.label + "」须绑定本明细的关联列");
-                            var column = detail.column(parts[1]);
-                            require(column.type == Kind.REFERENCE && keyField.target.equals(column.target),
-                                    a.name + "：键「" + keyField.label + "」须绑定指向「" + linked.name() + "」的关联列");
-                        } else {
-                            var header = fields.stream().filter(f -> f.id.equals(binding)).findFirst()
-                                    .orElseThrow(() -> new IllegalArgumentException(
-                                            a.name + "：键「" + keyField.label + "」绑定了不存在的字段 " + binding));
-                            require(header.type == Kind.REFERENCE && header.target != null
-                                            && keyField.target.equals(header.target) && header.snapshot == null
-                                            && header.visibleRole.isEmpty(),
-                                    a.name + "：键「" + keyField.label + "」须绑定指向「" + linked.name() + "」的公开表头关联字段");
-                        }
-                    }
-                }
-            }
-        }
-
         private void validateEffect(Definition app, Action a) {
             require(!a.aiExposed || a.move == null && allocation == null && ledger == null,
                     "办理助手仅支持普通流转或不涉及分账的发起审批");
-            if (a.stock != null) validateStock(app, a);
-            if (!a.post.isEmpty()) validatePosts(app, a);
+            if (!a.effects.isEmpty()) validateEffects(app, a);
             if (!a.transitions.isEmpty()) {
                 require(a.approval == null && ledger == null && allocation == null, "受控状态只能由非分账、非分配的普通动作修改");
                 unique(a.transitions, Transition::field, 1, 60, a.name + "的受控状态");
@@ -832,8 +831,6 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                     var f = field(t.field);
                     require(f.type == Kind.STATE && t.from != null && t.to != null && !t.from.equals(t.to)
                             && f.options.contains(t.from) && f.options.contains(t.to), a.name + "：请选择不同的有效维度状态");
-                    require(a.when == null || !t.field.equals(a.when.field) || a.when.matches(this, Map.of(t.field, t.from)),
-                            a.name + "：动作条件与维度起点冲突");
                 }
             }
             if (ledger != null && ledger.reservation == null) {
@@ -861,8 +858,185 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                         && (readRole.equals("*") || readRole.equals(step.role)), "请指定有查看权的审批岗位，不能为通配符");
                 require(step.timeoutHours == null || step.timeoutHours > 0 && step.timeoutHours <= 8760,
                         "审批超时须为 1 至 8760 小时");
-                validateRule(step.when);
+                if (step.when != null) condition(app, step.when, a.name + "的节点条件");
             }
+        }
+
+        private void condition(Definition app, String expression, String at) {
+            try {
+                Expr.parse(expression).condition(new Expr.Env(app, Expr.Shape.of(this),
+                        Map.of("doc", Expr.Shape.of(this))));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(at + "：" + e.getMessage());
+            }
+        }
+
+        private void validateEffects(Definition app, Action a) {
+            require(a.effects.size() <= 12, a.name + "：一个动作最多配置 12 项效果");
+            require(ledger == null && allocation == null && a.move == null,
+                    a.name + "：分账和分配单据的动作不能配置效果");
+            require(!a.aiExposed, a.name + "：带效果的动作不能开放办理助手");
+            require(a.effects.size() == 1 || a.effects.stream().noneMatch(e -> e != null && e.type == EffectType.REVERSE),
+                    a.name + "：撤销效果须单独配置");
+            int index = 0;
+            for (var effect : a.effects) {
+                var at = a.name + " · 第 " + ++index + " 项效果";
+                require(effect != null && effect.type != null, at + "：请选择效果类型");
+                try {
+                    validateEffect(app, effect);
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException(at + "：" + e.getMessage());
+                }
+            }
+        }
+
+        private void validateEffect(Definition app, Effect effect) {
+            if (effect.type == EffectType.REVERSE) return;
+            var env = new Expr.Env(app, Expr.Shape.of(this), Map.of("doc", Expr.Shape.of(this)));
+            Field each = null;
+            if (effect.each != null) {
+                each = field(effect.each);
+                require(each.type == Kind.DETAIL, "逐行执行须选择明细字段");
+                env = env.with("line", Expr.Shape.columns(each));
+            }
+            if (effect.when != null) Expr.parse(effect.when).condition(env);
+            switch (effect.type) {
+                case NOTIFY -> {
+                    require(effect.role != null && validRole(effect.role) && !effect.role.isBlank()
+                            && !effect.role.equals("*"), "请指定通知岗位");
+                    require(effect.message != null, "请填写通知内容");
+                    Expr.parse(effect.message).check(env);
+                }
+                case CUSTOM -> {
+                    var plugin = Extensions.effect(effect.plugin);
+                    require(plugin != null, "扩展效果未安装：" + effect.plugin);
+                    require(plugin.parameters().containsAll(effect.params.keySet()), "扩展效果参数无法识别");
+                    for (var value : effect.params.values()) {
+                        require(value != null && !value.isBlank(), "请填写扩展效果参数");
+                        Expr.parse(value).check(env);
+                    }
+                }
+                default -> validateWrite(app, effect, env, each);
+            }
+        }
+
+        private void validateWrite(Definition app, Effect effect, Expr.Env env, Field each) {
+            require(effect.module != null, "请选择目标模块");
+            var target = app.module(effect.module);
+            require(target.ledger == null && target.allocation == null, "分账和分配单据不能由效果写入");
+            boolean creating = effect.type == EffectType.CREATE;
+            if (creating) {
+                require(effect.record == null && effect.keys.isEmpty() && effect.each == null,
+                        "新建单据不需要定位目标记录或逐行执行");
+                require(target.balance == null, "余额记录由按键过账自动建立，不能直接新建");
+            } else {
+                require(effect.lines.isEmpty(), "只有新建单据能生成明细");
+                require(effect.record == null || effect.keys.isEmpty(), "目标记录用记录表达式或余额键二选一");
+                require(effect.record != null || !effect.keys.isEmpty() || target.id.equals(id) && each == null,
+                        "请指定要更新的目标记录");
+                if (effect.record != null) {
+                    var found = Expr.parse(effect.record).check(env);
+                    require(found.kind() == Expr.Kind.REF && target.id.equals(found.target()),
+                            "目标记录表达式须指向「" + target.name + "」的记录");
+                }
+                if (!effect.keys.isEmpty()) {
+                    require(target.balance != null && effect.keys.keySet().equals(new HashSet<>(target.balance.keys())),
+                            "按键定位须给出「" + target.name + "」的全部余额键");
+                    for (var key : target.balance.keys()) {
+                        requireAssignable(app, env, effect.keys.get(key), target.field(key),
+                                "余额键「" + target.field(key).label + "」");
+                    }
+                }
+                require(!effect.create || !effect.keys.isEmpty(), "只有按余额键定位时能自动新建记录");
+                require(!effect.set.isEmpty(), "请至少配置一项字段赋值");
+            }
+            require(effect.set.size() <= 30, "最多配置 30 项字段赋值");
+            unique(effect.set, s -> s == null ? null : s.field, 0, 30, "赋值字段");
+            var values = env.with("target", Expr.Shape.of(target));
+            for (var assignment : effect.set) {
+                var value = assignment.value;
+                require(value != null && !value.isBlank(), "请填写赋值内容");
+                if (assignment.field.equals("$state")) {
+                    require(!creating && assignment.op == Op.SET, "只能更新已有记录的主状态");
+                    var expression = Expr.parse(value);
+                    var type = expression.check(values);
+                    require(type.kind() == Expr.Kind.TEXT
+                                    && (expression.literal() == null || target.states.contains(expression.literal())),
+                            "主状态须为「" + target.name + "」中的状态");
+                    continue;
+                }
+                var written = target.writable(app, assignment.field, creating);
+                if (assignment.op == Op.SET) {
+                    requireAssignable(app, values, value, written, "字段「" + written.label + "」");
+                } else {
+                    require(!creating && written.type == Kind.NUMBER && written.visibleRole.isEmpty(),
+                            "增减只能用于公开的数字字段：「" + written.label + "」");
+                    var type = Expr.parse(value).check(values);
+                    require(type.kind() == Expr.Kind.NUMBER, "增减量须为数字：「" + written.label + "」");
+                }
+            }
+            if (creating) validateCreated(app, target, effect, env);
+        }
+
+        private void validateCreated(Definition app, Module target, Effect effect, Expr.Env env) {
+            var assigned = effect.set.stream().map(Assignment::field).collect(java.util.stream.Collectors.toSet());
+            var filled = new HashSet<String>();
+            require(effect.lines.size() <= 6, "最多生成 6 组明细");
+            for (var lines : effect.lines) {
+                require(lines != null && lines.detail != null && lines.each != null, "请指定目标明细和来源明细");
+                var detail = target.field(lines.detail);
+                var source = field(lines.each);
+                require(detail.type == Kind.DETAIL && source.type == Kind.DETAIL, "明细生成须在两个明细字段间进行");
+                require(filled.add(detail.id), "同一目标明细只能生成一次");
+                var rows = env.with("line", Expr.Shape.columns(source));
+                for (var entry : lines.set.entrySet()) {
+                    var column = detail.column(entry.getKey());
+                    require(column.lookup == null && column.type != Kind.FORMULA, "带入和计算列自动生成：「" + column.label + "」");
+                    requireAssignable(app, rows, entry.getValue(), column, "明细列「" + column.label + "」");
+                }
+                for (var column : detail.columns) {
+                    require(!column.required || column.lookup != null || lines.set.containsKey(column.id),
+                            "必填明细列「" + column.label + "」未赋值");
+                }
+            }
+            for (var f : target.fields) {
+                if (!f.required || assigned.contains(f.id) || filled.contains(f.id) || f.initial != null
+                        || f.numbering != null || f.formula != null || f.dateSpan != null || f.decision != null
+                        || f.snapshot != null) continue;
+                require(false, "目标必填字段「" + f.label + "」未赋值");
+            }
+        }
+
+        private Field writable(Definition app, String key, boolean creating) {
+            var f = field(key);
+            require(f.type != Kind.DETAIL && f.type != Kind.FILE && f.formula == null && f.dateSpan == null
+                            && f.decision == null && f.snapshot == null && f.numbering == null,
+                    "计算、自动编号、附件、明细和快照字段不能赋值：「" + f.label + "」");
+            require(creating || balance == null || !balance.keys().contains(key), "不能改写余额键：「" + f.label + "」");
+            require(app.modules.stream().noneMatch(m -> m.ledger != null
+                            && id.equals(m.field(m.ledger.resource).target)
+                            && (key.equals(m.ledger.opening)
+                            || m.ledger.reservation != null && key.equals(m.ledger.reservation.year()))),
+                    "分账台账的期初量和年度不能由效果改写：「" + f.label + "」");
+            return f;
+        }
+
+        private static void requireAssignable(Definition app, Expr.Env env, String source, Field field, String at) {
+            require(source != null && !source.isBlank(), at + "：请填写赋值内容");
+            var expression = Expr.parse(source);
+            var type = expression.check(env);
+            boolean ok = switch (field.type) {
+                case NUMBER, FORMULA, DURATION -> type.kind() == Expr.Kind.NUMBER;
+                case DATE -> type.kind() == Expr.Kind.DATE;
+                case DATETIME -> type.kind() == Expr.Kind.DATETIME;
+                case REFERENCE -> type.kind() == Expr.Kind.REF && field.target.equals(type.target());
+                case TEXT, MEMO -> type.kind() == Expr.Kind.TEXT;
+                case CHOICE, STATE -> type.kind() == Expr.Kind.TEXT
+                        && (expression.literal() == null || field.options.contains(expression.literal()));
+                default -> false;
+            };
+            require(ok || type.kind() == Expr.Kind.NULL && !field.required,
+                    at + "：结果类型（" + type.label() + "）与字段不匹配");
         }
 
         private void validateBalance() {
@@ -903,10 +1077,10 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             unique(states, Function.identity(), 1, 30, name + "状态");
             unique(actions, Action::name, 0, 60, name + "动作");
             for (Field field : fields) {
-                checkId(field.id, "字段「" + field.label + "」的");
+                checkFieldId(field, "字段「" + field.label + "」的");
                 require(field.type != null, "请选择字段类型");
                 require(validRole(field.visibleRole), "字段岗位格式不正确");
-                field.validateDetail(app);
+                field.validateDetail(app, this);
                 require(field.lookup == null, field.label + "：只有明细列能从关联记录带入");
                 if (field.numbering != null) {
                     require(field.type == Kind.TEXT && field.snapshot == null
@@ -972,6 +1146,19 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
                 } else {
                     require(field.target == null, field.label + "不能配置关联模块");
                 }
+                if (field.filter != null) {
+                    require(field.type == Kind.REFERENCE, field.label + "：只有关联字段能设置可选条件");
+                    Expr.parse(field.filter).condition(new Expr.Env(app, Expr.Shape.of(app.module(field.target)),
+                            Map.of("doc", Expr.Shape.of(this))));
+                }
+                if (field.initial != null) {
+                    require(field.formula == null && field.dateSpan == null && field.decision == null
+                                    && field.snapshot == null && field.numbering == null && field.type != Kind.STATE
+                                    && field.type != Kind.FILE && field.type != Kind.DETAIL,
+                            field.label + "：只读、计算、状态、附件和明细字段不能设置默认值");
+                    requireAssignable(app, Expr.Env.of(app, this), field.initial, field,
+                            field.label + "的默认值");
+                }
             }
             if (ledger != null) validateLedger(app);
             if (reminder != null) {
@@ -1003,11 +1190,17 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
             }
             for (Action a : actions) {
                 require(a.from != null && a.to != null && states.contains(a.from) && states.contains(a.to)
-                                && (!a.from.equals(a.to) || !a.transitions.isEmpty()),
-                        a.name + "：请选择有效状态，至少改变一个状态维度");
+                                && (!a.from.equals(a.to) || !a.transitions.isEmpty() || !a.effects.isEmpty()),
+                        a.name + "：请选择有效状态，至少改变一个状态维度或配置一项效果");
                 require(validRole(a.role), a.name + "：请检查岗位");
-                validateRule(a.when);
+                if (a.when != null) condition(app, a.when, a.name + "的执行条件");
                 validateEffect(app, a);
+            }
+            require(checks.size() <= 10, name + "：最多配置 10 条校验");
+            for (var check : checks) {
+                require(check != null && check.expr != null && !check.expr.isBlank() && check.message != null
+                        && !check.message.isBlank() && check.message.length() <= 100, name + "：请填写校验条件和 100 字以内的提示");
+                condition(app, check.expr, name + "的校验");
             }
             var dimensions = fields.stream().filter(f -> f.type == Kind.STATE).toList();
             Set<String> reachable = new HashSet<>(List.of(states.getFirst()));
@@ -1031,13 +1224,11 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
         }
     }
 
-    /** 该字段是否由某个出入库动作维护，维护中的字段不能在编辑记录时手工改写。 */
-    boolean stockTarget(String module, String field) {
-        return modules.stream().anyMatch(source -> source.actions.stream().anyMatch(a ->
-                a.stock != null && a.stock.direction != Direction.REVERSE && field.equals(a.stock.target)
-                        && module.equals(source.field(a.stock.detail).column(a.stock.item).target)
-                || a.post.stream().anyMatch(p -> !Boolean.TRUE.equals(p.reverse())
-                        && module.equals(p.ledger) && field.equals(p.field))));
+    /** 该字段是否由某个动作效果按数量增减维护，维护中的字段不能在编辑记录时手工改写。 */
+    boolean maintained(String module, String field) {
+        return modules.stream().flatMap(m -> m.actions.stream()).flatMap(a -> a.effects.stream())
+                .anyMatch(e -> module.equals(e.module) && e.set.stream()
+                        .anyMatch(s -> s.op != Op.SET && field.equals(s.field)));
     }
 
     Module module(String id) {
@@ -1118,6 +1309,19 @@ public record Definition(int bdl, String name, List<Module> modules, String sour
     private static void checkId(String id, String at) {
         require(id != null && id.matches("[a-z][a-z0-9_]{0,19}"),
                 at + "标识「" + id + "」须以小写字母开头，仅含小写字母、数字或下划线，最多 20 位");
+    }
+
+    /** 字段标识要能写进表达式：不能是关键字；可用点号取值的字段不能与 doc/line/target 前缀重名。 */
+    private static void checkFieldId(Field field, String at) {
+        checkId(field.id, at);
+        require(!Set.of("and", "or", "not", "in", "true", "false", "null").contains(field.id)
+                        && (field.type != Kind.REFERENCE && field.type != Kind.DETAIL
+                        || !Set.of("doc", "line", "target").contains(field.id)),
+                at + "标识「" + field.id + "」是表达式保留字，请更换");
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value;
     }
 
     static void require(boolean valid, String message) {

@@ -6,10 +6,13 @@ import com.newform.studio.platform.Platform.User;
 import org.jooq.DSLContext;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.newform.studio.platform.Definition.require;
 
@@ -220,24 +223,30 @@ final class ReleaseReview {
         return "查看：" + role(m.readRole()) + "，填报：" + role(m.writeRole()) + "，范围：" + scope;
     }
 
-    private static String condition(Module m, Definition.Rule rule) {
-        return rule == null ? "" : "，" + m.field(rule.field()).label() + switch (rule.op()) {
-            case EQ -> "等于";
-            case NE -> "不等于";
-            case GT -> "大于";
-            case GE -> "不小于";
-            case LT -> "小于";
-            case LE -> "不大于";
-        } + rule.value();
+    /** 表达式中的字段标识换成中文名称，便于复核人阅读。 */
+    private static String readable(Definition app, Module m, String expression) {
+        var labels = new LinkedHashMap<String, String>(Map.of("line", "行", "doc", "本单", "target", "目标"));
+        for (var module : app.modules()) {
+            if (module != m) module.fields().forEach(f -> labels.putIfAbsent(f.id(), f.label()));
+        }
+        for (var f : m.fields()) f.columns().forEach(c -> labels.put(c.id(), c.label()));
+        for (var f : m.fields()) labels.put(f.id(), f.label());
+        var token = Pattern.compile("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|[\\p{L}_][\\p{L}\\p{N}_]*");
+        return token.matcher(expression).replaceAll(match ->
+                Matcher.quoteReplacement(labels.getOrDefault(match.group(), match.group())));
+    }
+
+    private static String condition(Definition app, Module m, String when) {
+        return when == null ? "" : "，当 " + readable(app, m, when);
     }
 
     private static String describe(Definition app, Module m, Action action) {
-        String description = role(action.role()) + "：" + action.from() + " → " + action.to() + condition(m, action.when())
-                + (action.aiExposed() ? "，开放办理助手" : "");
+        String description = role(action.role()) + "：" + action.from() + " → " + action.to()
+                + condition(app, m, action.when()) + (action.aiExposed() ? "，开放办理助手" : "");
         var approval = action.approval();
         if (approval != null) {
             for (var step : approval.steps()) {
-                description += " → " + role(step.role()) + (step.all() ? "会签" : "或签") + condition(m, step.when());
+                description += " → " + role(step.role()) + (step.all() ? "会签" : "或签") + condition(app, m, step.when());
             }
             description += " → " + approval.approved() + (approval.partial() ? "，允许部分核准" : "");
         }
@@ -248,39 +257,35 @@ final class ReleaseReview {
         for (var t : action.transitions()) {
             description += "，" + m.field(t.field()).label() + "：" + t.from() + " → " + t.to();
         }
-        var stock = action.stock();
-        if (stock != null) {
-            if (stock.direction() == Definition.Direction.REVERSE) description += "，撤销库存过账";
-            else {
-                var detail = m.field(stock.detail());
-                var target = app.module(detail.column(stock.item()).target());
-                description += "，库存" + (stock.direction() == Definition.Direction.IN ? "增加 " : "扣减 ")
-                        + target.name() + "·" + target.field(stock.target()).label()
-                        + "（按" + detail.label() + "·" + detail.column(stock.quantity()).label() + "）";
-            }
-        }
-        for (var post : action.post()) {
-            if (post.reverse()) {
-                description += "，撤销过账";
-                continue;
-            }
-            var ledger = app.module(post.ledger());
-            var detail = m.field(post.lines());
-            description += "，过账 " + ledger.name() + "·" + ledger.field(post.field()).label() + "（按" + detail.label()
-                    + "·" + detail.column(post.quantity()).label()
-                    + (post.from().isEmpty() ? "" : "；扣减 " + keys(m, detail, ledger, post.from()))
-                    + (post.to().isEmpty() ? "" : "；增加 " + keys(m, detail, ledger, post.to())) + "）";
-        }
+        for (var effect : action.effects()) description += "；" + describe(app, m, effect);
         return description;
     }
 
-    private static String keys(Module m, Definition.Field detail, Module ledger, Map<String, String> side) {
-        return String.join("、", ledger.balance().keys().stream().map(key -> {
-            var binding = side.get(key);
-            return ledger.field(key).label() + "=" + (binding.contains(".")
-                    ? detail.label() + "·" + detail.column(binding.substring(binding.indexOf('.') + 1)).label()
-                    : m.field(binding).label());
-        }).toList());
+    private static String describe(Definition app, Module m, Definition.Effect effect) {
+        var each = effect.each() == null ? "" : "按「" + m.field(effect.each()).label() + "」逐行";
+        String text = switch (effect.type()) {
+            case REVERSE -> "撤销本单过账";
+            case NOTIFY -> "通知 " + role(effect.role());
+            case CUSTOM -> "执行扩展「" + effect.plugin() + "」";
+            case CREATE -> each + "生成「" + app.module(effect.module()).name() + "」单据";
+            case UPDATE -> {
+                var target = effect.module() == null ? m : app.module(effect.module());
+                var sets = effect.set().stream().map(a -> (a.field().equals("$state") ? "状态"
+                        : target.field(a.field()).label()) + switch (a.op()) {
+                    case SET -> " = ";
+                    case ADD -> " += ";
+                    case SUBTRACT -> " -= ";
+                } + readable(app, m, a.value())).toList();
+                var locator = !effect.keys().isEmpty()
+                        ? "（按 " + String.join("、", target.balance().keys().stream()
+                                .map(k -> target.field(k).label() + "=" + readable(app, m, effect.keys().get(k))).toList())
+                                + (effect.create() ? "，不存在时新建" : "") + "）"
+                        : effect.record() != null ? "（" + readable(app, m, effect.record()) + "）" : "";
+                yield each + "更新「" + target.name() + "」" + locator + "：" + String.join("，", sets)
+                        + (effect.allowNegative() ? "（允许负数）" : "");
+            }
+        };
+        return text + condition(app, m, effect.when());
     }
 
     private static String balanceKeys(Module m) {
@@ -349,6 +354,9 @@ final class ReleaseReview {
                     if (!Objects.equals(before.target(), f.target())) changes.add(item + "关联模块有变化");
                     if (!Objects.equals(before.decision(), f.decision())) changes.add(item + "判断表规则有变化");
                     if (!before.options().equals(f.options())) changes.add(item + "选项或维度状态有变化");
+                    if (!Objects.equals(before.filter(), f.filter())) changes.add(item + (f.filter() == null
+                            ? "取消可选条件" : "可选条件：" + readable(next, m, f.filter())));
+                    if (!Objects.equals(before.initial(), f.initial())) changes.add(item + "默认值有变化");
                 }
                 String from = before == null ? "" : before.visibleRole();
                 if (!from.equals(f.visibleRole())) changes.add(item + "可见岗位 " + (from.isEmpty() ? "继承" : role(from))
@@ -371,6 +379,10 @@ final class ReleaseReview {
                 if (a.equals(before)) continue;
                 changes.add(prefix + a.name() + "：" + (before == null ? "新增 " : describe(previous, old, before) + " 改为 ")
                         + describe(next, m, a));
+            }
+            if (!Objects.equals(old == null ? List.of() : old.checks(), m.checks())) {
+                changes.add(prefix + "校验规则：" + (m.checks().isEmpty() ? "无" : String.join("；", m.checks().stream()
+                        .map(c -> readable(next, m, c.expr()) + "（" + c.message() + "）").toList())));
             }
             if (!Objects.equals(old == null ? null : old.reminder(), m.reminder())) changes.add(prefix + "待办口径变化，存量待办将按新规则显示");
             if (!Objects.equals(old == null ? null : old.claim(), m.claim())) changes.add(prefix + "领取或回收规则变化，请核对岗位与期限");

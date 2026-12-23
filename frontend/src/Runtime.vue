@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { Back, Plus, Refresh, Clock, EditPen } from '@element-plus/icons-vue'
 import RecordTools from './RecordTools.vue'
 import Reports from './Reports.vue'
@@ -7,6 +7,7 @@ import Assistant from './Assistant.vue'
 import ListPreferences from './ListPreferences.vue'
 import ScanDesk from './ScanDesk.vue'
 import type { Handoff, Metric, ReportGroup } from './platform'
+import { filterEnv, references } from './expression'
 import { api, can, condition, creditAccount, decimal, defaultColumns, explain, formats, lineValues, scaled, type Application, type Details, type Field, type HistoryItem, type Module, type Row, type Todo, type User } from './platform'
 
 interface RowPage { rows: Row[]; total: number; page: number; size: number }
@@ -111,11 +112,9 @@ const fileFields = computed(() => mod.value.fields.filter(f => f.file))
 const lines = computed(() => mod.value.fields.filter(f => f.type === 'DETAIL'))
 const lineReferences = computed(() => lines.value.flatMap(detail => detail.columns
   .filter(c => c.type === 'REFERENCE').map(column => ({ detail: detail.id, column }))))
-const stockFields = computed(() => new Set(modules.flatMap(source => source.actions.flatMap(action => {
-  const stock = action.stock
-  const item = source.fields.find(f => f.id === stock?.detail)?.columns.find(c => c.id === stock?.item)
-  return item?.target === mod.value.id && stock?.target ? [stock.target] : []
-}))))
+// 由动作效果按增减维护的字段，修改记录时只读。
+const maintained = computed(() => new Set(modules.flatMap(m => m.actions.flatMap(a => a.effects ?? []))
+  .filter(e => e.module === mod.value.id).flatMap(e => e.set).filter(s => s.op !== 'SET').map(s => s.field)))
 function referenced(target: string, record?: Record<string, string>, rows?: Details) {
   return [...mod.value.fields.filter(f => f.target === target).map(f => record?.[f.id]),
     ...lineReferences.value.filter(r => r.column.target === target)
@@ -132,7 +131,7 @@ function lineText(c: Field, line: Record<string, string>) {
   return linked ? caption(c.target, linked) : '关联记录不可见'
 }
 function pickReference(detail: Field, line: Record<string, string>, column: Field) {
-  const source = choices.value[column.target!]?.rows.find(r => r.id === line[column.id])
+  const source = options(detail, column, line).find(r => r.id === line[column.id])
   for (const c of detail.columns) {
     if (c.lookup?.column !== column.id) continue
     const value = source?.values[c.lookup.field]
@@ -146,6 +145,7 @@ function lineTotal(detail: Field) {
 }
 const regular = computed(() => mod.value.fields.filter(f => !f.snapshot && !['DETAIL','FORMULA','DURATION','FILE','DECISION','STATE'].includes(f.type)))
 const decisions = computed(() => mod.value.fields.filter(f => f.decision))
+const needs = (f: Field) => f.required && !(f.initial && !editing.value)
 const canWrite = computed(() => can(props.user, mod.value.writeRole))
 const canCreate = computed(() => canWrite.value && !props.app.blockedCreates?.includes(mod.value.id))
 const voucher = computed(() => modules.find(m => m.allocation && m.fields.some(f => f.target === mod.value.id
@@ -269,9 +269,100 @@ async function changeChoices(id: string, number: number, term: string) {
   catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
 }
+
+// 带可选条件的关联字段按当前单据内容向服务端取候选，请求内容即缓存键。
+const editorOpen = ref(false)
+const filtered = ref<Record<string, RowPage>>({})
+const terms = ref<Record<string, { search: string; applied: string; page: number }>>({})
+const loading = new Set<string>()
+const pickerId = (field: Field, column?: Field) => column ? `${field.id}.${column.id}` : field.id
+const unfilteredTargets = computed(() => new Set([...mod.value.fields, ...lineReferences.value.map(r => r.column)]
+  .filter(f => f.type === 'REFERENCE' && !f.filter).map(f => f.target)))
+const dependencies = computed(() => {
+  const result: Record<string, Set<string>> = {}
+  const add = (field: Field, column?: Field) => {
+    const reference = column ?? field
+    const target = modules.find(m => m.id === reference.target)
+    if (!reference.filter || !target) return
+    const env = filterEnv(props.app.definition, mod.value, target, column ? field : undefined)
+    result[pickerId(field, column)] = new Set([...references(reference.filter, env)].map(f => f.id))
+  }
+  for (const f of mod.value.fields) if (f.type === 'REFERENCE') add(f)
+  for (const r of lineReferences.value) add(mod.value.fields.find(f => f.id === r.detail)!, r.column)
+  return result
+})
+function choiceKey(field: Field, column?: Field, line?: Record<string, string>) {
+  const id = pickerId(field, column)
+  const used = dependencies.value[id]
+  const own = (column ?? field).id
+  const pick = (source: Record<string, string>, fields: Field[]) => Object.fromEntries(fields
+    .filter(f => f.id !== own && used?.has(f.id) && source[f.id]).map(f => [f.id, source[f.id]]))
+  const term = terms.value[id]
+  return JSON.stringify({
+    release: props.app.active, field: field.id, column: column?.id ?? null,
+    values: pick(values.value, mod.value.fields),
+    line: column && line ? pick(lineValues(field, line), field.columns) : null,
+    search: term?.applied ?? '', page: term?.page ?? 1, size: 50,
+  })
+}
+function options(field: Field, column?: Field, line?: Record<string, string>) {
+  const reference = column ?? field
+  const target = reference.target!
+  if (!reference.filter) return choices.value[target]?.rows ?? []
+  const rows = filtered.value[choiceKey(field, column, line)]?.rows ?? []
+  const current = column ? line?.[column.id] : values.value[field.id]
+  if (!current || rows.some(r => r.id === current)) return rows
+  const known = [...(choices.value[target]?.rows ?? []), ...(related.value[target] ?? []),
+    ...Object.values(filtered.value).flatMap(p => p.rows)].find(r => r.id === current)
+  return known ? [known, ...rows] : rows
+}
+const filteredPickers = computed(() => {
+  const headers = mod.value.fields.filter(f => f.type === 'REFERENCE' && f.filter)
+    .map(f => ({ id: f.id, label: f.label, keys: [choiceKey(f)] }))
+  const columns = lineReferences.value.filter(r => r.column.filter).map(r => {
+    const detail = mod.value.fields.find(f => f.id === r.detail)!
+    return { id: pickerId(detail, r.column), label: `${detail.label} · ${r.column.label}`,
+      keys: (details.value[r.detail] ?? []).map(line => choiceKey(detail, r.column, line)) }
+  })
+  return [...headers, ...columns].map(p => ({
+    ...p, total: Math.max(0, ...p.keys.map(key => filtered.value[key]?.total ?? 0)),
+  }))
+})
+const wanted = computed(() => editorOpen.value
+  ? [...new Set(filteredPickers.value.flatMap(p => p.keys))].join('\n') : '')
+let timer: ReturnType<typeof setTimeout> | undefined
+watch(wanted, () => {
+  clearTimeout(timer)
+  timer = setTimeout(loadFiltered, 250)
+})
+onUnmounted(() => clearTimeout(timer))
+async function loadFiltered() {
+  const cache = filtered.value
+  for (const key of wanted.value.split('\n')) {
+    if (!key || cache[key] || loading.has(key)) continue
+    loading.add(key)
+    try {
+      cache[key] = await api<RowPage>(`${path(mod.value.id)}/choices`, JSON.parse(key))
+    } catch (e) { error.value = (e as Error).message }
+    finally { loading.delete(key) }
+  }
+}
+function searchFiltered(id: string, number: number, applied: string) {
+  Object.assign(terms.value[id]!, { page: number, applied })
+}
+function closeEditor() {
+  editorOpen.value = false
+  error.value = ''
+  uploads.value = {}
+}
 async function edit(row?: Row) {
   busy.value = true
   choices.value = {}
+  filtered.value = {}
+  loading.clear()
+  terms.value = Object.fromEntries([...mod.value.fields.filter(f => f.filter).map(f => f.id),
+    ...lineReferences.value.filter(r => r.column.filter).map(r => `${r.detail}.${r.column.id}`)]
+    .map(id => [id, { search: '', applied: '', page: 1 }]))
   values.value = { ...row?.values }
   try {
     for (const id of Object.keys(related.value)) await loadChoices(id, 1, '', referenced(id, row?.values, row?.details))
@@ -290,6 +381,7 @@ async function edit(row?: Row) {
   }
   error.value = ''
   form.value?.showModal()
+  editorOpen.value = true
 }
 function chooseFiles(f: Field, input: HTMLInputElement) {
   lastRequest = undefined
@@ -314,7 +406,7 @@ function act(row: Row, action: string) {
     transfer.value?.showModal()
   } else execute(row, action)
 }
-const operations = { APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', HANDOFF: '审批转交', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池',
+const operations = { DELETE: '删除', APPROVE: '审批通过', REJECT: '审批退回', WITHDRAW: '撤回申请', HANDOFF: '审批转交', REVERSE: '冲销', CLAIM: '领取', RELEASE: '退回共享池',
   OPEN_COUNT: '开始盘点', POST_COUNT: '盘点入账', CANCEL_COUNT: '取消盘点' }
 function count(row: Row) {
   error.value = ''
@@ -342,7 +434,8 @@ let lastRequest: { key: string; id: string } | undefined
 async function execute(row?: Row, action?: string, special?: keyof typeof operations, amount?: string) {
   const label = special ? operations[special] : action
   const unit = row?.stock?.unit ?? mod.value.ledger?.unit
-  if (busy.value || (label && !confirm(`确认执行「${label}」${amount ? ` ${amount} ${unit}` : ''}？`))) return
+  const question = special === 'DELETE' ? '确认删除这条记录？删除后无法恢复。' : `确认执行「${label}」${amount ? ` ${amount} ${unit}` : ''}？`
+  if (busy.value || (label && !confirm(question))) return
   busy.value = true
   error.value = ''
   try {
@@ -408,7 +501,7 @@ async function showHistory(row: Row) {
       <button v-for="m in modules" :key="m.id" :aria-pressed="mod.id===m.id" @click="selectModule(m)">{{ m.name }}</button>
       <button v-if="scanFields.length" :aria-pressed="scanning" @click="toggleScan">{{ scanning ? '退出扫码' : '扫码工作台' }}</button>
       <Reports v-if="!scanning" :app="app" :prefix="prefix" @drill="openSource" />
-      <Assistant v-if="!scanning" :key="mod.id" :module="mod" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
+      <Assistant v-if="!scanning" :key="mod.id" :module="mod" :definition="app.definition" :display="display" :path="path(mod.id)" :release="app.active" :user="user"
         :visits="app.definition.visitBinding?.visit===mod.id" :lookup="lookup"
         @completed="refresh" @search="drill=undefined; focused=undefined; assigned=false; status=''; search=$event; page=1; refresh()" />
     </div>
@@ -474,6 +567,7 @@ async function showHistory(row: Row) {
           </td>
           <td><div class="tabs">
             <button v-if="canWrite && !row.pending && (!row.holder || row.holder.mine || user.admin) && row.state===mod.states[0]" class="link" @click="edit(row)"><EditPen />修改</button>
+            <button v-if="canWrite && !row.pending && (!row.holder || row.holder.mine || user.admin) && row.state===mod.states[0]" class="link" @click="execute(row,undefined,'DELETE')">删除</button>
             <button v-if="mod.claim && !row.holder && can(user,mod.claim.role)" @click="execute(row,undefined,'CLAIM')">领取</button>
             <button v-if="row.holder && (row.holder.mine || user.admin)" @click="execute(row,undefined,'RELEASE')">退回共享池</button>
             <button v-for="action in row.actions" :key="action" @click="act(row,action)">{{ action }}</button>
@@ -511,15 +605,15 @@ async function showHistory(row: Row) {
         </p>
         <p>都不匹配时，结果为「{{ f.decision?.fallback }}」。</p>
       </div>
-      <p v-for="a in mod.actions" :key="a.name">{{ explain(mod,a) }}</p>
+      <p v-for="a in mod.actions" :key="a.name">{{ explain(mod,a,app.definition) }}</p>
     </details>
   </fieldset>
-  <dialog ref="form" :class="{wide:lines.length}" @cancel="busy && $event.preventDefault()" @close="error=''; uploads={}">
+  <dialog ref="form" :class="{wide:lines.length}" @cancel="busy && $event.preventDefault()" @close="closeEditor">
     <form @submit.prevent="execute(editing)">
       <h2>{{ editing ? '修改' : '新建' }}{{ mod.name }}</h2>
       <fieldset :disabled="busy" class="grid">
         <template v-for="(options,id) in choices" :key="id">
-          <div v-if="options.total>options.size || options.applied" class="full row-line">
+          <div v-if="unfilteredTargets.has(id) && (options.total>options.size || options.applied)" class="full row-line">
             <label>查找关联的{{ modules.find(m=>m.id===id)?.name }}<input v-model="options.search"
               @keydown.enter.prevent="changeChoices(id,1,options.search)"></label>
             <button type="button" @click="changeChoices(id,1,options.search)">查找候选</button>
@@ -528,20 +622,30 @@ async function showHistory(row: Row) {
             <button type="button" :disabled="options.page*options.size>=options.total" @click="changeChoices(id,options.page+1,options.applied)">下页</button>
           </div>
         </template>
+        <template v-for="p in filteredPickers" :key="p.id">
+          <div v-if="terms[p.id] && (p.total>50 || terms[p.id].applied)" class="full row-line">
+            <label>查找{{ p.label }}的可选记录<input v-model="terms[p.id].search"
+              @keydown.enter.prevent="searchFiltered(p.id,1,terms[p.id].search)"></label>
+            <button type="button" @click="searchFiltered(p.id,1,terms[p.id].search)">查找候选</button>
+            <button type="button" :disabled="terms[p.id].page===1" @click="searchFiltered(p.id,terms[p.id].page-1,terms[p.id].applied)">上页</button>
+            <span>第 {{ terms[p.id].page }} 页 · 匹配 {{ p.total }} 条</span>
+            <button type="button" :disabled="terms[p.id].page*50>=p.total" @click="searchFiltered(p.id,terms[p.id].page+1,terms[p.id].applied)">下页</button>
+          </div>
+        </template>
         <label v-for="f in regular" :key="f.id" :class="{full:f.type==='MEMO'}">
-          {{ f.label }}{{ f.required ? ' *' : '' }}
-          <textarea v-if="f.type==='MEMO'" v-model="values[f.id]" :required="f.required" maxlength="4000"></textarea>
-          <select v-else-if="f.type==='CHOICE'" v-model="values[f.id]" :required="f.required">
+          {{ f.label }}{{ needs(f) ? ' *' : '' }}<small v-if="!editing && f.initial">（留空使用默认值）</small>
+          <textarea v-if="f.type==='MEMO'" v-model="values[f.id]" :required="needs(f)" maxlength="4000"></textarea>
+          <select v-else-if="f.type==='CHOICE'" v-model="values[f.id]" :required="needs(f)">
             <option value="">请选择</option><option v-for="o in f.options" :key="o">{{ o }}</option>
           </select>
-          <select v-else-if="f.type==='REFERENCE' && f.target" v-model="values[f.id]" :required="f.required">
+          <select v-else-if="f.type==='REFERENCE' && f.target" v-model="values[f.id]" :required="needs(f)">
             <option value="">请选择</option>
-            <option v-for="r in choices[f.target]?.rows" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
+            <option v-for="r in options(f)" :key="r.id" :value="r.id">{{ caption(f.target,r) }} · {{ r.id.slice(0,6) }}{{ r.allocation?.remaining != null ? ` · 剩余 ${r.allocation.remaining} ${r.allocation.unit}` : '' }}</option>
           </select>
           <input v-else-if="f.numbering" :value="editing?.values[f.id] ?? ''" placeholder="保存时自动编号" readonly>
           <input v-else v-model="values[f.id]" :type="f.type==='DATE'?'date':f.type==='DATETIME'?'datetime-local':'text'" :inputmode="f.type==='NUMBER'?'decimal':'text'"
-            :required="f.required" maxlength="300" :readonly="!!editing && stockFields.has(f.id)"
-            :title="editing && stockFields.has(f.id) ? '由出入库过账维护' : undefined">
+            :required="needs(f)" maxlength="300" :readonly="!!editing && maintained.has(f.id)"
+            :title="editing && maintained.has(f.id) ? '由业务动作自动维护' : undefined">
         </label>
         <section v-for="f in fileFields" :key="f.id" class="full">
           <label>{{ f.label }}{{ f.required ? ' *' : '' }}
@@ -566,7 +670,7 @@ async function showHistory(row: Row) {
                   <select v-if="c.type==='REFERENCE' && c.target" v-model="line[c.id]" :required="c.required"
                     :aria-label="`第 ${n+1} 行${c.label}`" @change="pickReference(f,line,c)">
                     <option :value="undefined">请选择</option>
-                    <option v-for="r in choices[c.target]?.rows" :key="r.id" :value="r.id">{{ caption(c.target,r) }} · {{ r.id.slice(0,6) }}</option>
+                    <option v-for="r in options(f,c,line)" :key="r.id" :value="r.id">{{ caption(c.target,r) }} · {{ r.id.slice(0,6) }}</option>
                   </select>
                   <output v-else-if="c.type==='FORMULA'" :aria-label="`第 ${n+1} 行${c.label}`">{{ lineValues(f,line)[c.id] ?? '—' }}</output>
                   <input v-else-if="c.lookup && !c.lookup.editable" :value="line[c.id] ?? ''" readonly :aria-label="`第 ${n+1} 行${c.label}`" title="随关联记录带出">

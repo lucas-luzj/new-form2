@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { api, explain, type Action, type Field, type Module, type Row, type User } from './platform'
+import { api, explain, type Action, type Definition, type Field, type Module, type Row, type User } from './platform'
 
 type Recognition = {
   lang: string; processLocally: boolean
@@ -15,7 +15,7 @@ type SpeechAPI = {
 }
 const local = window as Window & { SpeechRecognition?: SpeechAPI; webkitSpeechRecognition?: SpeechAPI }
 const speech = local.SpeechRecognition ?? local.webkitSpeechRecognition
-const props = defineProps<{ module: Module; path: string; release: number; user: User; visits: boolean
+const props = defineProps<{ module: Module; definition: Definition; path: string; release: number; user: User; visits: boolean
   lookup: (text: string) => Promise<Row[]>; display: (f: Field, row: Row) => string }>()
 const emit = defineEmits<{ completed: []; search: [value: string] }>()
 const actions = computed(() => props.module.actions.filter(a=>a.aiExposed))
@@ -197,7 +197,7 @@ async function confirmProposal() {
     </template>
     <section class="rule" v-if="proposal">
       <b>{{ user.login }} · {{ user.department }} · {{ user.role }} · 共 {{ proposal.records.length }} 条</b>
-      <p>{{ explain(module,proposal.action) }}</p>
+      <p>{{ explain(module,proposal.action,definition) }}</p>
       <p v-if="proposal.action.approval">将向命中的审批人发出任务通知。</p>
       <details v-for="record in proposal.records" :key="record.id">
         <summary>{{ fields.map(f=>display(f,record)).filter(Boolean).join(' · ') }} · 修订 {{ record.revision }}</summary>

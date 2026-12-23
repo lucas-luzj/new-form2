@@ -1,3 +1,5 @@
+import { effectEnv, readable, recordEnv, toLabels, type Env } from './expression'
+
 export type Kind = 'TEXT' | 'MEMO' | 'NUMBER' | 'DATE' | 'DATETIME' | 'CHOICE' | 'REFERENCE' | 'DETAIL' | 'FORMULA' | 'DURATION' | 'FILE' | 'DECISION' | 'STATE'
 export const formats = { PDF: '.pdf', PNG: '.png', JPEG: '.jpg,.jpeg', TXT: '.txt' }
 export const kinds: Record<Kind, string> = {
@@ -16,10 +18,28 @@ export interface Field {
   snapshot?: { action: string; source: string } | null
   lookup?: { column: string; field: string; editable?: boolean } | null
   numbering?: { prefix: string } | null
+  filter?: string | null
+  initial?: string | null
 }
-export const directions = { IN: '入库（增加）', OUT: '出库（扣减，不允许为负）', REVERSE: '撤销本单过账' }
-export interface StockEffect {
-  detail: string | null; item: string | null; quantity: string | null; target: string | null; direction: keyof typeof directions
+export const effectTypes = {
+  UPDATE: '更新记录', CREATE: '生成单据', REVERSE: '撤销本单已执行的效果', NOTIFY: '通知岗位', CUSTOM: '扩展效果',
+}
+export const assignOps = { SET: '设为', ADD: '增加', SUBTRACT: '减少' }
+export interface Assignment { field: string; op: keyof typeof assignOps; value: string }
+export interface EffectLines { detail: string; each: string; set: Record<string, string> }
+export interface Effect {
+  type: keyof typeof effectTypes; module: string | null; each: string | null; record: string | null
+  keys: Record<string, string>; create: boolean; when: string | null; set: Assignment[]; allowNegative: boolean
+  lines: EffectLines[]; role: string | null; message: string | null; plugin: string | null; params: Record<string, string>
+}
+export function effect(type: Effect['type']): Effect {
+  return { type, module: null, each: null, record: null, keys: {}, create: false, when: null, set: [],
+    allowNegative: false, lines: [], role: null, message: null, plugin: null, params: {} }
+}
+export interface Check { expr: string; message: string }
+export interface Extensions {
+  functions: { name: string; parameters: string[]; result: string }[]
+  effects: { name: string; label: string; parameters: string[]; reversible: boolean }[]
 }
 /** 按 6 位小数定点解析，非法输入返回 null。 */
 export function scaled(value: string) {
@@ -74,24 +94,19 @@ export function creditAccount(modules: Module[], voucher: Module) {
   return modules.find(m => m.id === account)
 }
 export interface Move { from: string; to: string; partial: boolean }
-export interface Step { role: string; all: boolean; when: Rule | null; timeoutHours?: number | null }
+export interface Step { role: string; all: boolean; when: string | null; timeoutHours?: number | null }
 export interface WorkCalendar {
   firstYear: number; lastYear: number; weekdays: number[]; holidays: string[]; extraDays: string[]; offset: number
 }
 export interface Balance { keys: string[] }
-export interface Post {
-  ledger: string; field: string; lines: string; quantity: string
-  from: Record<string, string>; to: Record<string, string>; reverse?: boolean
-}
 export interface Action {
   name: string; from: string; to: string; role: string
-  when: Rule | null
+  when: string | null
   move?: Move | null
   transitions?: { field: string; from: string; to: string }[]
   aiExposed?: boolean
   approval?: { approved: string; steps: Step[]; partial?: boolean } | null
-  stock?: StockEffect | null
-  post?: Post[] | null
+  effects?: Effect[]
 }
 export interface Columns { order: string[]; hidden: string[] }
 export interface Layout extends Columns { view: 'DESKTOP' | 'CARD'; role: string }
@@ -108,6 +123,7 @@ export interface Module {
   readRole: string; writeRole: string; scope: 'OWN' | 'DEPARTMENT' | 'ALL'
   ledger?: Ledger | null
   balance?: Balance | null
+  checks?: Check[]
   allocation?: Allocation | null
   layouts?: Layout[]
   pattern?: BusinessPattern | null
@@ -205,8 +221,9 @@ export function condition(module: Module, check: Rule) {
   const field = module.fields.find(f => f.id === check.field)
   return `${field?.label || '未选择字段'}${field?.total ? '合计' : ''}${operators[check.op]}「${check.value}」`
 }
-export function explain(module: Module, action: Action) {
-  const when = action.when ? `，且${condition(module, action.when)}` : ''
+export function explain(module: Module, action: Action, definition?: Definition) {
+  const env = recordEnv(definition ?? { bdl: 1, name: '', modules: [module] }, module)
+  const when = action.when ? `，且 ${toLabels(action.when, env)}` : ''
   const start = `当状态为「${action.from}」${when}时，${action.role === '*' ? '所有有权查看者' : action.role || '管理员'}可执行「${action.name}」`
   if (module.allocation) {
     const rule = module.allocation
@@ -218,36 +235,43 @@ export function explain(module: Module, action: Action) {
     return `${start}，从「${m.from}」${m.partial ? '按输入量' : '全额'}转至「${m.to}」，${m.partial ? '来源清零后' : ''}转为「${action.to}」。`
   }
   if (action.approval) {
-    const route = action.approval.steps.map(s => `${s.when ? `若${condition(module, s.when)}则` : ''}${s.role || '未填写岗位'}${s.all ? '会签' : '或签'}`).join(' → ')
+    const route = action.approval.steps.map(s => `${s.when ? `若 ${toLabels(s.when, env)} 则` : ''}${s.role || '未填写岗位'}${s.all ? '会签' : '或签'}`).join(' → ')
     const ledger = module.ledger
     const reservation = ledger?.reservation
       ? `同时从「${ledger.accounts[0]}」冻结申请量至「${ledger.accounts[1]}」，全部通过后${action.approval.partial ? '释放差额，核准量' : '全额'}转至「${ledger.accounts[2]}」，退回或撤回时释放。` : ''
-    return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。${reservation}`
+    const after = action.effects?.length ? `全部通过后：${effectsText(env, module, action.effects)}。` : ''
+    return `${start}，进入「${action.to}」：${route}。全部通过后转为「${action.approval.approved}」，退回则恢复「${action.from}」。${reservation}${after}`
   }
   const changes = action.transitions?.map(t => `${module.fields.find(f=>f.id===t.field)?.label || '未选择维度'}：${t.from} → ${t.to}`)
   const captures = module.fields.filter(f => f.snapshot?.action===action.name).map(f => f.label)
-  if (action.post?.length) {
-    if (action.post[0].reverse) {
-      return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}，并撤销本单已过账的数量变动。`
-    }
-    const parts = action.post.map(p => {
-      const detail = module.fields.find(f => f.id === p.lines)
-      const qty = detail?.columns.find(c => c.id === p.quantity)?.label || '未选择列'
-      const hasFrom = Object.keys(p.from ?? {}).length > 0
-      const hasTo = Object.keys(p.to ?? {}).length > 0
-      const move = hasFrom && hasTo ? '调拨' : hasFrom ? '扣减' : '增加'
-      return `按「${detail?.label || '未选择明细'}」每行的「${qty}」${move}余额记录`
-    })
-    return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}，${parts.join('；')}。`
-  }
-  const posting = action.stock ? stockText(module, action.stock) : ''
-  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}${posting}。`
+  const effects = action.effects?.length ? '，并' + effectsText(env, module, action.effects) : ''
+  return `${start}，${action.from===action.to ? '主状态不变' : `转为「${action.to}」`}${changes?.length ? '，同时变更 ' + changes.join('、') : ''}${captures.length ? '，首次办理时锁定 ' + captures.join('、') : ''}${effects}。`
 }
-function stockText(module: Module, stock: StockEffect) {
-  if (stock.direction === 'REVERSE') return '，并撤销本单已过账的库存变动'
-  const detail = module.fields.find(f => f.id === stock.detail)
-  const label = (id: string | null) => detail?.columns.find(c => c.id === id)?.label || '未选择列'
-  return `，并按「${detail?.label || '未选择明细'}」每行的「${label(stock.quantity)}」${stock.direction === 'IN' ? '增加' : '扣减'}所选「${label(stock.item)}」的库存`
+function effectsText(env: Env, module: Module, effects: Effect[]) {
+  return effects.map(e => effectText(env, module, e)).join('；')
+}
+function effectText(env: Env, module: Module, e: Effect) {
+  const definition = env.definition
+  const each = module.fields.find(f => f.id === e.each)
+  const target = definition.modules.find(m => m.id === e.module)
+  const scope = target ? effectEnv(definition, module, each, target) : effectEnv(definition, module, each)
+  const show = (text: string | null) => text ? toLabels(text, scope) : '未填写'
+  const when = e.when ? `若 ${show(e.when)} 则` : ''
+  if (e.type === 'REVERSE') return `${when}撤销本单尚未撤销的效果`
+  if (e.type === 'NOTIFY') return `${when}通知「${e.role || '未填写岗位'}」${show(e.message)}`
+  if (e.type === 'CUSTOM') return `${when}执行扩展「${e.plugin || '未选择'}」`
+  const name = target?.name || '未选择模块'
+  const assigned = e.set.map(a => {
+    const label = a.field === '$state' ? '主状态' : target?.fields.find(f => f.id === a.field)?.label || '未选择字段'
+    return `${label}${assignOps[a.op ?? 'SET']} ${show(a.value)}`
+  }).join('、')
+  if (e.type === 'CREATE') return `${when}生成一张「${name}」${assigned ? '（' + assigned + '）' : ''}`
+  const rows = each ? `按「${each.label}」逐行` : ''
+  const keys = Object.entries(e.keys ?? {})
+  const locate = e.record ? `${show(e.record)} 指向的「${name}」记录`
+    : keys.length ? `「${name}」中${keys.map(([k, v]) => `${target?.fields.find(f => f.id === k)?.label || k}为 ${show(v)}`).join('且')}的记录${e.create ? '（没有则新建）' : ''}`
+      : '本单'
+  return `${when}${rows}将${locate}的${assigned}`
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
@@ -259,7 +283,12 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
   })
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('无法连接平台服务')
   const data = await response.json()
-  if (!response.ok) throw new Error(data.message || `操作失败 (${response.status})`)
+  if (!response.ok) {
+    const message = data.message || `操作失败 (${response.status})`
+    const sent = body as { definition?: Definition; modules?: unknown } | undefined
+    const definition = sent?.definition ?? (sent?.modules ? sent as Definition : undefined)
+    throw new Error(definition ? readable(message, definition) : message)
+  }
   return data
 }
 

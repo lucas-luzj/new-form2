@@ -211,7 +211,7 @@ final class SchemaChange {
 
         retained.put(old.id(), new Module(old.id(), old.name(), kept, old.states(), old.actions(), old.readRole(),
                 old.writeRole(), old.scope(), old.ledger(), old.reminder(), old.claim(), old.allocation(),
-                old.layouts(), old.pattern(), old.balance()));
+                old.layouts(), old.pattern(), old.balance(), old.checks()));
         balanceIndex(old, updated);
 
         for (var f : updated.fields()) {
@@ -256,16 +256,17 @@ final class SchemaChange {
                         app, module.id(), f.id());
             }
         });
-        dropStockMoves(module, f);
+        dropEffects(module, f);
     }
 
-    private void dropStockMoves(Module module, Field f) {
-        if (!f.numeric()) return;
-        var moves = field(name("app_id"), UUID.class).eq(app)
+    private void dropEffects(Module module, Field f) {
+        var effects = field(name("app_id"), UUID.class).eq(app)
                 .and(field(name("target_module"), String.class).eq(module.id()))
                 .and(field(name("field_id"), String.class).eq(f.id()));
-        report(module, f.label(), "相关库存过账流水删除", tx.fetchCount(table(name("nf_stock_move")), moves));
-        before.add(() -> tx.deleteFrom(table(name("nf_stock_move"))).where(moves).execute());
+        int count = tx.fetchCount(table(name("nf_effect")), effects);
+        if (count == 0) return;
+        report(module, f.label(), "相关过账流水删除", count);
+        before.add(() -> tx.deleteFrom(table(name("nf_effect"))).where(effects).execute());
     }
 
     private void replaceColumn(Module module, Field from, Field to) {
@@ -274,7 +275,7 @@ final class SchemaChange {
         var column = field(name("f_" + from.id()));
         var values = read(tx.select().from(table).where(column.isNotNull()).fetch(), from, id);
         reportConversion(module, from.label(), from, to, values.values());
-        dropStockMoves(module, from);
+        dropEffects(module, from);
         var saved = new LinkedHashMap<UUID, Object>();
         before.add(() -> {
             read(tx.select().from(table).where(column.isNotNull()).fetch(), from, id)
@@ -456,7 +457,7 @@ final class SchemaChange {
         }
         var retainedDetail = new Field(from.id(), from.label(), from.type(), from.required(), from.options(),
                 from.target(), from.visibleRole(), kept, from.total(), from.formula(), from.file(), from.decision(),
-                from.snapshot(), from.dateSpan(), from.lookup(), from.numbering());
+                from.snapshot(), from.dateSpan(), from.lookup(), from.numbering(), from.filter(), from.initial());
         return new Detail(retainedDetail, recalculate);
     }
 
@@ -611,7 +612,7 @@ final class SchemaChange {
             tx.execute("delete from " + log + " where app_id=? and module_id=?", app, module.id());
         }
         // 保留其他模块单据的过账流水时，只清除与本模块相关的部分。
-        tx.execute("delete from nf_stock_move where app_id=? and (source_module=? or target_module=?)",
+        tx.execute("delete from nf_effect where app_id=? and (source_module=? or target_module=?)",
                 app, module.id(), module.id());
     }
 

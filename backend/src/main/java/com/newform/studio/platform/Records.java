@@ -19,9 +19,11 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 import static com.newform.studio.platform.Definition.require;
@@ -31,7 +33,7 @@ import static org.jooq.impl.DSL.*;
 import static org.springframework.http.HttpStatus.*;
 
 class Records {
-    enum Operation { CREATE, UPDATE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, HANDOFF, CLAIM, RELEASE, OPEN_COUNT, POST_COUNT, CANCEL_COUNT }
+    enum Operation { CREATE, UPDATE, DELETE, ACTION, REVERSE, APPROVE, REJECT, WITHDRAW, HANDOFF, CLAIM, RELEASE, OPEN_COUNT, POST_COUNT, CANCEL_COUNT }
     enum Channel { DESKTOP, CARD, SCAN }
     record Command(UUID requestId, int release, Operation operation, UUID id, int revision,
                    Map<String, String> values, String action, Map<String, List<Map<String, String>>> details,
@@ -244,10 +246,74 @@ class Records {
         var book = LedgerBook.stockBook(app, definition, module);
         Map<UUID, LedgerBook.Stock> stock = book == null ? Map.of() : book.stock(tx, rows, user);
         Attachments.load(tx, app, module, rows);
+        var conditional = module.actions().stream().anyMatch(a -> a.when() != null);
+        var eval = new Evaluation(tx, app, definition, user);
         return rows.stream().map(r -> new Row(r.id, r.revision, r.state, r.values,
                 pending.containsKey(r.id) || holders.containsKey(r.id) && !holders.get(r.id).mine() && !user.admin()
-                        ? List.of() : r.actions, r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id),
+                        ? List.of() : conditional ? permitted(eval, module, r) : r.actions,
+                r.details, balances.get(r.id), pending.get(r.id), holders.get(r.id),
                 allocations.get(r.id), r.files, stock.get(r.id))).toList();
+    }
+
+    /** 执行条件按完整的存储记录判断，不受当前用户可见字段影响。 */
+    private static List<String> permitted(Evaluation eval, Module module, Row row) {
+        var self = eval.load(module.id(), row.id);
+        var context = eval.context(self);
+        return row.actions.stream().filter(name -> module.actions().stream()
+                .anyMatch(a -> a.name().equals(name) && a.from().equals(row.state) && a.permits(context))).toList();
+    }
+
+    /** 是否有其他记录的关联字段或明细关联列指向本记录。 */
+    static boolean referenced(DSLContext tx, UUID app, Definition definition, Module module, UUID id) {
+        for (var source : definition.modules()) {
+            boolean own = source.id().equals(module.id());
+            for (var f : source.fields()) {
+                if (f.type() == Definition.Kind.REFERENCE && module.id().equals(f.target())) {
+                    var match = field(name("f_" + f.id()), UUID.class).eq(id);
+                    if (tx.fetchExists(tableFor(app, source), own ? match.and(ID.ne(id)) : match)) return true;
+                }
+                if (f.type() != DETAIL) continue;
+                for (var column : f.columns()) {
+                    if (column.type() != Definition.Kind.REFERENCE || !module.id().equals(column.target())) continue;
+                    var match = field(name("f_" + column.id()), UUID.class).eq(id);
+                    if (tx.fetchExists(DetailLines.lines(app, source, f),
+                            own ? match.and(field(name("parent_id"), UUID.class).ne(id)) : match)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 物理删除记录及其明细、附件和领取信息；办理历史保留。 */
+    static void remove(DSLContext tx, UUID app, Module module, UUID id) {
+        for (var f : module.fields()) {
+            if (f.type() != DETAIL) continue;
+            tx.deleteFrom(DetailLines.lines(app, module, f)).where(field(name("parent_id"), UUID.class).eq(id)).execute();
+        }
+        tx.execute("delete from nf_attachment where app_id=? and module_id=? and record_id=?", app, module.id(), id);
+        tx.execute("delete from nf_claim where app_id=? and module_id=? and record_id=?", app, module.id(), id);
+        tx.deleteFrom(tableFor(app, module)).where(ID.eq(id)).execute();
+    }
+
+    private Row delete(DSLContext tx, User user, UUID app, Definition definition, Module module, Module projected,
+                       Command cmd, org.jooq.Record existing) {
+        var key = module.id();
+        var id = cmd.id;
+        var current = projected(projected, existing);
+        require(current.state.equals(module.states().getFirst()), "只有初始状态的记录可以删除");
+        require(Approvals.load(tx, app, module, List.of(current), user).isEmpty(), "审批期间不能删除");
+        require(!Effects.affecting(tx, app, key, id), "本单已过账，请先撤销过账后再删除");
+        require(!Effects.received(tx, app, key, id), "本记录已有过账流水，不能删除");
+        require(!Effects.modified(tx, app, key, id), "本记录被其他单据修改过且尚未撤销，不能删除");
+        for (var ledger : List.of("nf_posting", "nf_allocation", "nf_stocktake")) {
+            require(tx.fetch("select 1 from " + ledger + " where app_id=? and module_id=? and record_id=? limit 1",
+                    app, key, id).isEmpty(), "本记录已有台账流水，不能删除");
+        }
+        require(!referenced(tx, app, definition, module, id), "本记录已被其他单据引用，不能删除");
+        var row = hydrate(tx, app, definition, projected, List.of(current), user).getFirst();
+        remove(tx, app, module, id);
+        return new Row(row.id, cmd.revision + 1, row.state, row.values, List.of(), row.details, row.position,
+                null, null, row.allocation, new LinkedHashMap<>(), row.stock);
     }
 
     private static org.jooq.Select<org.jooq.Record3<UUID, String, UUID>> assignedTasks(User user) {
@@ -647,6 +713,66 @@ class Records {
         });
     }
 
+    record Choices(int release, String field, String column, Map<String, String> values, Map<String, String> line,
+                   String search, int page, int size) {}
+
+    /** 关联字段或明细关联列的可选记录：当前用户可见且满足可选条件。 */
+    Page choices(User user, UUID app, String key, Choices query) {
+        require(query != null && query.field != null && query.page >= 1 && query.size >= 1 && query.size <= 100,
+                "分页须从第 1 页开始，每页最多 100 条");
+        return platform.db.transactionResult(c -> {
+            var tx = c.dsl();
+            var definition = active(tx, app, query.release);
+            var module = definition.module(key);
+            require(module.project(user, definition).readable(user) || user.allows(module.writeRole()), "模块不可见");
+            var field = module.field(query.field);
+            require(field.visible(user), "字段无效或未授权");
+            var detail = query.column == null ? null : field;
+            var reference = detail == null ? field : detail.column(query.column);
+            require(reference.type() == Definition.Kind.REFERENCE, "只有关联字段有可选记录");
+            var target = definition.module(reference.target()).project(user, definition);
+            if (!target.readable(user)) return new Page(List.of(), 0, query.page, query.size);
+            var where = filtered(user, app, definition, target,
+                    new Filter(query.search, null, false, null, null, null, null, null));
+            var eval = new Evaluation(tx, app, definition, user);
+            var roots = new LinkedHashMap<String, Expr.Values>();
+            roots.put("doc", eval.values(module, null, module.states().getFirst(), filled(query.values), Map.of()));
+            if (detail != null) roots.put("line", Expr.Values.line(detail, filled(query.line)));
+            var table = tableFor(app, target);
+            int total;
+            List<UUID> slice;
+            long offset = (query.page - 1L) * query.size;
+            if (reference.filter() == null) {
+                total = tx.fetchCount(table, where);
+                slice = offset >= total ? List.of()
+                        : tx.select(ID).from(table).where(where).orderBy(ID).limit(query.size).offset(offset).fetch(ID);
+            } else {
+                var full = definition.module(target.id());
+                List<UUID> ids;
+                try (var candidates = tx.select().from(table).where(where).orderBy(ID).fetchSize(500).fetchStream()) {
+                    ids = candidates.filter(row -> eval.selectable(reference.filter(), eval.stored(full, row), roots))
+                            .map(row -> row.get(ID)).toList();
+                }
+                total = ids.size();
+                slice = offset >= total ? List.of()
+                        : ids.subList((int) offset, (int) Math.min(total, offset + query.size));
+            }
+            var rows = tx.select().from(table).where(ID.in(slice)).orderBy(ID)
+                    .fetch(row -> projected(target, row));
+            return new Page(hydrate(tx, app, definition, target, rows, user), total, query.page, query.size);
+        });
+    }
+
+    private static Map<String, String> filled(Map<String, String> values) {
+        var result = new LinkedHashMap<String, String>();
+        if (values != null) {
+            values.forEach((k, v) -> {
+                if (v != null && !v.isBlank()) result.put(k, v);
+            });
+        }
+        return result;
+    }
+
     int output(User user, UUID app, String key, int release, Filter filter, OutputRequest request) {
         require(request != null && request.kind != null && request.rows != null
                 && !request.rows.isEmpty() && request.rows.size() <= 100, "请选择 1 至 100 条输出记录");
@@ -760,7 +886,7 @@ class Records {
                         r.get(4, String.class), LedgerBook.entry(r), due, r.get("channel", String.class),
                         r.get("handoff") == null ? null : platform.mapper.readValue(r.get("handoff").toString(), Approvals.Handoff.class));
             }));
-            events.addAll(StockMoves.history(tx, app, definition, user, key, id));
+            events.addAll(Effects.history(tx, app, definition, user, key, id));
             events.sort(java.util.Comparator.comparingInt(Event::revision));
             return events;
         });
@@ -839,7 +965,7 @@ class Records {
         tx.update(table).set(calculated).where(ID.eq(id)).execute();
     }
 
-    private static String nextNumber(DSLContext tx, UUID app, String module, Field field) {
+    static String nextNumber(DSLContext tx, UUID app, String module, Field field) {
         var next = tx.fetchSingle("""
                 insert into nf_serial(app_id, module_id, field_id, day, value) values(?, ?, ?, current_date, 1)
                 on conflict (app_id, module_id, field_id, day) do update set value=nf_serial.value+1
@@ -850,7 +976,7 @@ class Records {
     }
 
     /** 过账流水中标识来源单据：模块名加单号或首个公开文本字段。 */
-    private static String documentLabel(Module module, Record row) {
+    static String documentLabel(Module module, Record row) {
         var open = module.fields().stream().filter(f -> f.visibleRole().isEmpty()
                 && f.type() == Definition.Kind.TEXT).toList();
         var caption = open.stream().filter(f -> f.numbering() != null).findFirst()
@@ -875,7 +1001,7 @@ class Records {
             var table = tableFor(app, module);
             Module projected = module.project(user, definition);
             var visibility = scope(user, projected);
-            if (writing && !user.allows(module.writeRole())) {
+            if ((writing || cmd.operation == Operation.DELETE) && !user.allows(module.writeRole())) {
                 throw new ResponseStatusException(FORBIDDEN, "没有填报权限");
             }
             if (cmd.operation == Operation.REVERSE || cmd.operation == Operation.HANDOFF) user.requireAdmin();
@@ -889,8 +1015,8 @@ class Records {
                     """, app, key, payload, context, user.id(), cmd.requestId);
             if (prior != null) {
                 require(prior.get("same", Boolean.class), "同一请求号不能用于不同操作");
-                if (!Boolean.TRUE.equals(prior.get("authorized", Boolean.class))
-                        || !tx.fetchExists(table, visibility.and(ID.eq(prior.get("record_id", UUID.class))))) {
+                if (!Boolean.TRUE.equals(prior.get("authorized", Boolean.class)) || cmd.operation != Operation.DELETE
+                        && !tx.fetchExists(table, visibility.and(ID.eq(prior.get("record_id", UUID.class))))) {
                     throw new ResponseStatusException(FORBIDDEN, "记录已不可见");
                 }
                 return platform.mapper.readValue(prior.get("result").toString(), Row.class);
@@ -900,6 +1026,8 @@ class Records {
             String operation;
             UUID id;
             Map<String, String> before = null;
+            Definition.Action effected = null;
+            var eval = new Evaluation(tx, app, definition, user);
             if (cmd.operation == Operation.CREATE) {
                 require(cmd.id == null && cmd.revision == 0, "新建记录不能指定既有记录");
                 id = UUID.randomUUID();
@@ -919,6 +1047,11 @@ class Records {
                 if (cmd.operation == Operation.ACTION || writing) {
                     require(Approvals.load(tx, app, module, List.of(current), user).isEmpty(), "审批期间不能修改或执行其他动作");
                 }
+                if (cmd.operation == Operation.DELETE) {
+                    var result = delete(tx, user, app, definition, module, projected, cmd, existing);
+                    recordHistory(tx, user, app, key, cmd, result, "删除", payload, context);
+                    return result;
+                }
                 if (cmd.operation == Operation.OPEN_COUNT || cmd.operation == Operation.POST_COUNT || cmd.operation == Operation.CANCEL_COUNT) {
                     var book = LedgerBook.stockBook(app, definition, module);
                     require(book != null, "此台账未启用盘点");
@@ -928,7 +1061,10 @@ class Records {
                     state = current.state;
                     operation = cmd.operation == Operation.CLAIM ? "领取" : "退回共享池";
                 } else if (cmd.operation == Operation.ACTION) {
-                    if (!current.actions.contains(cmd.action)) throw new ResponseStatusException(FORBIDDEN, "状态、权限或业务条件不允许此操作");
+                    if (!current.actions.contains(cmd.action)
+                            || permitted(eval, projected, current).stream().noneMatch(cmd.action::equals)) {
+                        throw new ResponseStatusException(FORBIDDEN, "状态、权限或业务条件不允许此操作");
+                    }
                     if (state.equals(current.state) && module.fields().stream().anyMatch(f -> f.decision() != null)) {
                         var snapshot = values(module.fields(), existing);
                         var revised = new LinkedHashMap<>(snapshot);
@@ -957,12 +1093,11 @@ class Records {
                         if (module.ledger() != null) {
                             new LedgerBook(app, definition, module).reserve(tx, current, existing.get(DEPT));
                         }
-                        Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action.approval());
+                        Approvals.start(tx, app, module, current, cmd.release, user, existing.get(DEPT), action, eval);
                     }
                     operation = cmd.action;
-                    if (action.stock() != null || !action.post().isEmpty()) {
-                        StockMoves.apply(tx, app, definition, module, action, id, cmd.revision + 1, cmd.release, user,
-                                documentLabel(module, existing), values(module.fields(), existing));
+                    if (action.approval() == null) {
+                        effected = module.actions().stream().filter(a -> a.name().equals(cmd.action)).findFirst().orElseThrow();
                     }
                 } else if (cmd.operation == Operation.HANDOFF) {
                     Approvals.handoff(platform, tx, app, definition, module, id, existing.get(DEPT), cmd.handoff);
@@ -978,12 +1113,19 @@ class Records {
                     operation = "冲销";
                 } else if (cmd.operation == Operation.UPDATE) {
                     require(state.equals(current.state), "仅初始状态允许修改数据");
-                    require(!StockMoves.posted(tx, app, key, id), "本单已过账，请先撤销过账后再修改");
+                    require(!Effects.posted(tx, app, key, id), "本单已过账，请先撤销过账后再修改");
                     operation = "修改";
                 } else {
+                    var pending = tx.fetchOne("""
+                            select action from nf_approval where app_id=? and module_id=? and record_id=? and outcome is null
+                            """, app, key, id);
                     state = Approvals.decide(tx, app, module, current, user, cmd.operation, cmd.amount);
                     if (module.ledger() != null && !state.equals(current.state)) {
                         new LedgerBook(app, definition, module).settle(tx, current, cmd.operation == Operation.APPROVE, cmd.amount);
+                    }
+                    if (cmd.operation == Operation.APPROVE && !state.equals(current.state)) {
+                        effected = approvedAction(module, pending == null ? null : pending.get(0, String.class),
+                                current.state, state);
                     }
                     operation = switch (cmd.operation) {
                         case APPROVE -> cmd.amount == null ? "审批通过" : "审批通过 · 核准 " + cmd.amount + " " + module.ledger().unit();
@@ -993,11 +1135,16 @@ class Records {
                     };
                 }
             }
+            var filtered = new ArrayList<Field>();
             if (writing) {
                 // Resolve only after checking the original request so a retry cannot bind to a renamed record.
                 var inputs = cmd.operation == Operation.CREATE
                         ? resolveReferences(tx, user, app, definition, projected, cmd.values) : cmd.values;
                 LedgerBook.checkOpening(tx, app, definition, module, id, inputs, before);
+                var supplied = new LinkedHashMap<String, String>();
+                inputs.forEach((k, v) -> {
+                    if (v != null && !v.isBlank()) supplied.put(k, v);
+                });
                 for (String field : inputs.keySet()) {
                     var f = projected.field(field);
                     require(f.snapshot() == null, "不能直接修改动作快照");
@@ -1020,30 +1167,39 @@ class Records {
                                 f.label() + "由系统自动编号，不能修改");
                         continue;
                     }
-                    if (!projected.fields().contains(f)) {
+                    boolean defaulted = cmd.operation == Operation.CREATE && f.initial() != null
+                            && !supplied.containsKey(f.id());
+                    if (!defaulted && !projected.fields().contains(f)) {
                         require(cmd.operation != Operation.CREATE || !f.required(), "存在无权填写的必填字段");
                         continue;
                     }
                     if (f.type() == DETAIL || f.type() == FILE || f.type() == Definition.Kind.STATE
                             || f.formula() != null || f.dateSpan() != null || f.decision() != null || f.snapshot() != null) continue;
                     if (cmd.operation == Operation.UPDATE && !inputs.containsKey(f.id())) continue;
-                    Object value = f.parse(inputs.get(f.id()));
-                    if (cmd.operation == Operation.UPDATE && definition.stockTarget(key, f.id())) {
+                    var input = inputs.get(f.id());
+                    if (defaulted) {
+                        input = eval.initial(module, f, supplied);
+                        if (input != null) supplied.put(f.id(), input);
+                    }
+                    Object value = f.parse(input);
+                    if (f.filter() != null && value != null) filtered.add(f);
+                    if (cmd.operation == Operation.UPDATE && definition.maintained(key, f.id())) {
                         var old = before.get(f.id());
                         require(value == null ? old == null
                                         : old != null && ((BigDecimal) value).compareTo(new BigDecimal(old)) == 0,
-                                f.label() + "由数量过账维护，不能直接修改");
+                                f.label() + "由业务动作自动维护，不能直接修改");
                     }
                     if (cmd.operation == Operation.UPDATE && module.balance() != null
                             && module.balance().keys().contains(f.id())) {
                         var old = before.get(f.id());
                         // 空键允许补填（升级前的旧记录）；有流水后改键等于无凭据地搬走库存。
-                        require(old == null || old.equals(String.valueOf(value)) || !StockMoves.received(tx, app, key, id),
+                        require(old == null || old.equals(String.valueOf(value)) || !Effects.received(tx, app, key, id),
                                 f.label() + "是余额键，本记录已有过账流水，不能修改");
                     }
                     if (value instanceof UUID target) {
                         var linked = definition.module(f.target());
-                        require(tx.fetchExists(tableFor(app, linked), scope(user, linked).and(ID.eq(target))),
+                        require(tx.fetchExists(tableFor(app, linked),
+                                        defaulted ? ID.eq(target) : scope(user, linked).and(ID.eq(target))),
                                 f.label() + "不存在或不可见");
                         if (module.ledger() != null && module.scope() == Definition.Scope.DEPARTMENT
                                 && f.id().equals(module.ledger().resource())) {
@@ -1066,18 +1222,49 @@ class Records {
                 throw new IllegalArgumentException(module.name() + "：相同" + String.join("、", module.balance().keys()
                         .stream().map(k -> module.field(k).label()).toList()) + "的记录已存在");
             }
+            var headerChanges = new HashSet<String>();
             if (writing) {
+                if (before != null) {
+                    var saved = values(module.fields(), tx.select().from(table).where(ID.eq(id)).fetchSingle());
+                    for (var f : module.fields()) {
+                        if (!Objects.equals(before.get(f.id()), saved.get(f.id()))) headerChanges.add(f.id());
+                    }
+                }
                 Attachments.replace(tx, app, projected, id, cmd, uploads, metadata);
                 for (var f : projected.fields()) {
                     if (f.type() != DETAIL) continue;
                     if (cmd.operation == Operation.UPDATE && !cmd.details.containsKey(f.id())) continue;
                     var lines = cmd.details.getOrDefault(f.id(), List.of());
-                    var total = DetailLines.replace(tx, app, definition, module, f, id, lines, user);
+                    var total = DetailLines.replace(tx, app, definition, module, f, id, lines, user, headerChanges);
                     if (f.total() != null) {
                         tx.update(table).set(field(name("f_" + f.id()), BigDecimal.class), total).where(ID.eq(id)).execute();
                     }
                 }
                 recompute(tx, app, module, id);
+            }
+            eval.forget();
+            if (!filtered.isEmpty()) {
+                var row = tx.select().from(table).where(ID.eq(id)).fetchSingle();
+                var header = eval.stored(module, row);
+                for (var f : filtered) {
+                    // 未改动的引用不复验，避免候选记录后来作废导致历史单据无法编辑。
+                    if (before != null && !headerChanges.contains(f.id())
+                            && Expr.parse(f.filter()).references("doc").stream().noneMatch(headerChanges::contains)) {
+                        continue;
+                    }
+                    var target = row.get("f_" + f.id(), UUID.class);
+                    require(eval.selectable(f.filter(), eval.load(f.target(), target), Map.of("doc", header)),
+                            f.label() + "不符合可选条件");
+                }
+            }
+            if (effected != null && !effected.effects().isEmpty()) {
+                var label = documentLabel(module, tx.select().from(table).where(ID.eq(id)).fetchSingle());
+                Effects.apply(tx, platform.mapper, app, definition, module, effected, id, cmd.revision + 1,
+                        cmd.release, user, label);
+            }
+            if (writing || cmd.operation == Operation.ACTION || cmd.operation == Operation.APPROVE) {
+                eval.forget();
+                eval.check(module, id);
             }
             var stored = tx.select().from(table).where(ID.eq(id)).fetchSingle();
             var reminder = module.reminder();
@@ -1089,12 +1276,28 @@ class Records {
             if (writing || cmd.operation == Operation.ACTION) AllocationBook.checkWrite(tx, app, definition, module, before, saved);
             Row result = hydrate(tx, app, definition, projected, List.of(saved), user).getFirst();
             if (cmd.operation == Operation.ACTION) Claims.activity(tx, app, projected, result, user, cmd.action);
-            tx.execute("""
-                    insert into nf_history(actor, request_id, app_id, release, module_id, record_id, revision, operation, payload, result,access_context)
-                    values(?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)
-                    """, user.id(), cmd.requestId, app, cmd.release, key, id, result.revision, operation, payload,
-                    platform.mapper.writeValueAsString(result), context);
+            recordHistory(tx, user, app, key, cmd, result, operation, payload, context);
             return result;
         };
+    }
+
+    /** 优先按发起审批的动作名取动作；发布后改名时仅在状态唯一匹配时沿用。 */
+    private static Definition.Action approvedAction(Module module, String name, String waiting, String approved) {
+        var named = module.actions().stream().filter(a -> a.approval() != null && a.name().equals(name)).findFirst();
+        if (named.isPresent()) return named.get();
+        var matches = module.actions().stream().filter(a -> a.approval() != null && a.to().equals(waiting)
+                && a.approval().approved().equals(approved)).toList();
+        require(matches.size() <= 1 || matches.stream().allMatch(a -> a.effects().isEmpty()),
+                "发起审批的动作已不存在，无法确定要执行的效果，请退回后重新提交");
+        return matches.isEmpty() ? null : matches.getFirst();
+    }
+
+    private void recordHistory(DSLContext tx, User user, UUID app, String key, Command cmd, Row result,
+                               String operation, String payload, String context) {
+        tx.execute("""
+                insert into nf_history(actor, request_id, app_id, release, module_id, record_id, revision, operation, payload, result,access_context)
+                values(?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)
+                """, user.id(), cmd.requestId, app, cmd.release, key, result.id, result.revision, operation, payload,
+                platform.mapper.writeValueAsString(result), context);
     }
 }
